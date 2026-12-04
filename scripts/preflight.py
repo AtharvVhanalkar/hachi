@@ -75,6 +75,10 @@ class Step:
 STEPS: list[Step] = [
     Step("ruff check", [["uv", "run", "ruff", "check", "src", "tests", "qa"]]),
     Step(
+        "docstring-lint (changed src/)",
+        [["uv", "run", "python", "scripts/check_docstrings.py"]],
+    ),
+    Step(
         "mypy strict-gate",
         [["uv", "run", "python", "-m", "mypy", "--config-file", "mypy-strict-gate.ini"]],
     ),

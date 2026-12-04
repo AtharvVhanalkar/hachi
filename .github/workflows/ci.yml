@@ -149,6 +149,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -169,6 +171,10 @@ jobs:
       # and commit the result.
       - name: Lint (ruff)
         run: uv run ruff check src tests qa
+
+      - name: Lint — Google docstring layout on changed src/ files
+        if: github.event_name == 'pull_request'
+        run: uv run python scripts/check_docstrings.py --base "origin/${{ github.base_ref }}"
 
       # T1.3: mypy on the full src tree is still non-blocking on main because there
       # are 483 pre-existing errors across 64 files (chromadb typing issues in

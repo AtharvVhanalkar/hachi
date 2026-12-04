@@ -151,6 +151,13 @@ target-version = "py311"
 select = ["E", "F", "I", "W", "B", "UP"] # flake8, isort, warnings, bugbear, pyupgrade
 ignore = []
 
+# Google docstring layout convention (Issue #230).
+# `D` is deliberately NOT in global `select` above because src/ carries ~350
+# pre-existing layout violations; scripts/check_docstrings.py and CI enforce
+# `--select D` only on src/**/*.py files touched by a change.
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
 # Complexity thresholds for the ADVISORY god-function check (Guardrails Phase 2).
 # These PLR rules are deliberately NOT in `select` above, so the blocking `ruff check`
 # stays green. scripts/preflight.py runs them as a separate non-blocking step
