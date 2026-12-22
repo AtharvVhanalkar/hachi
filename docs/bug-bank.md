@@ -2811,6 +2811,729 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: Check that a claim has no live owner before recovering it.
 - Locked by: `tests/test_p2_02_job_queue.py::test_opening_a_sibling_queue_preserves_a_live_claim`.
 
+### BB-252: `add_mcp_server` allowed `guided`-tier interpreter execution and trusted boot without approval
+
+- Symptom: an agent in `guided` tier could register `python`, `python3`, `node`, wrapper-nested interpreters, or newline-injected `.og` blocks via `add_mcp_server`, and `_configure_mcp_servers` booted `skills_dir / mcp-*.og` with `trusted=True`.
+- Root cause: `add_mcp_server` blocked only `tier == "sandbox"`, did not reject control characters or validate env-var keys, bypassed `PermissionGate` command/action approval checks, and omitted provenance marking, while `_configure_mcp_servers` treated every `.og` node outside `<skills_dir>/packs/` as trusted.
+- Fix: added `src/hachi/tools/_mcp_config_guard.py` to enforce control-character and env-key validation, non-`unrestricted` interpreter/nested-interpreter blocks, and `require_action` gating in `add_mcp_server`; stamped `authored_by: agent` in `_MCP_OG_TEMPLATE`; and treated `authored_by == "agent"` nodes as `trusted=False` in `_configure_mcp_servers`.
+- Avoid: validate control chars/newlines before writing `.og` templates, enforce `PermissionGate` interpreter and action checks when registering MCP servers, and mark agent-authored MCP nodes untrusted so `_configure_mcp_servers` requires explicit allowlisting or `unrestricted` tier.
+- Locked by: `tests/test_mcp_trust_security.py::TestAddMcpServerSecurityBoundaries` and `tests/test_mcp_trust_security.py::TestAgentAuthoredMcpBootTrust`.
+
+
+
+
+
+### BB-253: Interrupted file uploads left stale metadata rows and temp blobs
+
+- Symptom: Scanner exceptions left metadata stuck at `received`, storage write errors left metadata stuck at `validated` without a blob, failed re-uploads downgraded healthy records, failed `LocalStorageProvider.put` calls leaked `.tmp_*.part` files, and `GET /files/{id}/content` could serve `failed` records.
+- Root cause: `FilePipeline.ingest` persisted `received` and `validated` rows before scan and storage succeeded, and `LocalStorageProvider.put` only unlinked temp files on size errors.
+- Fix: Added `commit_ingested_file` in `src/hachi/core/storage/_file_lifecycle.py` to scan and store blobs before committing `stored` metadata, mark failed new uploads as `failed` without corrupting already-committed records, roll back orphaned blobs on metadata save errors, clean up temp `.part` files on any `LocalStorageProvider.put` error, and restrict `GET /files/{id}/content` to committed statuses.
+- Avoid: Never mark file metadata `validated` or `stored` before the blob write succeeds, and always unlink temporary `.part` files after closing them on error.
+- Locked by: `tests/test_file_lifecycle_consistency.py`.
+
+
+
+
+### BB-254: File uploads duplicated full payloads in memory during ingest
+
+- Symptom: Concurrent file uploads multiplied RAM consumption because `POST /files` read up to `max_size_bytes + 1` into memory and `FilePipeline._sha256_stream` copied the stream again into a `BytesIO` and `.getvalue()` buffer.
+- Root cause: Upload ingestion materialized full `bytes` buffers twice instead of streaming chunks through a seekable or bounded spooled file.
+- Fix: Added `spool_and_hash` and `FileTooLargeError` in `src/hachi/core/storage/_file_spool.py`, updated `FilePipeline.ingest` to hash, scan, and store via streaming chunks, and updated `POST /files` to pass `file.file` directly without calling `file.read(max_bytes + 1)`.
+- Avoid: Never buffer an entire uploaded file into `bytes` or `BytesIO` in gateway routes or `FilePipeline`; stream in fixed chunks with `spool_and_hash`.
+- Locked by: `tests/test_file_upload_streaming_memory.py`.
+
+
+
+### BB-255: `browser_screenshot` bypassed `PermissionGate` write, allowed-path, and blocked-path checks
+
+- Symptom: `browser_screenshot(path, full_page=False)` could write PNG files to arbitrary local or blocked paths in `guided` tier and even when `allow_write=false`.
+- Root cause: `_make_browser_screenshot` in `src/hachi/tools/browser_tools.py` checked only `_tier_blocked(gate)` (`tier == "sandbox"`) and never normalized `path` or called `gate.check_path(..., "write")`.
+- Fix: added `_check_screenshot_path` in `src/hachi/tools/browser_tools.py` to reject empty/UNC paths, normalize via `_normalize_user_path`, and enforce `gate.check_path(candidate, "write")` before passing the resolved path to `controller.screenshot`.
+- Avoid: every file-writing tool under `src/hachi/tools/` must normalize its target path, guard UNC paths, and enforce `gate.check_path(target, "write")` rather than checking only the permission tier.
+- Locked by: `tests/test_browser_tools.py::test_browser_screenshot_denies_outside_allowed_paths`, `tests/test_browser_tools.py::test_browser_screenshot_denies_blocked_path`, `tests/test_browser_tools.py::test_browser_screenshot_denies_when_allow_write_false`, and `tests/test_browser_tools.py::test_browser_screenshot_denies_unc_path`.
+
+### BB-256: Persisted session ownership was never written to or read from SQLite
+
+- Symptom: gateway restarts and live queries keyed by `AgentSession._session_id` returned `None` from `GatewayControlPlane.get_session_owner`, letting another authenticated caller access persisted sessions, runs, and interactions.
+- Root cause: `GatewayControlPlane.set_session_owner` and `get_session_owner` only used in-memory `_connections` without persisting to `SessionStore` or bridging gateway UUIDs to `AgentSession._session_id`, and a naive fallback would open SQLite per row on the async event loop.
+- Fix: added an in-memory owner cache in `OwnerAccess` hydrated in a single bulk `SessionStore.get_all_session_owners()` query, offloaded hydration and ownership checks onto worker threads in `sessions`, `runs`, and `interactions` routes, added `AgentSession.set_session_owner` / `query_session_owner`, and wired a shared runtime store helper in `_RuntimeBase._with_session_store` and `_OwnershipMixin`.
+- Avoid: persist every stamped `owner_token_hash` to `SessionStore`, keep per-row filtering in memory from a batch-hydrated cache, offload SQLite ownership work off the event loop, and fall back to the shared runtime store when a live agent has no store attached.
+- Locked by: `tests/test_persisted_session_ownership.py::TestSessionStoreControlPlaneRestart::test_ownership_persisted_and_enforced_after_restart` and `tests/test_persisted_session_ownership.py::TestListEndpointsBatchHydration::test_cold_list_endpoints_batch_load_without_per_row_store_opens`.
+
+### BB-257: Gateway model ids went to the vendor's own provider
+
+- Symptom: With OpenRouter configured, its default model `openai/gpt-4o-mini` got a client for `api.openai.com` without a key.
+- Root cause: `_infer_provider` looked for vendor names inside the model id before it considered the configured provider.
+- Avoid: On a gateway provider, treat the vendor in a `vendor/model` id as part of the model's name.
+- Locked by: `tests/test_routing_router.py::TestSyntheticDescriptorProviderInference::test_vendor_prefixed_id_stays_on_the_configured_gateway`.
+
+### BB-258: Unvalidated ogpack pack_id and checksum filenames allowed path traversal
+
+- Symptom: Installing or removing an `.ogpack` package with a traversal or absolute `id` could write `.og` and manifest files outside `skills_dir/packs` or delete external directories, and `[sha256s]` entries could hash files outside the pack directory.
+- Root cause: `parse_pack_toml`, `_pack_install_path`, and `verify_pack_checksums` in `src/hachi/core/skills/_og_pack.py` joined `pack_id` and `filename` directly onto parent paths without slug validation or `.resolve().is_relative_to()` containment checks.
+- Fix: Validate `pack_id` as a single safe slug (`_validate_pack_id`), enforce parent containment in `_pack_install_path` and `install_ogpack_from_dir`, verify `[sha256s]` entries resolve inside the pack directory in `_resolve_pack_member`, and handle `ValueError` in `ogpack_remove`.
+- Avoid: Validate every `.ogpack` identifier and manifest file path inside `_og_pack.py` before joining or removing directories.
+- Locked by: `tests/test_ogpack_security.py::test_install_ogpack_from_archive_blocks_pack_id_traversal`.
+
+### BB-259: Today approvals never reached Hachi and the always-allow button did nothing
+
+- Symptom: Allowing or declining an approval on the Today screen removed the card, but Hachi never received the decision.
+  The always-allow button did nothing, and the card hid the command and the paths it touches.
+- Root cause: The Today card called the store actions directly, which only update local state, and passed an empty function for the always-allow button.
+  It also left out `action`, `touches`, and the countdown bar.
+- Fix: The `/` route passes `approve`, `allowAlways`, and `decline` from the approvals data module into `Home`, which hands them to each card.
+  The card now shows the command, the touched paths, and the countdown bar.
+- Avoid: Resolve an approval only through the approvals data functions, which update the store and post to the gateway.
+  Never wire a decision button to a store action or an empty function.
+- Locked by: `frontend/tests/home-route.test.tsx`, `frontend/src/features/home/Home.test.tsx` (`allows and declines the card you act on`, `always allows the card you arm and confirm`), and `frontend/src/features/home/components/ApprovalCard.test.tsx` (`shows the exact command and the paths it touches`).
+
+### BB-260: The home screen ask input collapsed to a sliver on a phone
+
+- Symptom: Below 768px the "Ask Hachi to do something" input was about 19px tall above a full-size button.
+- Root cause: The phone rule stacks the ask form into a column, where the input's `flex: 1` applies to the vertical axis with a zero basis and overrides its height.
+- Fix: The phone block in `StartCard.module.css` sets `flex: none` on the input.
+- Avoid: When a media query turns a flex row into a column, reset `flex` on the children that had a fixed height.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-261: Integration account cards were crushed on wide screens
+
+- Symptom: At 1440px and wider, the account cards on the Integrations screen wrapped their names and status pills over three lines.
+- Root cause: A wide-screen rule in `responsive.css` forced the grid to three columns inside a column whose width does not grow.
+- Fix: Removed the rule, so the grid keeps its two columns.
+- Avoid: Add a grid column at a wider breakpoint only when the container also gets wider there.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-262: The sidebar never showed its hover or current-page background
+
+- Symptom: Hovering a sidebar link, or being on its page, did not change the link's background.
+  Only the icon color and the label weight marked the current page.
+- Root cause: `NavItem` set `background: transparent` inline, which beats the `.hachi-nav-item` hover and `[aria-current="page"]` rules in `interactive.css`.
+- Fix: Removed the inline background and moved the resting value to a base `.hachi-nav-item` rule.
+- Avoid: Don't set inline a property that a hover, focus, or `aria-current` rule of the same element changes (see BB-201).
+- Locked by: `frontend/tests/nav-item.test.tsx`.
+
+### BB-263: The footer said "connected" while the gateway was down
+
+- Symptom: With the gateway stopped, every request failed but the footer showed "connected" and the reconnecting notice never appeared.
+- Root cause: `request` in `frontend/src/lib/data/client.ts` cleared the reconnecting flag on any HTTP response, including the 502, 503, and 504 a proxy sends when the gateway behind it is unreachable.
+  In dev the Vite proxy answered a bare 500 instead, which nothing treated as an outage.
+- Fix: `request` sets the flag with `isNetworkError`, and the dev proxy in `frontend/vite.config.ts` answers 502 when it can't reach the gateway.
+  `isNetworkError` counts a 502, 503, or 504 as an outage only when the body has no gateway error `code`, because the gateway sends its own 503 when a provider or a store is unavailable.
+- Avoid: Don't treat "a server answered" as "the gateway answered" when a proxy sits in between.
+  Don't read a 503 as an outage when its body carries the gateway's error `code`.
+- Locked by: `frontend/src/lib/data/client.test.ts` (the "connection state" tests).
+  The dev proxy's 502 is build configuration with no unit test.
+
+### BB-264: Choosing the light theme on a dark-OS machine left dark state colors on cream
+
+- Symptom: With the OS in dark mode and Hachi set to light, links, the Decline button, and status text showed in the pale dark-theme colors, at about 2.2:1 on the cream canvas.
+- Root cause: `[data-theme="light"]` in `frontend/src/styles/tokens/colors.css` reset the surfaces and tints but not `--hachi-trust`, `--hachi-working`, `--hachi-success`, `--hachi-danger`, or the code-copied colors, so the values from the `prefers-color-scheme: dark` block stayed.
+- Fix: The light scope sets those tokens too, in the frontend and in `design-system/tokens/colors.css`.
+- Avoid: When a media query sets a token, every explicit theme scope must set it as well.
+- Locked by: `frontend/tests/theme-tokens.test.ts`.
+
+### BB-265: A tall dialog cut off its own buttons
+
+- Symptom: In the Add MCP server dialog, Cancel and Register server sat below the panel's edge on a 768px-tall window and on a phone, and the panel ran past the right edge of a phone.
+- Root cause: The panel in `Modal` was capped at `88vh` with `overflow: hidden`, and its `max-width` was `96vw`, which ignores the backdrop's padding.
+- Fix: The panel scrolls when it is taller than the cap, and its width is capped against a backdrop grid track that is as wide as the screen.
+- Avoid: Don't cap a container's height without giving it a way to scroll.
+  A grid item's `max-width: 100%` only works when its track has a definite size, such as `minmax(0, 1fr)`.
+- Locked by: `frontend/src/components/ui/Modal.test.tsx`.
+
+### BB-266: Keyboard focus on a switch was invisible
+
+- Symptom: Tabbing to any switch showed no focus indicator.
+- Root cause: `Switch` hides its real input in a clipped 1px box, and the focus ring was drawn on that box.
+- Fix: `Switch.module.css` draws the ring on the visible track from the input's `:focus-visible` state.
+- Avoid: When the real control is visually hidden, draw its focus ring on the part the user sees.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-267: The leash prompt ran off a phone screen on the run screen
+
+- Symptom: On a 375px screen the run screen's leash prompt was cut off on the right, with "Always allow" clipped and "Allow once" wrapped inside its button.
+- Root cause: The overlay in `RunSurface.module.css` was a grid with an auto track, so the prompt's `max-width: 100%` resolved against its own 440px.
+  The three buttons in `LeashPrompt` shared one row that could not wrap.
+- Fix: The overlay has one track as wide as the screen, and the buttons wrap once a label no longer fits.
+- Avoid: See BB-265 on `max-width: 100%` inside a grid.
+- Locked by: `frontend/tests/layout-rules.test.ts` and `frontend/src/components/brand/LeashPrompt.test.tsx`.
+
+### BB-268: Closing the command palette lost keyboard focus
+
+- Symptom: After Escape closed the command palette, focus was on the page body, and the next Tab started again from the top of the sidebar.
+- Root cause: `useFocusTrap` restored focus in its cleanup, which runs before the effect in `routes/__root.tsx` that clears `inert` on the app behind the overlay.
+  `focus()` does nothing on an inert element.
+- Fix: When the first restore fails, `useFocusTrap` tries once more after the current effects have run.
+- Avoid: Don't assume `focus()` worked.
+  Check `document.activeElement` when another effect may still hold the target inert or hidden.
+- Locked by: `frontend/src/lib/hooks/useFocusTrap.test.tsx`.
+
+### BB-269: The sidebar hid its last links, and the phone drawer had no way to close
+
+- Symptom: On a laptop-height window the sidebar list ended at Authoring, with Integrations, Review, and Settings below the fold of a small nested scroller.
+  On a phone the open drawer covered the menu button, cut the list at "System", and squeezed its rows.
+- Root cause: The link list was the only flexible row between fixed rows that used most of the height, and the drawer started at the top of the screen with the list still scrolling inside it.
+- Fix: The links are compact on desktop and the budget widget is shorter, so the list fits an 800px-tall window.
+  The drawer starts under the top bar, scrolls as one piece, closes when focus leaves it, and returns focus to the menu button on Escape.
+  The sidebar's right edge uses the `--border` hairline like the other shell edges.
+- Avoid: Don't put a scroller inside a scroller.
+  Check a fixed sidebar at 800px tall before adding a row to it.
+- Locked by: `frontend/tests/sidebar.test.tsx`.
+  The widget's height and the border have no unit test.
+
+### BB-270: The reconnecting notice covered the menu button on a phone
+
+- Symptom: While reconnecting, the notice sat on the phone top bar and took the taps meant for the menu button.
+- Root cause: `ReconnectingBanner` was fixed 18px from the top at every width, with `white-space: nowrap`.
+- Fix: On a phone it sits below the top bar and wraps within the screen.
+- Avoid: Check a fixed-position notice against the phone top bar.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-271: The home screen ask input's focus ring was nearly invisible
+
+- Symptom: Focusing the ask input showed only a faint tint around it, 1.12:1 against the canvas.
+- Root cause: `.askInput` set `outline: none` and relied on a 2px `--hachi-brand-tint` shadow in `interactive.css`.
+- Fix: The input keeps the global focus outline, and the tint shadow is gone.
+- Avoid: A replacement focus indicator needs 3:1 against what is around it.
+  Prefer the global outline.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-272: Today said "Hachi is working" while approvals were waiting
+
+- Symptom: With approvals waiting on the leash, the Today header read "Hachi is working" while the sidebar mascot showed the blocked state.
+- Root cause: `Home` derived its status line from runs and streaming only.
+- Fix: A waiting approval or a blocked run now gives "Hachi is blocked and needs you", ahead of working.
+- Avoid: Derive every status readout from the same conditions, with the one that needs the user first.
+- Locked by: `frontend/src/features/home/Home.test.tsx`.
+
+### BB-273: The posture label in the footer was too faint in guarded and open
+
+- Symptom: The footer's "guarded" and "open" labels measured about 3.1:1 and 2.4:1 on the canvas at 12px.
+- Root cause: `GovernanceBar` used the base state colors, which are for dots and fills, as text colors.
+- Fix: The labels use the `-fg` text tokens.
+- Avoid: Text in a state color uses the `-fg` token, never the base token.
+- Locked by: `frontend/src/components/shell/GovernanceBar.test.tsx`.
+
+### BB-274: Provider settings showed the raw request string when the engine was down
+
+- Symptom: Settings, AI & models showed "API GET /config/providers → 502" in its error banner.
+- Root cause: `ProviderSettings` put the `ApiError` message on screen, and for a proxy 502 that message is the request line built in `client.ts`.
+- Fix: The load error uses `isNetworkError` to show plain copy that says Hachi can't reach its engine, and keeps a gateway message as is.
+- Avoid: Don't render `error.message` from a failed request without checking `isNetworkError` first.
+- Locked by: `frontend/src/features/settings/components/ProviderSettings.test.tsx` ("ProviderSettings load error").
+
+### BB-275: Decline all on the leash screen fired on one click
+
+- Symptom: One click on "Decline all" denied every pending request with no way to back out.
+- Root cause: The button called `declineAll` directly from `onClick`.
+- Fix: It is a `ConfirmButton` that arms on the first click and shows "Decline all, confirm".
+- Avoid: Use `ConfirmButton` for any action that affects more than one item at once.
+- Locked by: `frontend/src/features/approvals/Approvals.test.tsx`.
+
+### BB-276: Two small labels fell below 4.5:1 contrast
+
+- Symptom: The "vs full" label on the skill savings bar and the "free" cost on the Work spend tab were hard to read.
+- Root cause: The savings label used `--hachi-muted` on the `--hachi-line` track (4.18:1 light, 4.47:1 dark), and "free" used `--hachi-success`, a fill color, as text (3.31:1).
+- Fix: The savings label uses `--hachi-ink`, and "free" uses `--hachi-success-fg`.
+- Avoid: See BB-273.
+  Don't put muted text on the line color.
+- Locked by: `frontend/tests/layout-rules.test.ts` and `frontend/tests/work-route.test.tsx`.
+
+### BB-277: The home screen ask input had no accessible name
+
+- Symptom: A screen reader announced the ask field by its placeholder only.
+- Root cause: The input in `StartCard` had a placeholder and no label.
+- Fix: The input has an `aria-label`.
+- Avoid: Give every input a label or an `aria-label`, because a placeholder is not a name.
+- Locked by: `frontend/src/features/home/components/StartCard.test.tsx`.
+
+### BB-278: A backdrop click discarded a half-filled MCP server form
+
+- Symptom: Clicking outside the Add MCP server dialog closed it and lost what was typed.
+- Root cause: The dialog passed `dirtyGuard={state.submitting}`, so the guard was on only during submit.
+- Fix: The guard is also on when any text field or added pair is non-empty.
+- Avoid: Set a `Modal`'s `dirtyGuard` from the form's contents, not only from its submit state.
+- Locked by: `frontend/tests/integrations-mcp.test.tsx`.
+
+### BB-279: Work task titles wrapped one word per line on a phone
+
+- Symptom: At 375px wide a Work row's title was squeezed into a narrow column.
+- Root cause: The row was one flex line, and the status pill and cost did not shrink.
+- Fix: Under 768px the row wraps, the title takes the first line, and the pill and cost sit on a second line.
+- Avoid: Check a flex row with fixed-width trailing columns at 375px.
+- Locked by: `frontend/tests/layout-rules.test.ts` and `frontend/tests/work-route.test.tsx`.
+
+### BB-280: The voice status text wrapped to four lines on a phone
+
+- Symptom: At 375px the status line on the voice settings was 103px wide.
+- Root cause: The status card kept the icon, the text, and the Test voice button on one flex line.
+- Fix: Under 768px the card wraps, so the button moves to its own line.
+- Avoid: Let a card's action wrap under its text on a phone.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-281: Long lines in the authoring code view were clipped
+
+- Symptom: At 375px two diff lines were cut off with no way to scroll to the rest.
+- Root cause: `.code` in `CodeLine.module.css` set `overflow: hidden`, so the scrolling `.view` never had overflow to scroll.
+- Fix: `.code` no longer hides its overflow, and `.view` is a grid so every line is as wide as the longest.
+- Avoid: Don't hide overflow on preformatted text inside a scroll container.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-282: The leash explanation's dismiss button was under 24px
+
+- Symptom: The dismiss button on the leash explanation was about 19 by 20 pixels, and it and the toast's dismiss button were a text "×".
+- Root cause: Both buttons had a literal character as content, and `.dismiss` had no minimum size.
+- Fix: Both render the `x` icon, and `.dismiss` has a 24px minimum width and height.
+- Avoid: Use the `Icon` component for glyph buttons and give each a 24px minimum target.
+- Locked by: `frontend/tests/layout-rules.test.ts` and `frontend/src/components/ui/Toast.test.tsx`.
+
+### BB-283: Keyboard users had to tab through the whole sidebar on every page
+
+- Symptom: From a fresh page load, reaching the page content with the keyboard took a Tab press for every sidebar control.
+- Root cause: The shell had no skip link, and `main` had no id to target.
+- Fix: `SkipLink` is the first focusable element in `frontend/src/routes/__root.tsx` and moves focus to `main`.
+- Avoid: Keep the skip link first in the tab order when you add shell chrome.
+- Locked by: `frontend/src/components/shell/SkipLink.test.tsx`.
+
+### BB-284: Sidebar controls had names and landmarks that didn't match what they show
+
+- Symptom: The search button's accessible name differed from its visible text, clicking the "operator view" text did nothing, and the link list was not a navigation landmark.
+- Root cause: The search button had an `aria-label` that replaced its text, the operator row's text was not a label for its switch, and the navigation role sat on the phone drawer's wrapper instead of the list.
+- Fix: The search button is named by its text, the operator text is a `label` for the switch, and the list is `nav` with the name "Main".
+- Avoid: Don't add an `aria-label` that differs from a control's visible text.
+  Text beside a switch is its `label`.
+- Locked by: `frontend/tests/sidebar.test.tsx` ("Sidebar on desktop").
+
+### BB-285: The voice sample spoke as "I"
+
+- Symptom: The sample line that voice settings plays introduced Hachi with "I'm" and "I'll".
+- Root cause: The string predates the voice rule in `design-system/readme.md`, where Hachi refers to itself by name.
+- Fix: The `SAMPLE_TEXT` constant in `VoiceSettings.tsx` names Hachi instead.
+- Avoid: Hachi never says "I", in spoken samples as well as on screen.
+- Locked by: `frontend/src/features/settings/components/VoiceSettings.test.tsx`.
+
+### BB-286: Two controls fell outside the type system
+
+- Symptom: The Advanced toggle in voice settings rendered in the browser's default font, and the total on the spend tab rendered at weight 700.
+- Root cause: A `button` does not inherit `font-family` unless told to, and `b` uses the browser's bold weight, which is outside the 400 and 500 the design system allows.
+- Fix: The toggle's class sets `font-family: inherit`, and the total is a `span` at weight 500.
+- Avoid: Set `font-family: inherit` on a styled `button`, and don't use `b` or `strong` for emphasis in app chrome.
+- Locked by: `frontend/tests/layout-rules.test.ts` and `frontend/tests/work-route.test.tsx`.
+
+### BB-287: Small wording and icon mismatches on the leash and integrations screens
+
+- Symptom: The leash screen's subtitle read "0 things waiting", and the button that removes an MCP server showed a minus icon while every other remove action shows a trash icon.
+- Root cause: The count label had no case for zero, and the MCP row was written before the trash icon was the convention.
+- Fix: The subtitle reads "nothing waiting" at zero, and the MCP remove button uses the `trash` icon.
+- Avoid: Write the zero case of a count label in words.
+- Locked by: `frontend/src/features/approvals/Approvals.test.tsx` and `frontend/tests/integrations-mcp.test.tsx`.
+
+### BB-288: The reconnecting notice covered the page status
+
+- Symptom: While Hachi reconnected, the notice covered the status text on Today and Conversation.
+- Root cause: The notice floated over the center of the header without reserving space.
+- Fix: The notice has its own row inside the main area, below the phone menu and above the scrolling page.
+- Avoid: Reserve space for persistent notices instead of positioning them over page controls.
+- Locked by: `frontend/tests/layout-rules.test.ts`.
+
+### BB-289: Provider status text and controls were hard to read
+
+- Symptom: Testing and connected labels had low contrast, routing selectors had no names, and controls crowded narrow screens.
+- Root cause: Status text used fill colors, and the action and routing rows could not wrap.
+- Fix: Use foreground tokens, label each selector by task, expose the selected service, and wrap touch controls.
+- Avoid: Use state foregrounds for text and leave room for the longest control label.
+- Locked by: `frontend/src/features/settings/components/ProviderSettings.test.tsx`, `frontend/src/features/settings/components/AddProviderDialog.test.tsx`, and `provider-settings-layout.test.ts` in `frontend/tests`.
+
+### BB-290: Command search ran commands during text composition
+
+- Symptom: Enter could run a command before you finished composing a character, and a search with no matches pointed at a missing option.
+- Root cause: Key handlers ignored composition, and the active option id came from an unchecked index.
+- Fix: Leave composing keys to the input method and announce the result count or the empty state.
+- Avoid: Check composition before handling shortcuts and reference only rendered options.
+- Locked by: `CommandPalette.interaction.test.tsx` in `frontend/src/components/overlays`.
+
+### BB-291: The sidebar showed the wrong status during a reply
+
+- Symptom: The mascot stayed on watch while Today showed work in progress, and the blocked message wrapped in the middle of the phone header.
+- Root cause: The sidebar ignored streaming, and Today positioned the message outside the header layout.
+- Fix: Both read `useHachiStatus`, and the header gives the status its own space beside the title.
+- Avoid: Derive status once and check the longest message at phone width.
+- Locked by: `frontend/tests/sidebar.test.tsx`, `frontend/src/features/home/Home.test.tsx`, and `frontend/tests/layout-rules.test.ts`.
+
+### BB-292: Starting a task could send another draft's files
+
+- Symptom: A task could include attachments from Conversation, clear an unsent message, or open Conversation without starting while a reply was streaming.
+- Root cause: Today and the routine command called `startTask` without checking the conversation draft or whether Hachi was already replying.
+- Fix: The form, starters, tour, and routine command check `useTaskStarter` and offer a way back to Conversation.
+- Avoid: Check for unsent text and files before starting a task outside the composer.
+- Locked by: `frontend/src/features/home/Home.test.tsx` and `CommandPalette.interaction.test.tsx` in `frontend/src/components/overlays`.
+
+### BB-293: Manage routines opened the previous tab
+
+- Symptom: After viewing Spend, choosing Manage routines on Today took you back to Spend.
+- Root cause: The button opened Work without selecting Routines.
+- Fix: Set the Work filter before navigating.
+- Avoid: Select the destination tab explicitly when linking to a section of Work.
+- Locked by: `frontend/src/features/home/Home.test.tsx`.
+
+### BB-294: Closing command search lost the visible focus target
+
+- Symptom: After closing search, keyboard focus could land in a hidden drawer or on the page body.
+- Root cause: Search closed the drawer with focus inside it, and a dialog remount in Strict Mode could replace the original focus target while the page was inert.
+- Fix: Return focus to the menu before opening search on a phone and keep the focus trap in the mounted palette controller.
+- Avoid: Restore focus to a control that stays visible after the overlay closes.
+- Locked by: `CommandPalette.interaction.test.tsx` in `frontend/src/components/overlays`.
+
+### BB-295: Clicking a switch label in settings did nothing
+
+- Symptom: Only the switches responded, and Settings called the sidebar's operator view "Operator mode".
+- Root cause: The visible names were separate from the switch inputs.
+- Fix: Associate both labels with their inputs and use "Operator view" in both places.
+- Avoid: Give a switch its accessible name through its visible label.
+- Locked by: `frontend/src/features/settings/components/sections/GeneralSection.test.tsx`.
+
+### BB-296: Settings counted untested providers as connected
+
+- Symptom: A provider that needed a key counted as connected, and its edit form showed `__primary__` instead of a name.
+- Root cause: The heading used the list length as a connection count, and the form displayed a storage key.
+- Fix: Show the total, name the primary service on its card, and use a readable label in the form and model list.
+- Avoid: Only report a connection after a successful test.
+- Locked by: `frontend/src/features/settings/components/ProviderSettings.test.tsx` and `frontend/src/features/settings/components/AddProviderDialog.test.tsx`.
+
+### BB-297: Opening a settings link on a phone hid the selected tab
+
+- Symptom: A direct link to AI & models opened the right panel, but its tab was outside the phone screen.
+- Root cause: The horizontal list always opened at its start.
+- Fix: Scroll the selected tab into view and leave space at the edges.
+- Avoid: Check direct links to the last sections at phone width.
+- Locked by: `SettingsNav.test.tsx` in `frontend/src/features/settings/components`.
+
+### BB-298: The dog looked the same on watch and at work without motion
+
+- Symptom: With reduced motion, the sidebar dog gave no visual cue that work had started.
+- Root cause: Both states used the same drawing and differed only in how the dog breathed and blinked.
+- Fix: Give the working dog a sideways glance and an open mouth.
+- Avoid: Make each state recognizable in a still frame.
+- Locked by: `HachiMascot.test.tsx` in `frontend/src/components/brand`.
+
+### BB-299: Loading indicators announced the wrong activity
+
+- Symptom: A screen reader could say "Hachi is working" during reconnection or read a loading message twice.
+- Root cause: The loop had its own accessible name even beside a status message.
+- Fix: Hide the loop from screen readers beside text and keep its name when it replaces a button label.
+- Avoid: Announce each loading state once.
+- Locked by: `LoyalLoop.test.tsx` in `frontend/src/components/ui`.
+
+### BB-300: Watching a run left you on the previous screen
+
+- Symptom: Choosing Watch a live run in search started the watch without showing the run.
+- Root cause: The command selected a run but never opened its page.
+- Fix: Navigate to Run after selecting it.
+- Avoid: Check the visible destination of a command.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-301: The spend limit command opened the wrong settings section
+
+- Symptom: Choosing Tighten a spend limit could leave you on General or Permissions.
+- Root cause: The command omitted the section, and Settings kept a separate copy of the URL fragment.
+- Fix: Link to `#spend` and use the router fragment for both reading and selecting sections.
+- Avoid: Test a section link while another section of the same page is open.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-302: Tighten the leash opened general settings
+
+- Symptom: The link on the leash page left you looking for the safety level.
+- Root cause: The link opened Settings without a section.
+- Fix: Link directly to Permissions.
+- Avoid: Point links about a specific setting to its controls.
+- Locked by: `frontend/src/features/approvals/Approvals.test.tsx`.
+
+### BB-303: Arrow keys moved selection without focus
+
+- Symptom: Work tabs and setup safety choices changed on an arrow key, but focus stayed behind.
+- Root cause: The animation callback read the event target after React had cleared it.
+- Fix: Focus the next control while handling the key.
+- Avoid: Check which element has focus after keyboard selection wraps.
+- Locked by: `frontend/tests/work-route.test.tsx` and `frontend/src/components/overlays/SetupWizard.test.tsx`.
+
+### BB-304: The budget shortcut left the spending tab offscreen
+
+- Symptom: On a phone, the budget shortcut opened Spend with its tab out of view.
+- Root cause: The Work tab strip always started at the left edge.
+- Fix: Reveal the selected tab without taking keyboard focus.
+- Avoid: Check links to both ends of a scrolling tab strip.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-305: Work could have no selected tab
+
+- Symptom: Turning off operator view on Activity left Work without a visible selection.
+- Root cause: The filter still pointed to a tab that only operators could see.
+- Fix: Show Active when Activity is unavailable.
+- Avoid: Keep the panel and selected tab in sync when the available tabs change.
+- Locked by: `frontend/tests/work-route.test.tsx`.
+
+### BB-306: Search took keyboard focus behind setup
+
+- Symptom: The search shortcut opened another dialog beneath the setup wizard.
+- Root cause: The global shortcut ignored the open modal.
+- Fix: Leave focus in the existing dialog when the shortcut fires.
+- Avoid: Exercise global shortcuts with a modal open.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-307: Two sidebars squeezed settings on tablets
+
+- Symptom: At tablet widths the settings form had less room than on a phone.
+- Root cause: The app sidebar and the settings rail appeared at the same breakpoint.
+- Fix: Keep the section strip above the form through tablet widths.
+- Avoid: Account for the sidebar when choosing a breakpoint for a second navigation column.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-308: Conversation showed conflicting or overlapping status
+
+- Symptom: The dog and header could disagree about pending decisions, and long titles covered the status.
+- Root cause: Conversation computed its own status and placed it over the title row.
+- Fix: Use the same status as Today and let the title shrink or the row wrap.
+- Avoid: Check long session titles with a waiting decision at phone width.
+- Locked by: `navigation.test.tsx` and `layout-rules.test.ts` in `frontend/tests`.
+
+### BB-309: Conversation offered starters with a draft or in read-only history
+
+- Symptom: A starter could replace unsent text or send attached files with a different task.
+- Root cause: The welcome screen checked only the message count and connected apps.
+- Fix: Hide starters during a reply, with a draft or pending files, and in read-only history.
+- Avoid: Check the composer state even when the transcript is empty.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-310: The session picker reopened when you tried to close it
+
+- Symptom: Pressing the title twice kept the picker open, and Escape lost keyboard focus.
+- Root cause: The outside click handler treated the title as a separate dismissal before its click ran.
+- Fix: Exclude the trigger from outside clicks and return focus to it on Escape.
+- Avoid: Exercise the full pointer sequence as well as keyboard dismissal.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-311: A new conversation opened halfway down the welcome screen
+
+- Symptom: On a short phone the welcome heading or dog was above the visible area.
+- Root cause: The transcript followed the bottom even with no messages.
+- Fix: Start empty conversations at the top and follow output only when messages arrive.
+- Avoid: Test a welcome screen taller than its scroll area.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-312: Composing a character sent a message or selected a command
+
+- Symptom: Pressing Enter to finish a character could send a draft or complete a slash command.
+- Root cause: Both key handlers ran during text composition.
+- Fix: Leave composing keys to the input method before checking the menu or send shortcut.
+- Avoid: Test composition in both regular and slash-prefixed drafts.
+- Locked by: `ConversationComposer.test.tsx` in `frontend/src/features/conversation/components/composer`.
+
+### BB-313: Picking a slash command lost the typing position
+
+- Symptom: Clicking a suggestion took focus out of the draft, which still referenced a closed menu.
+- Root cause: The option took focus on mouse down and the draft always named the list.
+- Fix: Keep focus in the draft and reference the list only while it is open.
+- Avoid: Check where typing resumes after a pointer selection.
+- Locked by: `ConversationComposer.test.tsx` in `frontend/src/features/conversation/components/composer`.
+
+### BB-314: Narrow integrations pages hid server switches
+
+- Symptom: You could not enable a server on a phone or tell its switch from another by name.
+- Root cause: The phone rules hid fixed table columns including controls, and the switches lacked server names.
+- Fix: Group each server's details and controls by available width and name its switch.
+- Avoid: Keep controls and their labels together when a table becomes a list.
+- Locked by: `frontend/tests/layout-rules.test.ts` and `frontend/tests/integrations-mcp.test.tsx`.
+
+### BB-315: The review heading crowded the turn count
+
+- Symptom: Narrow screens split the turn count, and an empty list gave no way to start a conversation.
+- Root cause: The header forced a single row and the empty state only described the list.
+- Fix: Wrap the header around the count and link the empty state to Conversation.
+- Avoid: Check the zero state at the smallest supported width.
+- Locked by: `layout-rules.test.ts` and `navigation.test.tsx` in `frontend/tests`.
+
+### BB-316: A past conversation replaced the live transcript
+
+- Symptom: A past reply could show the active conversation's title and model or remain after returning.
+- Root cause: The history request wrote to the active message list and used the live session's metadata.
+- Fix: Keep a separate read-only transcript for the requested session and ignore responses after you leave.
+- Avoid: Open history with an existing conversation and check both transcripts on return.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-317: New conversation stayed read-only
+
+- Symptom: Choosing a new conversation from history left the composer hidden.
+- Root cause: The picker changed the active session but kept the past session in the URL.
+- Fix: Leave the history route when starting or selecting a conversation.
+- Avoid: Test the picker from a history link as well as from the active conversation.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-318: A missing session left the wrong banner
+
+- Symptom: Hachi said it had returned to the current conversation but still showed read-only history.
+- Root cause: The error path reloaded messages without clearing the requested session.
+- Fix: Return to the current conversation and replace the unavailable history link.
+- Avoid: Check that the destination matches the error message.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-319: Memory offered to resume read-only history
+
+- Symptom: Every past conversation had the same Resume button, even though the link only opened a transcript.
+- Root cause: The action label ignored both the session title and the read-only destination.
+- Fix: Show View and include the conversation title in the accessible name.
+- Avoid: Name repeated actions by what they open.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-320: Enter did not submit a memory question
+
+- Symptom: Recall required a click and accepted blank questions.
+- Root cause: Only the button had a handler, and it checked only for a pending request.
+- Fix: Use a form with a named submit button and require a question before searching.
+- Avoid: Check keyboard submission and whitespace-only input together.
+- Locked by: `navigation.test.tsx` in `frontend/tests`.
+
+### BB-321: A failed memory search showed the previous answer
+
+- Symptom: A new question could show matches from an earlier search when the gateway failed.
+- Root cause: The loader kept old matches after a successful memory load and the page treated every completed request as a success.
+- Fix: Clear stale matches, report the failure, and show results only for the question that succeeded.
+- Avoid: Test a failed search immediately after a successful one.
+- Locked by: `frontend/src/lib/data/domains/memory.test.ts`.
+
+### BB-322: Authoring generated a patch during text composition
+
+- Symptom: Confirming a character could send an unfinished patch prompt.
+- Root cause: The prompt handled Enter without checking whether the input method was composing.
+- Fix: Leave Enter to the input method during composition.
+- Avoid: Check that confirming a character does not start a model request.
+- Locked by: `frontend/src/features/authoring/Authoring.test.tsx`.
+
+### BB-323: The Drive icon looked like a solid triangle
+
+- Symptom: The center of the Drive logo was filled in and its sides did not meet the base.
+- Root cause: The colored paths overlapped in the middle, and some faces had no fill or stroke.
+- Fix: Align the three bands and their corners around an open center.
+- Avoid: Check the negative space as well as the outline at the size the app uses.
+- Locked by: `ConnectorLogo.test.tsx` in `frontend/src/components/icons`.
+
+### BB-324: A connector logo could add text to its label
+
+- Symptom: The calendar logo exposed the number 31 beside the connector name.
+- Root cause: Most connector drawings were visible to assistive technology even though the adjacent text names the connector.
+- Fix: Hide the decorative SVGs from the accessibility tree.
+- Avoid: Give each connector one accessible name.
+- Locked by: `ConnectorLogo.test.tsx` in `frontend/src/components/icons`.
+
+### BB-325: An unknown connector could break the list
+
+- Symptom: A connector named `constructor` caused a React render error instead of showing the plug.
+- Root cause: The logo lookup treated an inherited object property as a drawing function.
+- Fix: Only call renderers registered directly on the lookup object.
+- Avoid: Check that the registry owns a key before using it.
+- Locked by: `ConnectorLogo.test.tsx` in `frontend/src/components/icons`.
+
+### BB-326: The exported loop and the design kit showed different shapes
+
+- Symptom: The exported figure eight had a pinched left side, and the design kit sometimes showed only a short stroke or nothing.
+- Root cause: Both used a shortened path with a straight closing segment, and the kit's dash gap could cover the whole path.
+- Fix: Match the app's figure eight, keep its full track visible, and animate a second stroke only when motion is allowed.
+- Avoid: Compare both exports and the kit with the app at rest.
+- Locked by: `brand-assets.test.tsx` in `frontend/tests`.
+
+### BB-327: The standalone dog silhouette disappeared on dark backgrounds
+
+- Symptom: The monochrome dog stayed black on the dark canvas when shown as an image.
+- Root cause: An external SVG cannot inherit the surrounding text color.
+- Fix: Use the system text color for the standalone SVG and keep the inherited color when inline.
+- Avoid: Check both ways of embedding a monochrome mark in both themes.
+- Locked by: `brand-assets.test.tsx` in `frontend/tests`.
+
+### BB-328: A provider logo extended past its right edge
+
+- Symptom: The upper circle of the Together AI logo reached 24.055 units in a 24-unit frame.
+- Root cause: A rounded endpoint and the long arc flag made the outer curve exceed a semicircle.
+- Fix: Use the short arc and keep the endpoint aligned with its start.
+- Avoid: Measure the full curve as well as its endpoints.
+- Locked by: Run this browser check with Add provider open.
+  It uses the SVG geometry API that jsdom lacks.
+
+```js
+const logos = document.querySelectorAll('button[aria-pressed] svg');
+console.assert(logos.length > 0);
+for (const logo of logos) {
+  const box = logo.getBBox();
+  const frame = logo.viewBox.baseVal;
+  console.assert(box.x + box.width <= frame.x + frame.width + 0.01, logo);
+}
+```
+
+### BB-329: The last spending limit could not be cleared
+
+- Symptom: Running `hachi quickstart` again and pressing Enter for no spending limit left the previous limit in `settings.toml`.
+- Root cause: `write_global_config` skipped an empty `limits` table but left the saved one in the file.
+  The wizard also left an empty answer out of its plan, and `apply_setup` keeps every field the plan leaves out.
+- Fix: The writer removes the saved table when no limit is set, and the plan always carries the limit that the last screen shows.
+- Avoid: When a writer merges into an existing file, delete what the new settings no longer have.
+  Send a cleared setting as an explicit `None`; a missing key means "keep what is saved".
+- Locked by: `tests/test_cli_wizard.py::test_choosing_no_limit_removes_a_saved_spending_limit`.
+
+### BB-330: The bundled skills were loaded over the user's copies of them
+
+- Symptom: Starting a session logged an error for every bundled skill node (`Node ID collision: ...`), which filled the terminal under `hachi serve`.
+  Skills that Hachi learned were written to `default_skills/learned` in the installed package, so an upgrade removed them.
+- Root cause: Setup copies the bundled skills to the user's folder, and `ProcessSharedServices` then loaded both folders with `load_directory`.
+  That method reports each repeated node, and makes the last folder it loads the one for new skills.
+- Fix: `SkillEngine.load_defaults` adds the bundled skills, keeps the user's copies without an error, and leaves the folder for new skills alone.
+- Avoid: Load the user's folder with `load_directory` and the bundled one with `load_defaults`.
+- Locked by: `tests/test_p1_06_qualified_ids.py` (`test_the_users_copies_of_bundled_skills_are_not_reported_as_collisions`, `test_new_skills_go_to_the_users_folder_not_the_installed_package`).
+
+### BB-331: A key saved in the keyring worked only in the process that ran setup
+
+- Symptom: After `hachi quickstart` saved a key, every later `hachi` process answered "No LLM provider is configured", while the readiness check said the key was there.
+- Root cause: Setup records only `api_key_env`, and exports the key for its own process.
+  `create_llm_client` asked the secret store only for an `api_key_ref`, so a new process never looked up the saved key.
+- Fix: `create_llm_client` reads the secret store last, under the provider's own variable name, and a sub-agent uses its session's key.
+- Avoid: Test a saved credential from a process that did not save it.
+- Locked by: `tests/test_llm_env_resolution.py::test_a_key_that_setup_saved_is_found_in_a_new_process`.
+
+### BB-332: Ctrl+C took up to a minute to stop the server on Windows
+
+- Symptom: `hachi serve` and `hachi gateway` ignored Ctrl+C for up to 60 seconds.
+- Root cause: `_wait_until_interrupted` waited on a `threading.Event`, and on Windows Python handles Ctrl+C during such a wait only after its timeout ends.
+- Fix: The main thread waits in `time.sleep`, which Ctrl+C interrupts on every platform.
+- Avoid: Never block the main thread of a foreground command on a lock, event, or `Thread.join` with a long timeout.
+- Locked by: `tests/test_cli_gateway_command.py::test_ctrl_c_stops_the_wait_at_once`.
+
+### BB-333: Running the test suite replaced the developer's real API key
+
+- Symptom: After a full `pytest` run, Hachi answered `invalid x-api-key`, because the OS keyring held a test's placeholder key.
+- Root cause: `tests/conftest.py` redirects the home folders, but the OS keyring is not in a folder.
+  `test_interactive_setup_accepts_typed_key` saved its key through the real one.
+- Fix: The suite uses a keyring in memory, and processes that tests start get none.
+- Avoid: Give the suite its own copy of every per-user store, not only of the files under the home folder.
+- Locked by: `tests/test_secret_store.py::test_the_suite_never_reaches_the_developers_keyring`.
+
+### BB-334: Switching provider could send the old provider's key to the new server
+
+- Symptom: After a switch from OpenAI or Anthropic to a local server without a key, or to Ollama, Hachi sent the old provider's key to that server.
+  After a switch away from a custom endpoint, the new provider's key went to the old address.
+- Root cause: The wizard sent `api_key_env: None` to clear the name, but `apply_setup` read `None` as "keep the saved value", and it never cleared `base_url` or `api_key_ref`.
+- Fix: `apply_connection_answers` treats `None` as cleared, and drops all three when the provider changes.
+  `read_saved_key` also uses a saved key by name only for its own provider at its own address, which covers settings saved earlier.
+- Avoid: A key name and a server address belong together.
+  Change or clear both when either one changes.
+- Locked by: `tests/test_setup_engine.py::test_switching_provider_forgets_the_old_key_name_and_address`, `tests/test_llm_env_resolution.py::test_a_saved_key_goes_only_to_its_own_provider`.
+
+### BB-335: The web settings could link the old provider's key to a new server
+
+- Symptom: Changing the address of an OpenAI connection to another server in the web settings, without a new key, sent the OpenAI key to that server.
+  A switch to a custom endpoint also linked an exported `OPENAI_API_KEY` to it, and `PUT /config/provider` kept the old key name and address after any switch.
+- Root cause: `carry_provider_key_fields` compared only the provider kind, and `update_provider` compared nothing.
+- Fix: Both keep a key only when the kind and the address stay the same, through `is_same_address`.
+  OpenAI's own address counts as unchanged when setup saved none.
+- Avoid: Compare the address as well as the kind before you reuse a saved key.
+- Locked by: `tests/test_provider_admin.py::TestAddOrUpdateProvider::test_a_new_address_does_not_get_the_old_key`, `tests/test_gateway_config_mutations.py::test_update_provider_keeps_a_key_only_for_its_own_server`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
