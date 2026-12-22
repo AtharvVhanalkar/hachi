@@ -11,6 +11,7 @@ import json
 import logging
 import uuid
 from collections.abc import Generator, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +22,20 @@ from pydantic import BaseModel, Field
 from hachi.core.config import default_api_key_env_for, read_env
 from hachi.core.llm import _tool_call_metadata as _tc_meta
 from hachi.core.llm._saved_key import read_saved_key
-from hachi.core.security import SecretStore
+from hachi.core.security import SecretStore, redact_secrets
 
 logger = logging.getLogger(__name__)
+
+
+def _raise_for_status_with_log(response: httpx.Response, base_url: str) -> None:
+    """Log a redacted upstream HTTP error body and raise on non-2xx responses."""
+    if not response.is_error:
+        return
+    with suppress(httpx.ResponseNotRead, httpx.StreamError):
+        response.read()
+    snippet = redact_secrets(response.text.strip()[:500])[0] if response.text else ""
+    logger.warning("LLM provider HTTP %d from %s: %s", response.status_code, base_url, snippet)
+    response.raise_for_status()
 
 
 def _synthesize_tool_call_id() -> str:
@@ -711,7 +723,7 @@ class OpenAICompatibleClient(BaseLLMClient):
         response = self._http.post(
             f"{self.base_url}/chat/completions", headers=headers, json=payload
         )
-        response.raise_for_status()
+        _raise_for_status_with_log(response, self.base_url)
         data = response.json()
 
         choices = data.get("choices", [])
@@ -762,8 +774,7 @@ class OpenAICompatibleClient(BaseLLMClient):
         with self._http.stream(
             "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
         ) as resp:
-            resp.read() if resp.is_error else None
-            resp.raise_for_status()
+            _raise_for_status_with_log(resp, self.base_url)
             for line in resp.iter_lines():
                 if not line or not line.startswith("data: "):
                     continue
@@ -863,7 +874,7 @@ class OpenAICompatibleClient(BaseLLMClient):
             headers["Authorization"] = f"Bearer {self.api_key}"
         try:
             response = self._http.get(f"{self.base_url}/models", headers=headers)
-            response.raise_for_status()
+            _raise_for_status_with_log(response, self.base_url)
             data = response.json().get("data", [])
             ids = [str(m["id"]) for m in data if isinstance(m, dict) and m.get("id")]
             return sorted(ids)

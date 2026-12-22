@@ -88,6 +88,47 @@ class TestGatewayProviderErrorMapping:
         assert body["code"] == "provider_error"
         assert "Incorrect API key provided" in body["message"]
 
+    def test_openrouter_nested_metadata_error_is_surfaced_and_logged(self, caplog) -> None:
+        raw_nested = (
+            '{"status":400,"title":"Bad Request",'
+            '"detail":"Function id \'abc\': DEGRADED function cannot be invoked"}'
+        )
+
+        def _build() -> Exception:
+            req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+            resp = httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Provider returned error",
+                        "code": 400,
+                        "metadata": {
+                            "raw": raw_nested,
+                            "provider_name": "Nvidia",
+                        },
+                    }
+                },
+                request=req,
+            )
+            return httpx.HTTPStatusError("400", request=req, response=resp)
+
+        client, sid = _client_with_error(_build)
+        with caplog.at_level("ERROR", logger="hachi.gateway.errors"):
+            res = client.post(
+                f"/sessions/{sid}/messages",
+                json={"prompt": "hi"},
+                headers={"Authorization": "Bearer tok"},
+            )
+        assert res.status_code == 400
+        body = res.json()
+        assert body["code"] == "provider_error"
+        assert "Nvidia" in body["message"]
+        assert "DEGRADED function cannot be invoked" in body["message"]
+        assert any(
+            "400" in rec.getMessage() and "DEGRADED function cannot be invoked" in rec.getMessage()
+            for rec in caplog.records
+        )
+
     def test_openai_compat_http_502_maps_to_503_provider_unavailable(self) -> None:
         def _build() -> Exception:
             req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")

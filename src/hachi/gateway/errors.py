@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -100,10 +101,45 @@ _UPSTREAM_TRANSIENT_STATUSES: frozenset[int] = frozenset({500, 502, 503, 504, 52
 _CLIENT_FORWARDED_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 409, 422, 429})
 
 
-def _failed_turn_response(*, status_code: int, code: str, message: str) -> JSONResponse:
+def _failed_turn_response(
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    upstream_status: int | None = None,
+) -> JSONResponse:
     """Answer a request the model provider failed, and log why, with secrets removed."""
-    logger.error("Model error: %s", redact_secrets(message)[0])
+    redacted = redact_secrets(message)[0]
+    if upstream_status is not None:
+        logger.error("Model error: HTTP %d: %s", upstream_status, redacted)
+    else:
+        logger.error("Model error: %s", redacted)
     return error_response(status_code=status_code, code=code, message=message)
+
+
+def _format_nested_provider_error(err: dict[str, Any]) -> str:
+    """Include OpenRouter-style ``metadata.provider_name`` and ``metadata.raw`` details."""
+    base = str(err["message"]).strip()
+    meta = err.get("metadata")
+    if not isinstance(meta, dict):
+        return base
+    provider = meta.get("provider_name")
+    label = (
+        f"{base} ({provider.strip()})" if isinstance(provider, str) and provider.strip() else base
+    )
+    raw = meta.get("raw")
+    if not isinstance(raw, str) or not raw.strip():
+        return label
+    detail = raw.strip()
+    try:
+        nested = json.loads(detail)
+    except ValueError:
+        nested = None
+    if isinstance(nested, dict):
+        extracted = nested.get("detail") or nested.get("message")
+        if isinstance(extracted, str) and extracted.strip():
+            detail = extracted.strip()
+    return f"{label}: {detail[:300]}"
 
 
 def _extract_httpx_error_message(response: httpx.Response) -> str:
@@ -115,7 +151,7 @@ def _extract_httpx_error_message(response: httpx.Response) -> str:
     if isinstance(body, dict):
         err = body.get("error")
         if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
-            return str(err["message"]).strip()
+            return _format_nested_provider_error(err)
         if isinstance(err, str) and err.strip():
             return err.strip()
         msg = body.get("message") or body.get("detail")
@@ -146,9 +182,15 @@ def _anthropic_error_response(exc: BaseException) -> JSONResponse:
             status_code=503,
             code="provider_unavailable",
             message=f"AI provider temporarily unavailable: {message}",
+            upstream_status=status_code,
         )
     client_status = status_code if status_code in _CLIENT_FORWARDED_STATUSES else 400
-    return _failed_turn_response(status_code=client_status, code="provider_error", message=message)
+    return _failed_turn_response(
+        status_code=client_status,
+        code="provider_error",
+        message=message,
+        upstream_status=status_code,
+    )
 
 
 def register_provider_error_handlers(app: FastAPI) -> None:
@@ -187,12 +229,14 @@ def register_provider_error_handlers(app: FastAPI) -> None:
                 status_code=503,
                 code="provider_unavailable",
                 message=f"AI provider temporarily unavailable: {message}",
+                upstream_status=status_code,
             )
         client_status = status_code if status_code in _CLIENT_FORWARDED_STATUSES else 400
         return _failed_turn_response(
             status_code=client_status,
             code="provider_error",
             message=message,
+            upstream_status=status_code,
         )
 
     @app.exception_handler(httpx.RequestError)
