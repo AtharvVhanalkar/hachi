@@ -13,16 +13,28 @@ from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol
 
 from hachi.core.llm import Capability
 from hachi.core.providers.search import ExtractResult, SearchResult
-from hachi.core.resilience import HealthRecorder, RetryPolicy, resilient_call
+from hachi.core.resilience import HealthRecorder, ProviderHealth, RetryPolicy, resilient_call
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 logger = logging.getLogger(__name__)
 
 
-def _try_import_webrouter() -> Any:
+class _WebRouterClient(Protocol):
+    """Minimal subset of ``web_router.WebRouter`` used by this adapter."""
+
+    def search(self, query: str, *, max_results: int) -> object: ...
+
+    def extract(self, url: str, *, format: str) -> object: ...
+
+
+def _try_import_webrouter() -> ModuleType | None:
     """Return the ``web_router`` module, or ``None`` if it is not installed."""
     try:
         return importlib.import_module("web_router")
@@ -30,11 +42,30 @@ def _try_import_webrouter() -> Any:
         return None
 
 
-def _item_field(item: Any, name: str, default: Any = None) -> Any:
+def _item_field(item: object, name: str, default: object = None) -> object:
     """Read *name* from either a mapping or an object returned by WebRouter."""
-    if isinstance(item, dict):
+    if isinstance(item, Mapping):
         return item.get(name, default)
     return getattr(item, name, default)
+
+
+def _as_items(value: object) -> Sequence[object]:
+    """Return *value* when it is a non-string sequence, else an empty tuple."""
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return value
+    return ()
+
+
+def _parse_score(value: object) -> float | None:
+    """Convert a provider score value to float when supported."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
 
 
 class WebRouterSearchProvider:
@@ -63,9 +94,9 @@ class WebRouterSearchProvider:
         self._policy = retry_policy or RetryPolicy()
         self._recorder = HealthRecorder(provider_name, self._policy)
         self.name: str = provider_name
-        self._client: Any | None = None
+        self._client: _WebRouterClient | None = None
 
-    def _get_client(self) -> Any:
+    def _get_client(self) -> _WebRouterClient:
         """Return or lazily construct the keyless WebRouter client.
 
         Raises:
@@ -83,11 +114,12 @@ class WebRouterSearchProvider:
             )
 
         try:
-            self._client = webrouter_mod.WebRouter(use_environment=False)
+            client: _WebRouterClient = webrouter_mod.WebRouter(use_environment=False)
         except Exception as exc:
             raise RuntimeError(f"Failed to initialize WebRouter client: {exc}") from exc
 
-        return self._client
+        self._client = client
+        return client
 
     def capabilities(self) -> set[Capability]:
         """Advertise ``{WEB_SEARCH}`` only; no crawl capability."""
@@ -113,17 +145,15 @@ class WebRouterSearchProvider:
 
         def _call() -> list[SearchResult]:
             raw = client.search(query, max_results=limit)
-            raw_results = _item_field(raw, "results") or []
             results: list[SearchResult] = []
-            for item in raw_results:
+            for item in _as_items(_item_field(raw, "results")):
                 snippet = _item_field(item, "description") or _item_field(item, "content") or ""
-                score_raw = _item_field(item, "score")
                 results.append(
                     SearchResult(
                         title=str(_item_field(item, "title") or ""),
                         url=str(_item_field(item, "url") or ""),
                         snippet=str(snippet),
-                        score=float(score_raw) if score_raw is not None else None,
+                        score=_parse_score(_item_field(item, "score")),
                     )
                 )
             return results
@@ -146,7 +176,7 @@ class WebRouterSearchProvider:
 
         def _call() -> ExtractResult:
             raw = client.extract(url, format="markdown")
-            documents = _item_field(raw, "documents") or []
+            documents = _as_items(_item_field(raw, "documents"))
             if documents:
                 doc = documents[0]
                 title = _item_field(doc, "title")
@@ -171,6 +201,6 @@ class WebRouterSearchProvider:
             "Use extract() for single-page content extraction."
         )
 
-    def health(self) -> Any:
+    def health(self) -> ProviderHealth:
         """Return the current circuit-breaker health snapshot."""
         return self._recorder.snapshot()
