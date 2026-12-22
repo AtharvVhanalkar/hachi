@@ -33,7 +33,7 @@ def _raise_for_status_with_log(response: httpx.Response, base_url: str) -> None:
         return
     with suppress(httpx.ResponseNotRead, httpx.StreamError):
         response.read()
-    snippet = redact_secrets(response.text.strip()[:500])[0] if response.text else ""
+    snippet = redact_secrets(response.text.strip())[0][:500] if response.text else ""
     logger.warning("LLM provider HTTP %d from %s: %s", response.status_code, base_url, snippet)
     response.raise_for_status()
 

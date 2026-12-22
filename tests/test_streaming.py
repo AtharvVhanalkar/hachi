@@ -265,6 +265,9 @@ def _make_mock_stream_response(lines_body: str) -> MagicMock:
     mock_resp = MagicMock()
     mock_resp.__enter__ = MagicMock(return_value=mock_resp)
     mock_resp.__exit__ = MagicMock(return_value=False)
+    mock_resp.is_error = False
+    mock_resp.status_code = 200
+    mock_resp.text = ""
     mock_resp.raise_for_status = MagicMock()
     mock_resp.iter_lines = MagicMock(return_value=iter(lines_body.splitlines()))
     return mock_resp
@@ -320,6 +323,9 @@ def test_openai_stream_splits_cached_prompt_tokens() -> None:
 def test_openai_generate_splits_cached_prompt_tokens() -> None:
     client = _make_openai_client()
     resp = MagicMock()
+    resp.is_error = False
+    resp.status_code = 200
+    resp.text = ""
     resp.raise_for_status = MagicMock()
     resp.json = MagicMock(
         return_value={
@@ -584,6 +590,9 @@ def test_openai_generate_still_works_after_refactor() -> None:
                     "usage": {"prompt_tokens": 4, "completion_tokens": 2},
                 }
             ),
+            is_error=False,
+            status_code=200,
+            text="",
             raise_for_status=MagicMock(),
         )
     )
@@ -631,6 +640,9 @@ def test_openai_generate_malformed_tool_json_sets_parse_error(caplog: Any) -> No
                     "usage": {"prompt_tokens": 4, "completion_tokens": 2},
                 }
             ),
+            is_error=False,
+            status_code=200,
+            text="",
             raise_for_status=MagicMock(),
         )
     )
@@ -792,6 +804,9 @@ def test_openai_generate_surfaces_finish_reason() -> None:
                     "usage": {"prompt_tokens": 4, "completion_tokens": 2},
                 }
             ),
+            is_error=False,
+            status_code=200,
+            text="",
             raise_for_status=MagicMock(),
         )
     )

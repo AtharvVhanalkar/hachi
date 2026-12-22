@@ -53,6 +53,10 @@ def test_can_switch_enforced_by_allowlist() -> None:
 
 # --- client list_models --------------------------------------------------
 class _FakeResponse:
+    is_error = False
+    status_code = 200
+    text = ""
+
     def __init__(self, payload: dict[str, Any]) -> None:
         self._payload = payload
 

@@ -129,6 +129,33 @@ class TestGatewayProviderErrorMapping:
             for rec in caplog.records
         )
 
+    def test_openai_compat_client_logs_redacted_http_error_body(self, caplog, monkeypatch) -> None:
+        from hachi.core.llm import Message, OpenAICompatibleClient
+
+        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+        # Place the secret across the 500-char boundary to prove full text is redacted before slice.
+        error_text = ("x" * 485) + secret
+        client = OpenAICompatibleClient(
+            base_url="https://openrouter.ai/api/v1", model="m", api_key="dummy"
+        )
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        resp = httpx.Response(400, text=error_text, request=req)
+        monkeypatch.setattr(client._http, "post", lambda *_a, **_k: resp)
+        try:
+            with (
+                caplog.at_level("WARNING", logger="hachi.core.llm._client"),
+                pytest.raises(httpx.HTTPStatusError),
+            ):
+                client.generate(messages=[Message(role="user", content="hi")])
+        finally:
+            client.close()
+
+        assert any(
+            "LLM provider HTTP 400 from https://openrouter.ai/api/v1:" in rec.getMessage()
+            and secret not in rec.getMessage()
+            for rec in caplog.records
+        )
+
     def test_openai_compat_http_502_maps_to_503_provider_unavailable(self) -> None:
         def _build() -> Exception:
             req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
