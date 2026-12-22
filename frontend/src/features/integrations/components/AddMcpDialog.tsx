@@ -2,6 +2,7 @@ import { Icon } from '../../../components/icons/Icon';
 import { Button } from '../../../components/ui/Button';
 import { Modal } from '../../../components/ui/Modal';
 import type { McpTransport } from '../mcpData';
+import { isMcpFormDirty } from '../mcpForm';
 import styles from './AddMcpDialog.module.css';
 import { DialogHeader } from './DialogHeader';
 import dialog from './dialog.module.css';
@@ -31,7 +32,7 @@ export function AddMcpDialog({ onClose }: AddMcpDialogProps) {
         if (!submitting) onClose();
       }}
       titleId="add-mcp-dialog-title"
-      dirtyGuard={submitting}
+      dirtyGuard={submitting || isMcpFormDirty(state)}
       width={520}
     >
       <DialogHeader

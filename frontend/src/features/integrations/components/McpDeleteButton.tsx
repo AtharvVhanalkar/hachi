@@ -62,7 +62,7 @@ export function McpDeleteButton({ serverName }: McpDeleteButtonProps) {
       aria-label={confirmDelete ? `Confirm remove ${serverName}` : `Remove ${serverName}`}
       title={confirmDelete ? 'Click again to confirm removal' : 'Remove server'}
     >
-      <Icon name="minus" size={13} />
+      <Icon name="trash" size={13} />
       {confirmDelete && <span>Remove?</span>}
     </button>
   );

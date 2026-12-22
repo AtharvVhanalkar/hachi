@@ -40,7 +40,7 @@ export function McpServerRow({ server, isLast }: McpServerRowProps) {
   const rowClass = [styles.row, isLast && styles.last, !isEnabled && styles.disabled]
     .filter(Boolean)
     .join(' ');
-  const toggleLabel = isEnabled ? 'Disable server' : 'Enable server';
+  const toggleLabel = `Enable ${server.name}`;
 
   return (
     <div className={rowClass}>

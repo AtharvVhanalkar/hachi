@@ -139,12 +139,12 @@ export function SetupWizard() {
 
   // In onboard mode: show 5 progress dots. In edit-provider: just one dot.
   const setupDots = isEditProvider
-    ? ['var(--hachi-brand)']
+    ? ['var(--hachi-trust)']
     : [0, 1, 2, 3, 4].map((i) =>
         i === step
-          ? 'var(--hachi-brand)'
+          ? 'var(--hachi-trust)'
           : i < step
-            ? 'var(--hachi-brand-tint)'
+            ? 'var(--hachi-trust-tint)'
             : 'var(--hachi-line)',
       );
 
@@ -574,11 +574,9 @@ function Step2({ currentSafety, onPick }: { currentSafety: string; onPick: (v: s
           const dir = e.key === 'ArrowDown' ? 1 : -1;
           const next = SAFETY_LEVELS[(idx + dir + SAFETY_LEVELS.length) % SAFETY_LEVELS.length];
           onPick(next.k);
-          requestAnimationFrame(() => {
-            (
-              e.currentTarget.querySelector(`[data-safety-level="${next.k}"]`) as HTMLElement | null
-            )?.focus();
-          });
+          e.currentTarget
+            .querySelector<HTMLButtonElement>(`[data-safety-level="${next.k}"]`)
+            ?.focus();
         }}
       >
         {SAFETY_LEVELS.map((lvl) => {
@@ -612,9 +610,9 @@ function SafetyOption({
   selected: boolean;
   onClick: () => void;
 }) {
-  const bg = selected ? 'var(--hachi-brand-tint)' : 'var(--hachi-canvas)';
-  const dotBorder = selected ? 'var(--hachi-brand)' : 'var(--hachi-line)';
-  const dotBg = selected ? 'var(--hachi-brand)' : 'transparent';
+  const bg = selected ? 'var(--hachi-trust-tint)' : 'var(--hachi-canvas)';
+  const dotBorder = selected ? 'var(--hachi-trust)' : 'var(--hachi-line)';
+  const dotBg = selected ? 'var(--hachi-trust)' : 'transparent';
 
   return (
     <button
@@ -632,7 +630,7 @@ function SafetyOption({
         textAlign: 'left',
         padding: 14,
         borderRadius: 12,
-        border: selected ? '1px solid var(--hachi-brand)' : undefined,
+        border: selected ? '1px solid var(--hachi-trust)' : undefined,
         background: bg,
         cursor: 'pointer',
         font: 'inherit',

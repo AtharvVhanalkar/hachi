@@ -1,4 +1,5 @@
 .table {
+  container-type: inline-size;
   overflow: hidden;
 }
 
@@ -90,6 +91,7 @@
   font-family: var(--font-mono);
   font-size: 13px;
   color: var(--hachi-ink);
+  overflow-wrap: anywhere;
 }
 
 .serverError {
@@ -162,21 +164,34 @@
   font: 500 13px var(--font-body);
 }
 
-/* On phones only the name and status columns fit. */
-@media (max-width: 767px) {
-  .header span:nth-child(n + 3),
-  .row > span:nth-child(n + 2) {
+/* The sidebar can leave a tablet less room than a landscape phone (#777). */
+@container (max-width: 41rem) {
+  .header {
     display: none;
   }
 
-  .header span:nth-child(2) {
-    display: inline;
+  .row {
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+    padding-top: var(--space-4);
+  }
+
+  .name {
+    flex: 1 1 60%;
+  }
+
+  .status {
     width: auto;
   }
 
-  .row > span:nth-child(2) {
-    display: inline-flex;
+  .tools,
+  .transport,
+  .uptime {
     width: auto;
-    flex-shrink: 0;
+    text-align: left;
+  }
+
+  .enabled {
+    width: auto;
   }
 }

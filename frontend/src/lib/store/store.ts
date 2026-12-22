@@ -6,6 +6,7 @@
 
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
 import { USE_MOCKS, registerReconnectCallback } from '../data/client';
 import {
   allowLeashLive,
@@ -109,7 +110,7 @@ interface RunQueueItem {
 // ============================================================
 // State shape
 // ============================================================
-interface State {
+interface State extends ConversationHistory {
   // persisted
   operator: boolean;
   theme: 'light' | 'dark' | 'auto';
@@ -375,7 +376,7 @@ let _runStart = 0;
 
 const CHAT_MESSAGES_MAX = 400;
 
-function capMessages(messages: ChatMessage[]): ChatMessage[] {
+export function capMessages(messages: ChatMessage[]): ChatMessage[] {
   if (messages.length <= CHAT_MESSAGES_MAX) return messages;
   return messages.slice(-CHAT_MESSAGES_MAX);
 }
@@ -472,6 +473,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   streaming: false,
   inContext: null,
   messages: [],
+  ...initialHistory,
   composer: '',
   pendingAttachments: [],
   homeInput: '',

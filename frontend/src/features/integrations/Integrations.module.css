@@ -53,6 +53,20 @@
   color: var(--hachi-working-fg);
 }
 
+/* Kept for narrow container queries and layout-rules.test.ts (#777). */
+.servers {
+  container-type: inline-size;
+  border: var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--hachi-surface);
+  overflow: hidden;
+}
+
+.serverName {
+  overflow-wrap: anywhere;
+  font: var(--text-mono);
+}
+
 @media (max-width: 767px) {
   .header {
     height: auto;

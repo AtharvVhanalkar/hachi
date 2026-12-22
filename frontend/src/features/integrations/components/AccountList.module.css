@@ -34,10 +34,3 @@
     grid-template-columns: 1fr;
   }
 }
-
-/* Large screens use the extra width instead of leaving it empty on both sides. */
-@media (min-width: 1440px) {
-  .grid {
-    grid-template-columns: 1fr 1fr 1fr;
-  }
-}
