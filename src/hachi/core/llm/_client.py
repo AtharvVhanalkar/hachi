@@ -29,12 +29,12 @@ logger = logging.getLogger(__name__)
 
 def _raise_for_status_with_log(response: httpx.Response, base_url: str) -> None:
     """Log a redacted upstream HTTP error body and raise on non-2xx responses."""
-    if not response.is_error:
-        return
-    with suppress(httpx.ResponseNotRead, httpx.StreamError):
-        response.read()
-    snippet = redact_secrets(response.text.strip())[0][:500] if response.text else ""
-    logger.warning("LLM provider HTTP %d from %s: %s", response.status_code, base_url, snippet)
+    if response.is_error:
+        snippet = ""
+        with suppress(httpx.ResponseNotRead, httpx.StreamError):
+            response.read()
+            snippet = redact_secrets(response.text.strip())[0][:500]
+        logger.warning("LLM provider HTTP %d from %s: %s", response.status_code, base_url, snippet)
     response.raise_for_status()
 
 

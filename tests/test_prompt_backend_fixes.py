@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -89,6 +90,7 @@ class TestGatewayProviderErrorMapping:
         assert "Incorrect API key provided" in body["message"]
 
     def test_openrouter_nested_metadata_error_is_surfaced_and_logged(self, caplog) -> None:
+        """BB-355: Surface nested provider details and the HTTP status in logs."""
         raw_nested = (
             '{"status":400,"title":"Bad Request",'
             '"detail":"Function id \'abc\': DEGRADED function cannot be invoked"}'
@@ -130,9 +132,8 @@ class TestGatewayProviderErrorMapping:
         )
 
     def test_openai_compat_client_logs_redacted_http_error_body(self, caplog, monkeypatch) -> None:
-        from hachi.core.llm import Message, OpenAICompatibleClient
-
-        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+        """BB-355: Redact the complete provider error before truncating the log body."""
+        secret = "-".join(("sk", "proj", "abcdefghijklmnopqrstuvwxyz123456"))
         # Place the secret across the 500-char boundary to prove full text is redacted before slice.
         error_text = ("x" * 485) + secret
         client = OpenAICompatibleClient(
@@ -152,7 +153,8 @@ class TestGatewayProviderErrorMapping:
 
         assert any(
             "LLM provider HTTP 400 from https://openrouter.ai/api/v1:" in rec.getMessage()
-            and secret not in rec.getMessage()
+            and "[REDACTED" in rec.getMessage()
+            and secret[:15] not in rec.getMessage()
             for rec in caplog.records
         )
 
@@ -237,6 +239,64 @@ class TestOpenAICompatHeadersAndStreamErrors:
         try:
             assert client._http.headers["x-custom-session"] == "sess-42"
             assert client._http.headers["X-Org"] == "acme"
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("status_code", [302, 307])
+    @pytest.mark.parametrize("operation", ["generate", "generate_stream", "list_models"])
+    def test_client_rejects_redirect_responses(self, status_code: int, operation: str) -> None:
+        """BB-356: Reject redirect responses in every client operation."""
+        requests: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                status_code,
+                headers={"Location": "https://example.com/redirected"},
+                json={"data": [{"id": "redirected-model"}]},
+            )
+
+        client = OpenAICompatibleClient(base_url="https://example.com/v1", model="m")
+        client._http.close()
+        client._http = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            if operation == "list_models":
+                assert client.list_models() == []
+            else:
+                with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                    if operation == "generate":
+                        client.generate([Message(role="user", content="hi")])
+                    else:
+                        list(client.generate_stream([Message(role="user", content="hi")]))
+                assert exc_info.value.response.status_code == status_code
+                assert exc_info.value.request == requests[0]
+            assert len(requests) == 1
+        finally:
+            client.close()
+
+    def test_unreadable_error_body_preserves_http_status_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """BB-356: A failed body read must not hide the upstream HTTP status error."""
+
+        class _FailedStream(httpx.SyncByteStream):
+            def __iter__(self) -> Iterator[bytes]:
+                raise httpx.StreamError("Error body is unavailable")
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, stream=_FailedStream())
+
+        client = OpenAICompatibleClient(base_url="https://example.com/v1", model="m")
+        client._http.close()
+        client._http = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            with (
+                caplog.at_level("WARNING", logger="hachi.core.llm._client"),
+                pytest.raises(httpx.HTTPStatusError) as exc_info,
+            ):
+                list(client.generate_stream([Message(role="user", content="hi")]))
+            assert exc_info.value.response.status_code == 400
+            assert "LLM provider HTTP 400 from https://example.com/v1:" in caplog.text
         finally:
             client.close()
 
