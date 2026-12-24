@@ -3717,6 +3717,25 @@ for (const logo of logos) {
 - Avoid: select `RegistryApprover` whenever `session_id` is present without an in-process handler, enforce persisted permission toggles in the execution loop, and rewrite `device-permissions.og` atomically whenever an explicit `settings.toml` tier changes or drifts.
 - Locked by: `tests/test_permission_approver_and_tier_sync.py`.
 
+### BB-360: Provider HTTP errors dropped nested error details and status codes from logs
+
+- Symptom: When OpenRouter or another OpenAI-compatible provider returned a non-2xx error (such as HTTP 400 with nested `error.metadata.raw` and `error.metadata.provider_name`), `gateway.log` showed only the httpx status line or the generic wrapper `"Provider returned error"` without the HTTP status code, provider name, or nested reason.
+- Root cause: `_extract_httpx_error_message` stopped at `error.message` without inspecting `error.metadata`, `_failed_turn_response` omitted the upstream HTTP status code from the log message, and `OpenAICompatibleClient` called `raise_for_status()` without logging the redacted error body.
+- Fix: Added `_format_nested_provider_error` in `src/hachi/gateway/errors.py` to include `metadata.provider_name` and JSON `detail`/`message` (or truncated raw text) from `metadata.raw`, logged `Model error: HTTP <status>: <message>` in `_failed_turn_response`, and added `_raise_for_status_with_log` in `src/hachi/core/llm/_client.py` to log redacted error bodies on non-2xx responses.
+- Avoid: Always redact and log the upstream HTTP status code and nested provider error detail before raising or turning a provider error into a gateway response.
+- Locked by: `tests/test_prompt_backend_fixes.py::TestGatewayProviderErrorMapping` (`test_openrouter_nested_metadata_error_is_surfaced_and_logged`, `test_openai_compat_client_logs_redacted_http_error_body`).
+
+### BB-361: Provider error logging skipped redirect errors and hid unreadable HTTP errors
+
+- Symptom: `generate` and `generate_stream` accepted HTTP 302 and 307 responses instead of raising `HTTPStatusError`, and `list_models` accepted model data returned with redirects.
+  A failed streaming error-body read raised `ResponseNotRead` instead of the upstream status error.
+- Root cause: `_raise_for_status_with_log` returned when `is_error` was false, but httpx also rejects redirects and informational responses.
+  It accessed `response.text` outside the block that suppressed body-read errors.
+- Fix: Call `raise_for_status()` for every response, and keep reading and redacting the body inside the same guarded block.
+  Build the redaction fixture key at runtime so the tracked-file secret scan accepts the test.
+- Avoid: Diagnostic logging must preserve the HTTP client's status-error behavior even when the error body is unavailable.
+- Locked by: `tests/test_prompt_backend_fixes.py::TestOpenAICompatHeadersAndStreamErrors` (`test_client_rejects_redirect_responses`, `test_unreadable_error_body_preserves_http_status_error`), `tests/test_secret_scanner_tree.py::test_repo_tree_scans_clean_with_committed_allowlist`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
