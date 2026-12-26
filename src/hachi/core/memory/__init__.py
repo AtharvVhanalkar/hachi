@@ -20,6 +20,7 @@ from hachi.core.memory._conversation import ConversationMemory, IterationState
 from hachi.core.memory._embeddings import (
     MINILM_NAME,
     EmbeddingError,
+    EmbeddingModelNotDownloadedError,
     MiniLMEmbedder,
     download_minilm,
 )
@@ -56,6 +57,7 @@ from hachi.core.memory._records import (
     MemoryRecords,
     QuarantinedWrite,
 )
+from hachi.core.memory._rewind import TurnCheckpoint
 from hachi.core.memory._session import MemoryManager, build_episode_summary, extract_facts
 from hachi.core.memory._snapshot import file_snapshot
 from hachi.core.memory._vectors import VectorStore, vector_search_supported
@@ -72,6 +74,7 @@ __all__ = [
     "ConversationMemory",
     "Delegation",
     "EmbeddingError",
+    "EmbeddingModelNotDownloadedError",
     "FTS5MemoryProvider",
     "GardeningProposal",
     "GardeningResult",
@@ -94,6 +97,7 @@ __all__ = [
     "ProposalKind",
     "QuarantinedWrite",
     "SqliteMemoryProvider",
+    "TurnCheckpoint",
     "VectorStore",
     "add_episodes",
     "back_up_memory",

@@ -567,6 +567,19 @@ def probe_provider_connection(
     )
 
 
+def _headers_answer(answers: dict[str, Any], current: dict[str, str]) -> dict[str, str]:
+    """Return the provider headers a plan asks for.
+
+    A plan without ``headers`` keeps *current*, and an empty mapping clears them.
+    """
+    if "headers" not in answers:
+        return current
+    raw = answers["headers"]
+    if not isinstance(raw, dict):
+        raise ValueError("provider.headers must be a mapping of header names to values")
+    return {str(name): str(value) for name, value in raw.items()}
+
+
 def resolve_provider_model(
     kind: str,
     model: str | None,
@@ -697,6 +710,7 @@ class OnboardingService:
         kind: str,
         api_key_env: str | None = None,
         api_key: str | None = None,
+        base_url: str | None = None,
     ) -> tuple[bool, str]:
         """Check that a provider is usable BEFORE the first chat.
 
@@ -705,7 +719,7 @@ class OnboardingService:
         users. This
         validates the provider kind and that an API key is actually resolvable
         (passed directly, or present in the named/conventional environment
-        variable). Local providers (ollama) need no key.
+        variable). Local providers (ollama) and keyless custom endpoints need no key.
 
         Returns ``(ok, message)`` where ``message`` is human-friendly guidance.
         """
@@ -714,8 +728,8 @@ class OnboardingService:
             return False, (
                 f"Unknown provider '{kind}'. Choose one of: {', '.join(sorted(_PROVIDER_KINDS))}."
             )
-        if kind_n in _KEYLESS_PROVIDERS:
-            return True, "Local provider. No API key required."
+        if not provider_requires_api_key(kind_n, base_url=base_url, api_key_env=api_key_env):
+            return True, "Local or keyless endpoint. No API key required."
 
         env_name = (api_key_env or default_api_key_env_for(kind_n)).strip()
         resolved = api_key or (read_env(env_name) if env_name else None)
@@ -871,6 +885,7 @@ class OnboardingService:
                     previous_kind=current_provider_kind,
                     previous_model=current_provider_model,
                 )
+            config.provider.headers = _headers_answer(provider, config.provider.headers)
 
             # API key handling. The web wizard sends the raw key as `api_key`;
             # older clients sent it as `api_key_ref`. A raw secret must never land

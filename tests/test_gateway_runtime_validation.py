@@ -68,7 +68,7 @@ class _StoreBackedAgent:
             RuntimeEvent(name=name, payload=payload, timestamp="2026-06-06T10:00:00")
         )
 
-    def chat(self, prompt: str) -> str:
+    def chat(self, prompt: str, *, turn: object = None) -> str:
         self.emit("text.stream.delta", {"text": prompt})
         return f"echo:{prompt}"
 
@@ -79,7 +79,12 @@ class _StoreBackedAgent:
         return self._read_models.read_events_since(after, limit=limit)
 
 
-def _fake_boot_agent(on_event=None, on_permission_request=None, resume_session_id=None):
+def _fake_boot_agent(
+    on_event=None,
+    on_permission_request=None,
+    resume_session_id=None,
+    session_id=None,
+):
     return _StoreBackedAgent()
 
 

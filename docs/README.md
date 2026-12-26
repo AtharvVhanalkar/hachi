@@ -17,6 +17,7 @@ Start with the [README](../README.md) for what Hachi is and how to install it.
 - [ObjectGraph format](reference/objectgraph-spec.md): the `.og` format, the reasoning behind it, and how the reader and transpiler work.
 - [Benchmark](reference/benchmark.md): how the `.og` token-savings number is measured.
 - [Memory recall benchmark](reference/memory-benchmark.md): how well each memory backend finds what Hachi stored, with the current results.
+- [Product baseline](reference/product-baseline.md): measured 0.4.0 setup, eval, skill, memory, gate, and test baselines.
 - [`.og` security](reference/og-security.md): the trust tiers for skill files.
 - [Normative spec](../spec/og-spec-v1.0.md) and its [conformance fixtures](../spec/conformance/README.md): the machine-checked definition of the format.
 
@@ -33,7 +34,7 @@ Start with the [README](../README.md) for what Hachi is and how to install it.
 ## Design
 
 - [TUI spec](design/hachi-tui-spec.md) and [web UI requirements](design/hachi-web-ui-requirements.md).
-- [Backend API gaps](web/backend-api-gaps.md): frontend features that still need gateway support.
+- [Backend API gaps](web/backend-api-gaps.md): the historical 2026-06 gateway gap record, kept for context.
 - [Brand assets](brand/): the logo marks, app icon, and design tokens.
 
 Running logs keep uppercase names (`DECISIONS.md`); everything else uses kebab-case.

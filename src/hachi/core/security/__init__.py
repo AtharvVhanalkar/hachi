@@ -21,7 +21,14 @@ if TYPE_CHECKING:
     from hachi.core.security._credential_vault import CredentialVault
     from hachi.core.security._dotenv_store import remove_dotenv_value, write_dotenv_value
     from hachi.core.security._memory_guard import scan
-    from hachi.core.security._net_guard import ValidationResult, ip_is_public, validate_outbound_url
+    from hachi.core.security._net_guard import (
+        ValidationResult,
+        fetch_pinned_bytes,
+        ip_is_public,
+        pin_url_candidates,
+        pin_url_to_resolved_ip,
+        validate_outbound_url,
+    )
     from hachi.core.security._permissions import (
         InteractivePermissionGate,
         PermissionDecision,
@@ -29,6 +36,15 @@ if TYPE_CHECKING:
         PermissionRequest,
         generate_permissions_og,
         permissions_hint,
+    )
+    from hachi.core.security._policy_wiring import (
+        AskBeforePolicy,
+        build_action_approver,
+        check_tool_ask_before,
+        confirm_spend_over_threshold,
+        read_explicit_settings_tier,
+        reconcile_permissions_gate,
+        sync_permissions_og_tier,
     )
     from hachi.core.security._process_containment import run_contained
     from hachi.core.security._rate_limit import OutboundRateLimiter, RateLimiter
@@ -72,7 +88,10 @@ _EXPORTS = {
     "write_dotenv_value": "_dotenv_store",
     "scan": "_memory_guard",
     "ValidationResult": "_net_guard",
+    "fetch_pinned_bytes": "_net_guard",
     "ip_is_public": "_net_guard",
+    "pin_url_candidates": "_net_guard",
+    "pin_url_to_resolved_ip": "_net_guard",
     "validate_outbound_url": "_net_guard",
     "InteractivePermissionGate": "_permissions",
     "PermissionDecision": "_permissions",
@@ -80,6 +99,13 @@ _EXPORTS = {
     "PermissionRequest": "_permissions",
     "generate_permissions_og": "_permissions",
     "permissions_hint": "_permissions",
+    "AskBeforePolicy": "_policy_wiring",
+    "build_action_approver": "_policy_wiring",
+    "check_tool_ask_before": "_policy_wiring",
+    "confirm_spend_over_threshold": "_policy_wiring",
+    "read_explicit_settings_tier": "_policy_wiring",
+    "reconcile_permissions_gate": "_policy_wiring",
+    "sync_permissions_og_tier": "_policy_wiring",
     "run_contained": "_process_containment",
     "OutboundRateLimiter": "_rate_limit",
     "RateLimiter": "_rate_limit",
@@ -107,6 +133,7 @@ __all__ = [
     "SECRET_STORE_TIMEOUT_S",
     "ActionApprover",
     "ArchiveSecurityError",
+    "AskBeforePolicy",
     "CredentialVault",
     "HandlerApprover",
     "InteractivePermissionGate",
@@ -122,9 +149,13 @@ __all__ = [
     "SecretStoreTimeoutError",
     "TreeScanError",
     "ValidationResult",
+    "build_action_approver",
+    "check_tool_ask_before",
+    "confirm_spend_over_threshold",
     "container_backend_available",
     "create_default_secret_store",
     "create_sandbox_backend",
+    "fetch_pinned_bytes",
     "generate_permissions_og",
     "get_approval_registry",
     "guard_untrusted",
@@ -132,7 +163,11 @@ __all__ = [
     "load_allowlist",
     "outbound_redaction_disabled",
     "permissions_hint",
+    "pin_url_candidates",
+    "pin_url_to_resolved_ip",
+    "read_explicit_settings_tier",
     "read_secret_store_backend",
+    "reconcile_permissions_gate",
     "redact_outbound",
     "redact_secrets",
     "redact_structure",
@@ -144,6 +179,7 @@ __all__ = [
     "scan_tree",
     "secret_fingerprint",
     "set_secret_with_timeout",
+    "sync_permissions_og_tier",
     "validate_outbound_url",
     "write_dotenv_value",
 ]

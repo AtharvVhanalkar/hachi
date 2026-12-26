@@ -20,7 +20,9 @@ import {
   loadApprovals,
 } from '../../../features/approvals/data';
 import { loadDailySpend } from './spend';
+import { extractInjectedAttachments } from './injectedAttachments';
 import * as recovery from './chat_recovery';
+import { bindTurn, keepTurns, type TurnSend } from './chatTurns';
 import { ensureNotificationPermission, notifyApprovalPending } from '../../notifications';
 import type { Session, ActionCard } from '../types';
 
@@ -346,6 +348,9 @@ function adaptSession(raw: GatewaySession, idx: number): Session {
 // ============================================================
 // 4. Session lifecycle helpers
 // ============================================================
+
+/** The gateway session this tab sends to, or null before its first send. */
+export const getLiveSessionId = (): string | null => _liveSessionId;
 
 /** Create a new gateway session and cache the id. Throws on failure. */
 async function ensureSession(): Promise<string> {
@@ -745,6 +750,7 @@ export async function startTaskLive(
   text: string,
   hachiMsgId: number,
   attachmentIds: string[] = [],
+  turn: TurnSend = {},
 ): Promise<void> {
   // Cancel any in-flight stream first
   abortSse();
@@ -814,7 +820,7 @@ export async function startTaskLive(
   // Fire the POST in the background. We don't await the full response
   // because the turn streams via SSE. The POST response is the blocking
   // fallback; we rely on SSE events for incremental updates.
-  const postPromise = apiSend<{ session_id: string; response: string }>(
+  const postPromise = apiSend<{ session_id: string; response: string; turn_id?: string | null }>(
     'POST',
     `/sessions/${sessionId}/messages`,
     // Ingress idempotency: key the turn on the (stable) assistant-bubble id.
@@ -824,10 +830,12 @@ export async function startTaskLive(
       prompt: text,
       attachment_ids: attachmentIds,
       idempotency_key: buildTurnKey(_PAGE_NONCE, hachiMsgId),
+      rewind_to_turn_id: turn.rewindTo,
     },
     signal,
   )
     .then((res) => {
+      bindTurn(hachiMsgId, text, sessionId, res.turn_id);
       // If SSE didn't deliver a completed event (e.g. gateway closed stream early),
       // use the blocking response as the final text.
       const store = useStore.getState();
@@ -864,6 +872,7 @@ export async function startTaskLive(
         persistSessionId(null);
         _cursor = 0;
         abortSse();
+        if (turn.onFailure?.(err, true)) return;
 
         const store = useStore.getState();
         const resetText = recovery.applySessionReset(store, hachiMsgId, isSessionExpired);
@@ -905,6 +914,7 @@ export async function startTaskLive(
         return;
       }
 
+      if (turn.onFailure?.(err, false)) return;
       const store = useStore.getState();
       if (store.streaming && _hachiMsgId === hachiMsgId) {
         // HACHI-010: abort the SSE reader so it doesn't linger until idle timeout.
@@ -1170,32 +1180,11 @@ async function loadSessionEventsWindow(
   return { events: boundedEvents, lastSeq };
 }
 
+export { extractInjectedAttachments };
+
 /**
  * Replay an ordered list of gateway event records into a ChatMessage array.
  *
-/**
- * Strip tool-protocol injection blocks from a user message and return the
- * attachments they described.
- *
- * Pattern (multiline, global):
- *   \n?[Attached image|file: <name>]\n(Use the <tool> tool with path: <path>)
- *
- * Applied only to `role === 'you'` history messages, never to the live send path.
- */
-export function extractInjectedAttachments(text: string): {
-  text: string;
-  attachments: { name: string }[];
-} {
-  const attachments: { name: string }[] = [];
-  const pattern = /\n?\[Attached (?:image|file): ([^\]]+)\]\n\(Use the \w+ tool with path:[^)]*\)/g;
-  const cleaned = text.replace(pattern, (_match, name: string) => {
-    attachments.push({ name });
-    return '';
-  });
-  return { text: cleaned.trimEnd(), attachments };
-}
-
-/**
  * The gateway's GET /sessions/{id}/events endpoint returns the same event
  * envelopes that the SSE stream emits in real-time (confirmed by inspecting
  * events/_taxonomy.py). We walk them in order:
@@ -1408,7 +1397,7 @@ export async function loadConversationHistory(): Promise<void> {
     return;
   }
 
-  useStore.getState().hydrate({ messages: reconstructed });
+  useStore.getState().hydrate({ messages: keepTurns(reconstructed) });
 }
 
 /**
@@ -1568,6 +1557,7 @@ export async function loadSessions(): Promise<void> {
     // We deliberately do NOT also sum session costs here; that produced a
     // second, diverging value for the same number (the inconsistency users saw).
     useStore.getState().hydrate({ sessions: adapted });
+    useStore.getState().setLoaded('sessions');
     useStore.getState().setReconnecting(false);
   } catch {
     // Do NOT wipe the list on a transient error: a stale list beats an empty

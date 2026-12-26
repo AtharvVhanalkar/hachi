@@ -13,6 +13,7 @@ from hachi.core.config import get_hachi_paths
 from hachi.core.sessions import SessionStore
 from hachi.gateway.control_plane import ConnectRequest, GatewayEvent, GatewayProtocolError
 from hachi.gateway.orchestrator import AgentSession, boot_agent
+from hachi.gateway.turns import TurnRequest
 from hachi.jobs import ScheduleStore
 
 _logger = logging.getLogger(__name__)
@@ -163,17 +164,12 @@ class _RuntimeBase:
     def _boot_session_agent(
         self, session_id: str, resume_session_id: str | None = None
     ) -> AgentSession:
-        """Boot a fresh agent, optionally resuming a prior session's message history.
-
-        Args:
-            session_id: The new gateway session being created.
-            resume_session_id: If set, the prior SessionStore session whose transcript
-                to replay into the new agent's memory before the first turn.
-
-        Returns:
-            A booted :class:`AgentSession` ready to receive user input.
-        """
-        agent = boot_agent(on_event=self._on_event, resume_session_id=resume_session_id)
+        """Boot a fresh agent, optionally replaying *resume_session_id* history."""
+        agent = boot_agent(
+            on_event=self._on_event,
+            resume_session_id=resume_session_id,
+            session_id=session_id,
+        )
         # Expose the resident worker to the module-level readiness probe so it
         # can check worker liveness without coupling probe ↔ runtime instance.
         global _GATEWAY_RESIDENT_WORKER  # noqa: PLW0603
@@ -389,7 +385,7 @@ class _RuntimeBase:
                 # This fresh agent was never published. No chat can be using it.
                 _shutdown_agent(fresh, session_id, "stale agent reload")
 
-    def chat(self, session_id: str, prompt: str) -> str:
+    def chat(self, session_id: str, prompt: str, *, turn: TurnRequest | None = None) -> str:
         """Send *prompt* to the session's agent and return the reply.
 
         Concurrent calls for the **same** session are serialized via a per-session
@@ -397,7 +393,7 @@ class _RuntimeBase:
         **different** sessions proceed concurrently (each session has its own lock).
         The current agent is read after acquiring the lock so a queued call can
         run on a replacement installed during a reload. A closed session or a
-        new session generation is rejected.
+        new session generation is rejected. *turn* passes through to the agent.
         """
         with self._agents_lock:
             registered = self._agents.get(session_id)
@@ -417,7 +413,7 @@ class _RuntimeBase:
                     if agent is None:
                         raise GatewayProtocolError("Unknown session_id")
 
-                return agent.chat(prompt)
+                return agent.chat(prompt, turn=turn)
         finally:
             self._finish_agent_retirement(session_lock)
 

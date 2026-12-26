@@ -13,6 +13,7 @@ Runtime correctness:
     - Durable job queue for background work (replaces daemon threads)
 """
 
+import contextlib
 import importlib.util
 import logging
 import os
@@ -83,21 +84,27 @@ from hachi.core.obs.trace import bind as _bind_trace_ctx
 from hachi.core.obs.tracing import configure_from_env, span
 from hachi.core.security import (
     ActionApprover,
+    AskBeforePolicy,
     CredentialVault,
-    HandlerApprover,
     InteractivePermissionGate,
     PermissionDecision,
     PermissionGate,
     PermissionRequest,
-    PolicyApprover,
-    RegistryApprover,
     SecretStore,
+    build_action_approver,
     create_default_secret_store,
-    get_approval_registry,
+    read_explicit_settings_tier,
+    reconcile_permissions_gate,
 )
 from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
-from hachi.gateway.shared_services import ProcessSharedServices
+from hachi.gateway.shared_services import (
+    ProcessSharedServices,
+    open_run_state_store,
+    shutdown_session_resources,
+)
+from hachi.gateway.turn_rewind import TurnLog, TurnRewindMixin
+from hachi.gateway.turns import TurnRequest, new_turn_id
 from hachi.gateway.workspace import (
     get_skills_dir,
     get_workspace_dir,
@@ -116,7 +123,6 @@ from hachi.jobs import (
     JobStatus,
     JobWorker,
     ResidentWorkerThread,
-    SQLiteJobQueue,
 )
 from hachi.jobs.scheduler import (
     Schedule,
@@ -373,7 +379,7 @@ def _register_capability_setup_stub(
     tool_registry.register(schema, _handler)
 
 
-class AgentSession:
+class AgentSession(TurnRewindMixin):
     """A persistent session wrapping the execution loop.
 
     Memory architecture:
@@ -422,6 +428,7 @@ class AgentSession:
         # Per-session turn serialization: prevents concurrent chat() calls from
         # corrupting interleaved user/assistant/tool-pair message history.
         self._chat_lock = threading.Lock()
+        self._turn_log = TurnLog()
 
         # Session snapshot (rebuilt each turn to keep profile updates visible)
         self._memory_snapshot: str | None = None
@@ -453,6 +460,7 @@ class AgentSession:
 
         # Scheduler reference, set by boot_agent after ScheduleRunner starts.
         self._scheduler: Any = None
+        self._shared_services: ProcessSharedServices | None = None
 
         # When True, _enqueue_title_job uses handler_name= instead of
         # func= so the job survives a restart.  Set by boot_agent when
@@ -871,7 +879,12 @@ class AgentSession:
         # Register the new server's tools into the live tool registry
         server = self.mcp_manager._servers.get(cfg.name)
         if server is not None:
-            self.mcp_manager._register_server_tools(cfg.name, server, registry)
+            self.mcp_manager._register_server_tools(
+                cfg.name,
+                server,
+                registry,
+                approver=getattr(self, "action_approver", None),
+            )
         # BB-32: reclassify the new server's tools into "mcp" group and ensure
         # the group is always-on for the running loop so the LLM sees them
         # immediately without requiring a use_tools call.
@@ -914,7 +927,11 @@ class AgentSession:
             server was present and the change was applied in-session).
         """
         if active:
-            live = self.mcp_manager.register_server_tools(name, self.loop.registry)
+            live = self.mcp_manager.register_server_tools(
+                name,
+                self.loop.registry,
+                approver=getattr(self, "action_approver", None),
+            )
         else:
             live = name in self.mcp_manager._servers
             self.mcp_manager.unregister_server_tools(name, self.loop.registry)
@@ -1212,7 +1229,9 @@ class AgentSession:
     # Chat Entry Point
     # ==========================================
 
-    def chat(self, user_input: str, *, surface: str = "cli") -> str:  # always returns str
+    def chat(
+        self, user_input: str, *, surface: str = "cli", turn: TurnRequest | None = None
+    ) -> str:
         """Send a message to the agent and trigger the autonomous loop.
 
         Architecture:
@@ -1233,6 +1252,11 @@ class AgentSession:
             surface: The originating surface for this request, e.g. "cli", "tui",
                      "web", "webhook", or "schedule". Defaults to "cli". It is
                      recorded on the TurnContext.
+            turn: The id to run the turn under, when the caller names it. Without
+                  one, the turn gets a new id.
+
+        Returns:
+            The reply, always a string.
         """
         # Emit session.busy when another turn is already running so UIs can show
         # queued state. The acquire() then blocks until the current turn finishes.
@@ -1241,14 +1265,15 @@ class AgentSession:
             self._chat_lock.acquire()  # blocks until the current turn is done
 
         try:
-            return self._chat_impl(user_input, surface=surface)
+            self._rewind_for(turn)
+            return self._chat_impl(user_input, surface=surface, turn=turn)
         finally:
             self._chat_lock.release()
 
-    def _chat_impl(self, user_input: str, *, surface: str = "cli") -> str:
+    def _chat_impl(self, user_input: str, *, surface: str, turn: TurnRequest | None) -> str:
         """Internal single-turn implementation; must only be called while _chat_lock is held."""
         # 1. Refresh memory snapshot at turn start
-        turn_id = str(uuid.uuid4())[:8]
+        turn_id = turn.turn_id if turn is not None else new_turn_id()
 
         # Build the TraceContext and open the agent.turn ROOT span.  All child spans
         # (llm.generate, tool.call) will nest under this root via OTel context
@@ -1331,7 +1356,6 @@ class AgentSession:
 
             from hachi.core.events import RUN_SUSPENDED, now_iso
             from hachi.core.runtime.state import RunState, RunStatus, WaitCondition, WaitKind
-            from hachi.core.runtime.store import RunStateStore
             from hachi.core.runtime.waits import get_wait_registry
 
             now = now_iso()
@@ -1349,10 +1373,11 @@ class AgentSession:
                 # resume_cursor=0: a warm wake resumes the still-live in-memory session.
                 # Precise cursor + cold-start replay are the separate deferred resume work.
                 resume_cursor=0,
-                payload={"reason": suspend.reason},
+                payload={"reason": suspend.reason, "turn_id": turn_id},
                 updated_at=now,
             )
-            RunStateStore().upsert(run)
+            with open_run_state_store() as _run_store:
+                _run_store.upsert(run)
             get_wait_registry().arm(run.run_id, wait)
             self._emit_event(
                 RUN_SUSPENDED,
@@ -1486,7 +1511,8 @@ class AgentSession:
         )
 
         # 5. Add user message and run with TurnContext (no mutation)
-        self.loop.add_user_message(user_input)
+        checkpoint = self.memory.capture_turn_checkpoint()
+        user_message = self.loop.add_user_message(user_input)
         # loop.run() may return None (e.g. empty content path); normalize to str
         response: str = self.loop.run(turn_context=turn_context) or ""
 
@@ -1501,10 +1527,11 @@ class AgentSession:
         # 7. Log messages to session store (non-critical, fire-and-forget)
         if self._session_store and self._session_id:
             try:
-                self._session_store.log_message(self._session_id, "user", user_input)
+                user_row_id = self._session_store.log_message(self._session_id, "user", user_input)
                 self._session_store.log_message(
                     self._session_id, "assistant", response or "", model=self.model_name or None
                 )
+                self._record_turn(turn_id, user_message, user_row_id, checkpoint)
                 self._emit_event(
                     SESSION_PERSISTED,
                     {
@@ -1604,11 +1631,18 @@ class AgentSession:
 
         return response  # guaranteed str by the `or ""` normalization above
 
+    def _stop_schedule_runner(self) -> None:
+        runner = getattr(self, "_schedule_runner", None)
+        if runner is None:
+            return
+        runner.stop()
+        shared = getattr(self, "_shared_services", None)
+        if shared is not None:
+            shared.release_schedule_runner(runner)
+
     def shutdown(self) -> None:
         """Gracefully close all persistent connections, MCP servers, and session store."""
-        runner = getattr(self, "_schedule_runner", None)
-        if runner is not None:
-            runner.stop()
+        self._stop_schedule_runner()
 
         if self._resident_worker:
             self._resident_worker.stop()
@@ -1622,18 +1656,11 @@ class AgentSession:
             except Exception:
                 logger.warning("shutdown: failed to capture episodic summary", exc_info=True)
 
-        # End the persistent session
-        if self._session_store and self._session_id:
-            try:
-                self._session_store.end_session(self._session_id)
-                self._session_store.shutdown()
-            except Exception:
-                # Log session store shutdown errors instead of swallowing them.
-                logger.warning(
-                    "shutdown: failed to end/shutdown session store for %s",
-                    self._session_id,
-                    exc_info=True,
-                )
+        # End persistent session, owned job queue, and owned MCP pool (skipping shared singletons).
+        shutdown_session_resources(
+            self,
+            emit_mcp_shutdown=lambda count: self._emit_event(MCP_SHUTDOWN, {"server_count": count}),
+        )
 
         # Shut down the per-session tool-execution thread pool (ExecutionLoop
         # creates its own ThreadPoolExecutor per session; leaving it running
@@ -1672,8 +1699,6 @@ class AgentSession:
                 logger.warning("shutdown: failed to close browser controller", exc_info=True)
 
         self.integrations.shutdown()
-        self._emit_event(MCP_SHUTDOWN, {"server_count": self.mcp_manager.server_count})
-        self.mcp_manager.shutdown()
         self._emit_event(
             SESSION_SHUTDOWN,
             {
@@ -1899,69 +1924,67 @@ def _boot_recover_runs(
     try:
         from hachi.core.events import now_iso
         from hachi.core.runtime.state import RunStatus
-        from hachi.core.runtime.store import RunStateStore
         from hachi.jobs import Job, JobStatus
 
-        store = RunStateStore()
-        waiting_runs = store.waiting()
-        for run in waiting_runs:
-            try:
-                if run.wait is not None:
-                    wait_registry.arm(run.run_id, run.wait)
-                    logger.info(
-                        "_boot_recover_runs: re-armed WAITING run %r (kind=%s key=%s)",
-                        run.run_id,
-                        run.wait.kind.value if run.wait else "?",
-                        run.wait.key if run.wait else "?",
+        with open_run_state_store() as store:
+            waiting_runs = store.waiting()
+            for run in waiting_runs:
+                try:
+                    if run.wait is not None:
+                        wait_registry.arm(run.run_id, run.wait)
+                        logger.info(
+                            "_boot_recover_runs: re-armed WAITING run %r (kind=%s key=%s)",
+                            run.run_id,
+                            run.wait.kind.value if run.wait else "?",
+                            run.wait.key if run.wait else "?",
+                        )
+                except Exception:
+                    logger.warning(
+                        "_boot_recover_runs: failed to re-arm run %r", run.run_id, exc_info=True
                     )
-            except Exception:
-                logger.warning(
-                    "_boot_recover_runs: failed to re-arm run %r", run.run_id, exc_info=True
-                )
 
-        # Recover RUNNING runs (crashed mid-turn).
-        all_runs = store.list_all(limit=500)
-        for run in all_runs:
-            if run.status != RunStatus.RUNNING:
-                continue
-            try:
-                if run.resume_cursor and run.resume_cursor > 0:
-                    # Cursor exists → re-enqueue resume so the run can finish.
-                    job = Job(
-                        job_id="",
-                        name="resume_run_recovery",
-                        handler_name="resume_run",
-                        payload={"run_id": run.run_id, "result": {"reason": "crash_recovery"}},
-                        status=JobStatus.PENDING,
-                        session_id=run.session_id,
-                    )
-                    job_queue.enqueue(job)
-                    logger.info(
-                        "_boot_recover_runs: re-enqueued resume for crashed run %r", run.run_id
-                    )
-                else:
-                    # No cursor, so it cannot resume cleanly; mark FAILED.
-                    run = run.model_copy(
-                        update={
-                            "status": RunStatus.FAILED,
-                            "payload": {
-                                **run.payload,
-                                "error": "Process crashed while RUNNING; no resume cursor",
-                            },
-                            "updated_at": now_iso(),
-                        }
-                    )
-                    store.upsert(run)
-                    logger.info(
-                        "_boot_recover_runs: marked crashed run %r as FAILED (no cursor)",
+            # Recover RUNNING runs (crashed mid-turn).
+            all_runs = store.list_all(limit=500)
+            for run in all_runs:
+                if run.status != RunStatus.RUNNING:
+                    continue
+                try:
+                    if run.resume_cursor and run.resume_cursor > 0:
+                        job = Job(
+                            job_id="",
+                            name="resume_run_recovery",
+                            handler_name="resume_run",
+                            payload={"run_id": run.run_id, "result": {"reason": "crash_recovery"}},
+                            status=JobStatus.PENDING,
+                            session_id=run.session_id,
+                        )
+                        job_queue.enqueue(job)
+                        logger.info(
+                            "_boot_recover_runs: re-enqueued resume for crashed run %r",
+                            run.run_id,
+                        )
+                    else:
+                        run = run.model_copy(
+                            update={
+                                "status": RunStatus.FAILED,
+                                "payload": {
+                                    **run.payload,
+                                    "error": "Process crashed while RUNNING; no resume cursor",
+                                },
+                                "updated_at": now_iso(),
+                            }
+                        )
+                        store.upsert(run)
+                        logger.info(
+                            "_boot_recover_runs: marked crashed run %r as FAILED (no cursor)",
+                            run.run_id,
+                        )
+                except Exception:
+                    logger.warning(
+                        "_boot_recover_runs: failed to recover RUNNING run %r",
                         run.run_id,
+                        exc_info=True,
                     )
-            except Exception:
-                logger.warning(
-                    "_boot_recover_runs: failed to recover RUNNING run %r",
-                    run.run_id,
-                    exc_info=True,
-                )
     except Exception:
         logger.warning("_boot_recover_runs: recovery pass failed", exc_info=True)
 
@@ -2083,15 +2106,15 @@ def _sweep_once(
     """
     import datetime
 
-    from hachi.core.runtime.store import RunStateStore
     from hachi.jobs import Job, JobStatus
 
     _now = now or datetime.datetime.now(datetime.UTC)
     swept: list[str] = []
 
     try:
-        store = store or RunStateStore()
-        waiting = store.waiting()
+        with contextlib.ExitStack() as _stack:
+            active_store = store or _stack.enter_context(open_run_state_store())
+            waiting = active_store.waiting()
         for run in waiting:
             if run.wait is None or run.wait.timeout_at is None:
                 continue
@@ -2342,6 +2365,7 @@ def boot_agent(
     on_event: Callable[..., None] | None = None,
     on_permission_request: Callable[[PermissionRequest], PermissionDecision] | None = None,
     resume_session_id: str | None = None,
+    session_id: str | None = None,
 ) -> AgentSession:
     """Factory function to initialize and boot the Hachi agent.
 
@@ -2362,6 +2386,7 @@ def boot_agent(
             for example by asking the user.
         resume_session_id: The id of a persisted session whose history the new
             session starts from, or None for a fresh session.
+        session_id: Originating gateway session ID for approval ownership checks.
 
     Returns:
         An active AgentSession ready to receive user input.
@@ -2370,7 +2395,6 @@ def boot_agent(
     configure_from_env()
 
     read_models = RuntimeReadModelStore()
-    job_queue: JobQueue = SQLiteJobQueue()
 
     # ------------------------------------------------------------------
     # EventBus funnel (gated behind [events] bus_funnel=true)
@@ -2411,33 +2435,11 @@ def boot_agent(
         },
     )
 
-    # 0. Load Device Permissions (BEFORE anything else)
+    # 0. Inspect pre-boot settings.toml / device-permissions.og before ensure_workspace()
+    # writes default settings.toml so an existing .og file is never silently escalated.
     permissions_file = get_workspace_dir() / "device-permissions.og"
-    gate = PermissionGate(permissions_file)
-    runtime_gate: Any = gate
-
-    if on_permission_request:
-        runtime_gate = InteractivePermissionGate(
-            base_gate=gate,
-            approval_handler=on_permission_request,
-            event_emitter=emit_runtime_event,
-        )
-
-    # Build the session-scoped ActionApprover for destructive tool actions.
-    # Selection priority:
-    #   1. TUI path: on_permission_request is set → HandlerApprover (reuses TUI modal).
-    #   2. Gateway/API path: no handler but context exists → RegistryApprover (parks in
-    #      the PendingApprovalRegistry so Agent B's /approvals endpoint can resolve it).
-    #   3. No human context at all → PolicyApprover (tier-gated: allow unrestricted, deny
-    #      guided/sandbox with an actionable message).
-    action_approver: ActionApprover
-    if on_permission_request is not None:
-        action_approver = HandlerApprover(on_permission_request, emit_runtime_event)
-    elif isinstance(runtime_gate, InteractivePermissionGate):
-        # InteractivePermissionGate without a handler = gateway context.
-        action_approver = RegistryApprover(get_approval_registry(), emit_runtime_event)
-    else:
-        action_approver = PolicyApprover(gate.tier)
+    _had_permissions_file = permissions_file.exists()
+    _explicit_settings_tier = read_explicit_settings_tier(get_hachi_paths().global_config_toml)
 
     emit_runtime_event(
         BOOT_PROGRESS,
@@ -2449,39 +2451,35 @@ def boot_agent(
         },
     )
 
-    # 1. Load Local Configuration and Brain
+    # 1. Load Local Configuration and Brain, then reconcile PermissionGate + ActionApprover
     config = load_config()
     brain_prompt = load_brain()
 
-    # Boot reconcile: if settings.toml tier drifts from device-permissions.og tier
-    # (e.g. update_permissions() wrote the .og but a crash prevented the in-process gate
-    # from being rebuilt), rebuild the gate + approver to match config before any tool
-    # registration reads permissions.
-    _config_tier = config.get("permissions", {}).get("tier", "")
-    if _config_tier and _config_tier != gate.tier:
-        try:
-            gate = PermissionGate(permissions_file)
-            if on_permission_request:
-                runtime_gate = InteractivePermissionGate(
-                    base_gate=gate,
-                    approval_handler=on_permission_request,
-                    event_emitter=emit_runtime_event,
-                )
-            else:
-                runtime_gate = gate
-            if on_permission_request is not None:
-                action_approver = HandlerApprover(on_permission_request, emit_runtime_event)
-            elif isinstance(runtime_gate, InteractivePermissionGate):
-                action_approver = RegistryApprover(get_approval_registry(), emit_runtime_event)
-            else:
-                action_approver = PolicyApprover(gate.tier)
-            logger.info(
-                "boot_agent: rebuilt gate to tier=%r (was %r per .og)",
-                gate.tier,
-                _config_tier,
-            )
-        except Exception:
-            logger.warning("boot_agent: gate reconcile failed", exc_info=True)
+    _perms_cfg = (
+        config.get("permissions", {}) if isinstance(config.get("permissions"), dict) else {}
+    )
+    _config_tier = str(_perms_cfg.get("tier") or "").strip().lower()
+    gate = reconcile_permissions_gate(
+        permissions_file,
+        config_tier=_config_tier,
+        explicit_settings_tier=_explicit_settings_tier,
+        had_permissions_file=_had_permissions_file,
+    )
+    runtime_gate: Any = gate
+    if on_permission_request:
+        runtime_gate = InteractivePermissionGate(
+            base_gate=gate,
+            approval_handler=on_permission_request,
+            event_emitter=emit_runtime_event,
+        )
+
+    action_approver: ActionApprover = build_action_approver(
+        gate.tier,
+        emit_runtime_event,
+        on_permission_request=on_permission_request,
+        session_id=session_id,
+    )
+    _ask_before_policy = AskBeforePolicy.from_config(_perms_cfg.get("ask_before"))
 
     provider_config = config.get("provider", {})
     model_name = provider_config.get("model") or config.get("agent", {}).get(
@@ -2510,6 +2508,9 @@ def boot_agent(
 
     _obs_cfg = _ObsSettings.model_validate(config.get("observability", {}))
     _apply_observability_settings(_obs_cfg, _events_cfg)
+
+    _shared = ProcessSharedServices.get_or_create(config, str(get_hachi_paths().data_dir))
+    job_queue: JobQueue = _shared.ensure_job_queue()
 
     if _events_cfg.bus_funnel:
         from hachi.core.events import EventBus
@@ -2571,13 +2572,6 @@ def boot_agent(
         },
     )
 
-    # 2. Initialize the Skill Engine (the .og brain).
-    # Reuse the process-level singleton (shared across sessions) if available,
-    # to avoid re-indexing all .og files on every session boot.
-    from hachi.gateway.shared_services import ProcessSharedServices
-
-    _shared = ProcessSharedServices.get_or_create(config, str(get_hachi_paths().data_dir))
-    _shared.bind_job_queue(job_queue)
     # Publish the EventBus on the shared singleton so resume.py and the
     # observability sink can find it via ProcessSharedServices.instance().
     if _event_bus is not None:
@@ -2624,10 +2618,12 @@ def boot_agent(
         },
     )
 
-    # 4. Initialize MCP Manager (dynamically configured from permissions)
-    # Pass the raw config dict so TOML [mcp_servers] entries are also started.
-    mcp_manager = MCPManager()
-    _configure_mcp_servers(skill_engine, mcp_manager, gate, emit_runtime_event, config=config)
+    # 4. Reuse the process-shared MCP Manager (configured once per process, BB-363).
+    mcp_manager = _shared.ensure_mcp_configured(
+        lambda mgr: _configure_mcp_servers(
+            skill_engine, mgr, gate, emit_runtime_event, config=config
+        )
+    )
     mcp_tool_count = mcp_manager.total_tool_count
 
     emit_runtime_event(
@@ -2791,8 +2787,8 @@ def boot_agent(
     # Proactive scheduling (cron/interval/once), persisted across restarts.
     # Shared across sessions in this process (see _get_or_create_shared_scheduler).
     scheduler = _get_or_create_shared_scheduler(_shared, get_hachi_paths().schedules_file)
-    # Initialize Session Store (cross-session persistence)
-    session_store = SessionStore()
+    # Reuse process-shared Session Store (BB-363).
+    session_store = _shared.ensure_session_store()
 
     # Long-term memory (backend-selectable): backend="sqlite" (default) or "fts5_only"
     # keep it in the .og memory files; backend="in_memory" keeps it in the process.
@@ -2994,6 +2990,7 @@ def boot_agent(
         router=_model_router,
         routing_store=getattr(_shared, "routing_store", None),
     )
+    loop.configure_ask_before(_ask_before_policy, action_approver)
 
     # BB-32: if live MCP servers were present at boot, persist "mcp" as an
     # always-on group so MCP tools are visible to the LLM every turn without
@@ -3015,6 +3012,8 @@ def boot_agent(
         job_queue=job_queue,
     )
     session.set_session_store(session_store, model=model_name)
+    _shared.attach_session(session)
+    session.action_approver = action_approver
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
         session._max_daily_cost_usd = max_daily_cost_usd
@@ -3200,13 +3199,11 @@ def boot_agent(
             )
 
     _schedule_runner = ScheduleRunner(scheduler, fire=_fire_schedule)
-    # The shared Scheduler object still races if two independent runner
-    # threads tick it concurrently, so only the first session in this process
-    # starts the runner; later sessions reuse it without a second thread.
-    if not getattr(_shared, "scheduler_runner_started", False):
-        _schedule_runner.start()
-        _shared.scheduler_runner_started = True
-    session._schedule_runner = _schedule_runner  # stopped in shutdown()
+    # Only one runner ticks the shared Scheduler at a time; on shutdown, a live
+    # waiting sibling takes over (or the next booted session starts a new one).
+    _shared.register_schedule_runner(_schedule_runner)
+    session._shared_services = _shared
+    session._schedule_runner = _schedule_runner  # stopped & handed off in shutdown()
     session._scheduler = scheduler  # exposed for the companion web UI
 
     # ------------------------------------------------------------------

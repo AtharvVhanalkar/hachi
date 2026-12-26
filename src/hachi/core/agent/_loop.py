@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from hachi.core.agent import _safety_guards
+from hachi.core.agent import _safety_guards, _schema_validation
 from hachi.core.agent._tool_results import ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
 from hachi.core.events import (
@@ -179,22 +179,31 @@ class ToolRegistry:
         # tool fails safe (visible/callable) rather than silently hidden.
         self._groups: dict[str, str] = {}
 
-    def register(self, schema: dict[str, Any], func: Callable[..., Any], group: str = "core"):
-        """Register a new tool.
+    def register(
+        self, schema: dict[str, Any], func: Callable[..., Any], group: str = "core"
+    ) -> bool:
+        """Register a new tool; refuses to overwrite an existing tool name (BB-366).
 
         Args:
             schema: The JSON Schema definition of the tool (Anthropic/OpenAI format).
             func: The actual Python callable that executes the tool.
             group: Lazy-loading group; "core" tools are always sent to the model,
                    others are sent only when their group is active for the turn.
+
+        Returns:
+            ``True`` if the tool was registered, ``False`` if *tool_name* already exists.
         """
         tool_name = schema.get("name")
         if not tool_name:
             raise ValueError("Tool schema must contain a 'name' field.")
+        if tool_name in self._tools:
+            logger.warning("ToolRegistry: refusing to overwrite existing tool %r", tool_name)
+            return False
 
         self._tools[tool_name] = func
         self._schemas.append(schema)
         self._groups[tool_name] = group
+        return True
 
     def update_handler(self, tool_name: str, func: Callable[..., Any]) -> bool:
         """Replace the callable for an already-registered tool without touching its schema.
@@ -363,6 +372,7 @@ class ToolRegistry:
         """
         if tool_call.parse_error:
             raise ValueError(f"Tool call '{tool_call.name}' rejected: {tool_call.parse_error}")
+        _schema_validation.validate_registered_call(self._schemas, tool_call)
 
         if tool_call.name not in self._tools:
             return f"Error: Tool '{tool_call.name}' is not registered."
@@ -388,6 +398,7 @@ class ExecutionLoop:
     # Prevents true runaway generation; intentionally large so it never fires in
     # normal use but caps an undetected infinite tool-loop before real damage is done.
     _TOKEN_SAFETY_CEILING: int = 2_000_000
+    _ask_before_guard: _safety_guards.AskBeforeGuard = _safety_guards.AskBeforeGuard(None, None)
 
     def __init__(
         self,
@@ -492,6 +503,11 @@ class ExecutionLoop:
         self._nudge_emitted: bool = False
         # Per-run wall-clock deadline (monotonic); set at the top of run(), cleared at end.
         self._wall_deadline: float | None = None
+        self._ask_before_guard = _safety_guards.AskBeforeGuard(None, None)
+
+    def configure_ask_before(self, policy: object, approver: object) -> None:
+        """Attach an ``AskBeforePolicy`` and ``ActionApprover`` to this loop."""
+        self._ask_before_guard = _safety_guards.AskBeforeGuard(policy, approver)  # type: ignore[arg-type]
 
     def _execute_single_tool(
         self,
@@ -524,6 +540,9 @@ class ExecutionLoop:
         try:
             with _bind_trace(_trace_ctx) if _trace_ctx is not None else contextlib.nullcontext():
                 try:
+                    denied = self._ask_before_guard.check_tool(tool_call)
+                    if denied is not None:
+                        return (denied, True, None)
                     with span("tool.call", tool=tool_call.name):
                         result = self.registry.execute(tool_call)
                     return (result, False, None)
@@ -544,9 +563,11 @@ class ExecutionLoop:
         finally:
             detach_otel_context(otel_token)
 
-    def add_user_message(self, text: str):
-        """Add a user query to the active session history via the MemoryManager."""
-        self.memory.add_message(Message(role="user", content=text))
+    def add_user_message(self, text: str) -> Message:
+        """Add a user query to the active session history, and return the message added."""
+        message = Message(role="user", content=text)
+        self.memory.add_message(message)
+        return message
 
     def _build_system_prompt(self) -> str:
         """Construct the full system prompt from the base prompt and the task ledger header.
@@ -821,9 +842,10 @@ class ExecutionLoop:
         if self.max_tokens_per_turn > 0 and turn_tokens >= self.max_tokens_per_turn:
             return f"per-turn token limit reached ({turn_tokens:,} >= {self.max_tokens_per_turn:,})"
         if self.max_cost_per_turn > 0 and turn_cost >= self.max_cost_per_turn:
-            return (
+            reason = (
                 f"per-turn cost limit reached (~${turn_cost:.4f} >= ${self.max_cost_per_turn:.2f})"
             )
+            return self._ask_before_guard.confirm_turn_budget(reason)
         return None
 
     @property
@@ -890,6 +912,7 @@ class ExecutionLoop:
         # Set when this run() ends by suspension, so the caller (AgentSession) can persist
         # a durable WAITING run + arm the wait registry. None on a normal turn.
         self._last_suspend: SuspendWorkflow | None = None
+        self._ask_before_guard.reset_turn()
 
         # Wall-clock deadline for this run() call (None when disabled).
         # Set before anything else so the streaming helper can read it.

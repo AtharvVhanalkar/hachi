@@ -99,6 +99,9 @@ class MemorySettings(BaseModel):
 
     enable_session_history: bool = True
     enable_semantic_memory: bool = True
+    # Download the ~90 MB embedding model when semantic memory first embeds text.
+    # Off by default so first run stays local; keyword search works until opt-in.
+    allow_embedding_download: bool = False
     backend: MemoryBackend = "sqlite"
     # Issue 10: cosine-distance ceiling in [0, 2] for the sqlite backend's vector
     #   results; ones above it are dropped so unrelated facts are never injected into
@@ -362,8 +365,10 @@ class FileSettings(BaseModel):
         storage_backend: ``"local"`` (default).  ``"s3"`` / ``"gcs"`` are seams for
                          future :class:`~hachi.core.storage.StorageProvider`
                          implementations.
-        scan_hook:       ``"noop"`` (default).  ``"clamav"`` / ``"cloudmersive"`` are
-                         future :class:`~hachi.core.storage.VirusScanHook` impls.
+        scan_hook:       ``"noop"`` (default; marks uploads ``scan_status="unscanned"``),
+                         ``"clamav"`` (scans via local ``clamscan`` and fails closed with
+                         HTTP 503 if unavailable or failing), or ``"reject"`` (quarantines
+                         all uploads by policy). Unknown values fail closed with HTTP 503.
     """
 
     model_config = ConfigDict(extra="ignore")

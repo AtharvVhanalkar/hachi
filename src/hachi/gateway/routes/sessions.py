@@ -11,6 +11,7 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, params
 from fastapi.responses import StreamingResponse
 
+from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
 from hachi.gateway.control_plane import GatewayControlPlane
 from hachi.gateway.schemas.sessions import (
     AlwaysAllowRequest,
@@ -25,12 +26,18 @@ from hachi.gateway.schemas.sessions import (
 from hachi.gateway.session_stream import StreamWindow, session_event_stream
 from hachi.gateway.shared_services import resolve_session_store
 from hachi.gateway.slash_commands import handle_slash_command
+from hachi.gateway.turns import TurnRequest, new_turn_id
 
 _log = logging.getLogger(__name__)
 
 
-def _build_augmented_prompt(prompt: str, attachment_ids: list[str]) -> str:
-    """Append file-attachment context blocks to *prompt* (graceful: errors skipped)."""
+def _build_augmented_prompt(
+    prompt: str,
+    attachment_ids: list[str],
+    *,
+    caller_hash: str | None = None,
+) -> str:
+    """Append caller-accessible file-attachment context blocks to *prompt*."""
     if not attachment_ids:
         return prompt
     try:
@@ -38,13 +45,15 @@ def _build_augmented_prompt(prompt: str, attachment_ids: list[str]) -> str:
         from hachi.core.storage import FileMetaStore, LocalStorageProvider
 
         paths = get_hachi_paths()
-        meta_store = FileMetaStore(paths.files_db)
+        meta_store = FileMetaStore(paths.files_db, defer_init=True)
         storage = LocalStorageProvider(paths.blobs_dir)
 
+        capped_ids = attachment_ids[:5]  # cap at 5 attachments per turn
+        accessible_metas = meta_store.get_accessible_many(capped_ids, caller_hash)
         parts: list[str] = []
-        for file_id in attachment_ids[:5]:  # cap at 5 attachments per turn
+        for file_id in capped_ids:
             try:
-                meta = meta_store.get(file_id)
+                meta = accessible_metas.get(file_id)
                 if meta is None:
                     continue
                 # Attachment blocks below are injected into the model's context.
@@ -162,8 +171,12 @@ def _add_session_routes(
     @sessions.get("/{session_id}")
     async def get_session(session_id: str, request: Request) -> Any:
         caller_hash = _require_auth(request)
-        await anyio.to_thread.run_sync(_check_session_ownership, session_id, caller_hash)
-        return control_plane.session_state(session_id)
+
+        def _read_state() -> object:
+            _check_session_ownership(session_id, caller_hash)
+            return control_plane.session_state(session_id)
+
+        return await anyio.to_thread.run_sync(_read_state)
 
 
 def _add_message_routes(
@@ -173,6 +186,7 @@ def _add_message_routes(
     _check_session_ownership: Callable[[str, str | None], None],
 ) -> None:
     """Add the route that sends a message, or answers a slash command, in a session."""
+    inflight_gate = InFlightIdempotencyGate()
 
     @sessions.post(
         "/{session_id}/messages",
@@ -180,27 +194,26 @@ def _add_message_routes(
         response_model_exclude_none=True,
     )
     def post_message(session_id: str, payload: SessionMessageRequest, request: Request) -> Any:
-        _check_session_ownership(session_id, _require_auth(request))
-        # Ingress idempotency: a duplicate POST (client retry, reconnect, or
-        # double-click) carrying the same key replays the prior turn's
-        # response instead of re-running the whole turn (no double spend, no duplicate
-        # side effects). The header wins over the body field; an absent key disables it.
+        caller_hash = _require_auth(request)
+        _check_session_ownership(session_id, caller_hash)
         idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
         store = resolve_session_store() if idem_key else None
-        if store is not None:
-            prior = store.get_idempotent_response(session_id, idem_key)
-            if prior is not None:
-                return prior
-        # Intercept slash commands before the LLM.
-        slash_result = handle_slash_command(control_plane, payload.prompt)
-        if slash_result is not None:
-            return slash_result
-        augmented = _build_augmented_prompt(payload.prompt, payload.attachment_ids)
-        result = control_plane.send_message(session_id=session_id, prompt=augmented)
-        # Persist only on success (send_message raises on failure → left retryable).
-        if store is not None:
-            store.save_idempotent_response(session_id, idem_key, result)
-        return result
+
+        def _execute_turn() -> dict[str, Any]:
+            slash_result = handle_slash_command(control_plane, payload.prompt)
+            if slash_result is not None:
+                return slash_result
+            augmented = _build_augmented_prompt(
+                payload.prompt,
+                payload.attachment_ids,
+                caller_hash=caller_hash,
+            )
+            turn = TurnRequest(turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id)
+            result = control_plane.send_message(session_id=session_id, prompt=augmented, turn=turn)
+            result["turn_id"] = turn.turn_id
+            return result
+
+        return inflight_gate.run_once(session_id, idem_key, store, _execute_turn)
 
 
 def _add_control_routes(
@@ -255,24 +268,54 @@ def _add_control_routes(
         Returns:
             ``{"removed": <count>}``, the number of rows deleted.
         """
-        removed = 0
-        try:
-            from hachi.gateway.shared_services import ProcessSharedServices
 
-            _shared = ProcessSharedServices.instance()
-            if _shared is not None and hasattr(_shared, "session_store"):
-                _store = _shared.session_store
-                if _store is not None and hasattr(_store, "delete_empty_sessions"):
-                    removed = _store.delete_empty_sessions()
-            else:
+        def _delete_empty() -> int:
+            try:
+                from hachi.gateway.shared_services import ProcessSharedServices
+
+                _shared = ProcessSharedServices.instance()
+                if _shared is not None and hasattr(_shared, "session_store"):
+                    _store = _shared.session_store
+                    if _store is not None and hasattr(_store, "delete_empty_sessions"):
+                        return int(_store.delete_empty_sessions())
+                    return 0
                 # Fallback: instantiate a fresh store (same DB file).
                 from hachi.core.sessions import SessionStore
 
-                _store = SessionStore()
-                removed = _store.delete_empty_sessions()
-        except Exception:
-            _log.warning("cleanup_empty_sessions: failed to delete empty sessions", exc_info=True)
+                return int(SessionStore().delete_empty_sessions())
+            except Exception:
+                _log.warning(
+                    "cleanup_empty_sessions: failed to delete empty sessions", exc_info=True
+                )
+                return 0
+
+        removed = await anyio.to_thread.run_sync(_delete_empty)
         return {"removed": removed}
+
+
+def _persist_always_allow_rule(
+    control_plane: GatewayControlPlane,
+    _check_session_ownership: Callable[[str, str | None], None],
+    session_id: str,
+    caller_hash: str | None,
+    payload: AlwaysAllowRequest,
+) -> object:
+    """Verify ownership (when not sentinel) and persist an always-allow rule."""
+    if session_id != "current":
+        _check_session_ownership(session_id, caller_hash)
+    return control_plane.add_always_allow(session_id, payload.request, payload.action)
+
+
+def _preflight_session_stream(
+    control_plane: GatewayControlPlane,
+    _check_session_ownership: Callable[[str, str | None], None],
+    session_id: str,
+    caller_hash: str | None,
+    after: int,
+) -> None:
+    """Verify ownership and validate stream readability off the event loop."""
+    _check_session_ownership(session_id, caller_hash)
+    control_plane.read_session_events(session_id=session_id, after=after, limit=1)
 
 
 def _add_history_routes(
@@ -346,10 +389,14 @@ def _add_history_routes(
         Body: ``{"request": "<tool/path>", "action": "<operation>"}``
         """
         caller_hash = _require_auth(request)
-        # Only enforce ownership for real (non-sentinel) session ids.
-        if session_id != "current":
-            await anyio.to_thread.run_sync(_check_session_ownership, session_id, caller_hash)
-        return control_plane.add_always_allow(session_id, payload.request, payload.action)
+        return await anyio.to_thread.run_sync(
+            _persist_always_allow_rule,
+            control_plane,
+            _check_session_ownership,
+            session_id,
+            caller_hash,
+            payload,
+        )
 
     @sessions.get("/{session_id}/events", response_model=SessionEventsResponse)
     async def get_session_events(
@@ -384,12 +431,17 @@ def _add_history_routes(
         polls. An EventSource reconnects on its own, so closing idle streams is cheap.
         Clients resume with the last ``id`` they saw via the ``after`` query param.
         """
-        # C1: ownership check before any streaming starts.
+        # C1 + ADR-0007: offload ownership hydration and stream preflight together
+        # so SQLite history reads never block the event loop before streaming starts.
         caller_hash = _require_auth(request)
-        await anyio.to_thread.run_sync(_check_session_ownership, session_id, caller_hash)
-        # Validate up front so unknown-session / unattached-stream surface as proper
-        # HTTP errors instead of mid-stream failures.
-        control_plane.read_session_events(session_id=session_id, after=after, limit=1)
+        await anyio.to_thread.run_sync(
+            _preflight_session_stream,
+            control_plane,
+            _check_session_ownership,
+            session_id,
+            caller_hash,
+            after,
+        )
 
         window = StreamWindow(
             after=after, poll_interval=poll_interval, max_idle_cycles=max_idle_cycles

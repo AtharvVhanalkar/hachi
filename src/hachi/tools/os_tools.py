@@ -18,6 +18,7 @@ from typing import Any
 
 from hachi.core.agent import ToolRegistry
 from hachi.core.security import run_contained
+from hachi.tools import _terminal_path_guard as _tpg
 
 _HOME_ALIAS_NAMES = {"desktop", "downloads", "documents"}
 
@@ -151,7 +152,10 @@ def _raw_run_terminal_command(command: str, cwd: str = ".", timeout: int = 120) 
         if executable in {"ls", "dir"}:
             list_target = target_cwd
             if len(argv) > 1 and argv[1] not in {".", "./"}:
-                list_target = _normalize_user_path(argv[1])
+                raw_target = Path(argv[1]).expanduser()
+                list_target = (
+                    raw_target if raw_target.is_absolute() else target_cwd / raw_target
+                ).resolve()
             if not list_target.exists():
                 return f"Error: Path '{list_target}' does not exist."
             if list_target.is_file():
@@ -168,9 +172,8 @@ def _raw_run_terminal_command(command: str, cwd: str = ".", timeout: int = 120) 
                 return "Error: mkdir requires at least one directory argument."
             created = []
             for d in dirs:
-                target = _normalize_user_path(d) if not Path(d).is_absolute() else Path(d)
-                if not target.is_absolute():
-                    target = target_cwd / target
+                raw_dir = Path(d).expanduser()
+                target = (raw_dir if raw_dir.is_absolute() else target_cwd / raw_dir).resolve()
                 target.mkdir(parents=True, exist_ok=True)
                 created.append(str(target))
             return f"--- STDOUT ---\nCreated: {', '.join(created)}\n\nExit Code: 0"
@@ -277,7 +280,7 @@ def _raw_run_terminal_command(command: str, cwd: str = ".", timeout: int = 120) 
                 return f"--- STDOUT ---\n{found}\n\nExit Code: 0"
             return f"--- STDERR ---\n{argv[1]}: not found\n\nExit Code: 1"
 
-        result = run_contained(argv, cwd=target_cwd, timeout=timeout)
+        result = run_contained(argv, cwd=target_cwd, timeout=timeout, env=_tpg.build_terminal_env())
         if result.timed_out:
             return f"Error: Command timed out after {timeout} seconds."
 
@@ -327,7 +330,9 @@ def _raw_run_shell_script(script: str, cwd: str = ".", timeout: int = 120) -> st
             else:
                 argv = ["bash", str(script_path)]
 
-            result = run_contained(argv, cwd=target_cwd, timeout=timeout)
+            result = run_contained(
+                argv, cwd=target_cwd, timeout=timeout, env=_tpg.build_terminal_env()
+            )
             if result.timed_out:
                 return f"Error: Script timed out after {timeout} seconds."
 
@@ -461,14 +466,13 @@ ROLLBACK_CHANGES_SCHEMA = {
 
 def _make_guarded_run_terminal(gate: Any):
     """Create a permission-gated run_terminal_command tool."""
-    from hachi.tools._terminal_path_guard import check_terminal_paths
 
     def guarded_run_terminal(command: str, cwd: str = ".") -> str:
         cmd_result = gate.check_command(command)
         if not cmd_result.allowed:
             return f"Permission Denied: {cmd_result.reason}"
 
-        denied = check_terminal_paths(gate, command, cwd)
+        denied = _tpg.check_terminal_paths(gate, command, cwd)
         if denied is not None:
             return denied
 
@@ -487,6 +491,9 @@ def _make_guarded_run_shell_script(gate: Any):
         cmd_result = gate.check_command(shell)
         if not cmd_result.allowed:
             return f"Permission Denied: {cmd_result.reason}"
+        denied = _tpg.check_shell_script(gate, script, cwd)
+        if denied is not None:
+            return denied
         return _raw_run_shell_script(script, cwd, timeout=gate.terminal_timeout)
 
     return guarded_run_shell_script

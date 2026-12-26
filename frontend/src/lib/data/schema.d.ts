@@ -1260,11 +1260,12 @@ export interface paths {
         };
         /**
          * Get Approvals
-         * @description List all pending permission requests.
+         * @description List pending permission requests visible to the authenticated caller.
          *
          *     Returns:
-         *         A JSON object ``{"pending": [...]}`` with every unresolved request
-         *         from the approval registry. Each entry includes ``expiresAt``, an
+         *         A JSON object ``{"pending": [...]}`` with unresolved requests from the
+         *         approval registry scoped to sessions the caller owns (plus unbound or
+         *         legacy ownerless requests). Each entry includes ``expiresAt``, an
          *         ISO-8601 timestamp the frontend uses for its countdown timer.
          */
         get: operations["get_approvals_approvals_get"];
@@ -1287,16 +1288,18 @@ export interface paths {
         put?: never;
         /**
          * Post Approval Decision
-         * @description Resolve a pending permission request.
+         * @description Resolve a pending permission request owned by the caller.
          *
          *     Args:
          *         request_id: The opaque ID from the pending-request list.
          *         payload: ``{"action": "approve"|"deny"|"allow_once", "rationale": "..."}``
+         *         request: Incoming FastAPI request used for caller ownership checks.
          *
          *     Returns:
          *         ``{"resolved": true}`` on success.
          *
          *     Raises:
+         *         403: When ``request_id`` belongs to a session owned by another caller.
          *         404: When ``request_id`` is not found in the registry.
          *         422: When ``action`` is not a valid :class:`PermissionDecision` action.
          */
@@ -1732,7 +1735,7 @@ export interface paths {
         };
         /**
          * List all file attachments
-         * @description Return all stored file metadata records, newest first.
+         * @description Return stored file metadata records accessible to the caller, newest first.
          */
         get: operations["list_files_files_get"];
         put?: never;
@@ -2087,6 +2090,8 @@ export interface components {
             rating?: string | null;
             /** Notes */
             notes?: string | null;
+            /** Rewound At */
+            rewound_at?: string | null;
         };
         /**
          * LimitsRequest
@@ -2382,6 +2387,8 @@ export interface components {
             attachment_ids: string[];
             /** Idempotency Key */
             idempotency_key?: string | null;
+            /** Rewind To Turn Id */
+            rewind_to_turn_id?: string | null;
         };
         /**
          * SessionMessageResponse
@@ -2392,6 +2399,8 @@ export interface components {
             response: string;
             /** Session Id */
             session_id?: string | null;
+            /** Turn Id */
+            turn_id?: string | null;
         };
         /**
          * SetupApplyRequest
@@ -2410,6 +2419,22 @@ export interface components {
         SkillAddRequest: {
             /** Kennel Id */
             kennel_id: string;
+        };
+        /**
+         * StatusResponse
+         * @description Service descriptor returned by ``GET /status``.
+         */
+        StatusResponse: {
+            /** Service */
+            service: string;
+            /** Version */
+            version: string;
+            /** Health */
+            health: string;
+            /** Readiness */
+            readiness: string;
+            /** Docs */
+            docs: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -2730,7 +2755,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["StatusResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
