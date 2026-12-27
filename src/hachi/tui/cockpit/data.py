@@ -65,7 +65,7 @@ from hachi.client.models import (
     ToolCallRow,
     TrustBarSnapshot,
 )
-from hachi.client.sse import RuntimeEvent, StreamQuery, stream_events
+from hachi.client.sse import RuntimeEvent, StreamQuery, follow_events, stream_events
 
 if TYPE_CHECKING:
     import threading
@@ -200,12 +200,13 @@ class CockpitData:
     ) -> dict[str, object]:
         """Decide on an approval request.
 
-        *action* must be one of: 'allow', 'deny', 'always'.
+        *action* must be one of: 'allow' (once), 'deny', 'always' (for the session).
         Returns the raw API response dict, or {} on error.
         """
+        decision = {"allow": "allow_once", "always": "approve"}.get(action, action)
         return self._call(
-            f"decide_approval({request_id!r}, {action!r})",
-            lambda client: client.decide_approval(request_id, action, rationale=rationale),
+            f"decide_approval({request_id!r}, {decision!r})",
+            lambda client: client.decide_approval(request_id, decision, rationale=rationale),
             dict,
         )
 
@@ -428,16 +429,19 @@ class CockpitData:
         """Create a chat session and return its id, or None offline/on error."""
         return self._call("start_session()", _new_session_id, lambda: None)
 
-    def send(
-        self, session_id: str, text: str, timeout: float | None = None
-    ) -> dict[str, object]:
+    def send(self, session_id: str, text: str, timeout: float | None = None) -> dict[str, object]:
         """Send a chat message to *session_id* and raise if the gateway rejects it."""
         if self._client is None:
             raise GatewayError("No gateway connection is available.")
-        result: dict[str, object] = self._client.send_message(
-            session_id, text, timeout=timeout
-        )
+        result: dict[str, object] = self._client.send_message(session_id, text, timeout=timeout)
         return result
+
+    def interrupt(self, session_id: str) -> None:
+        """Stop the running turn of *session_id*, and raise if the gateway can't."""
+        if self._client is None:
+            raise GatewayError("No gateway connection is available.")
+        if not self._client.interrupt_session(session_id):
+            raise GatewayError("The gateway doesn't run this conversation anymore.")
 
     def stream(
         self,
@@ -449,10 +453,13 @@ class CockpitData:
 
         Intended to run inside a Textual thread worker; pass a ``stop_event`` to
         cancel the stream cleanly when the view unmounts or the turn is interrupted.
+        With one, the events continue until it is set (BB-374).
         """
         if self._client is None:
             empty: list[RuntimeEvent] = []
             return iter(empty)
+        if stop_event is not None:
+            return follow_events(self._client, session_id, after=after, stop_event=stop_event)
         return stream_events(
             self._client, session_id, StreamQuery(after=after), stop_event=stop_event
         )

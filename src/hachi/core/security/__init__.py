@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         SecretStoreTimeoutError,
         set_secret_with_timeout,
     )
+    from hachi.core.security._command_policy import refuse_command, refuse_launch, split_command
     from hachi.core.security._credential_vault import CredentialVault
     from hachi.core.security._dotenv_store import remove_dotenv_value, write_dotenv_value
     from hachi.core.security._memory_guard import scan
@@ -34,8 +35,14 @@ if TYPE_CHECKING:
         PermissionDecision,
         PermissionGate,
         PermissionRequest,
+        PermissionResult,
         generate_permissions_og,
         permissions_hint,
+    )
+    from hachi.core.security._permissions_file import (
+        TierChange,
+        read_permissions_tier,
+        set_permissions_tier,
     )
     from hachi.core.security._policy_wiring import (
         AskBeforePolicy,
@@ -48,6 +55,7 @@ if TYPE_CHECKING:
     )
     from hachi.core.security._process_containment import run_contained
     from hachi.core.security._rate_limit import OutboundRateLimiter, RateLimiter
+    from hachi.core.security._read_only_tier import ToolAccess, is_read_only
     from hachi.core.security._sandbox import (
         SandboxBackend,
         container_backend_available,
@@ -70,7 +78,20 @@ if TYPE_CHECKING:
         create_default_secret_store,
         read_secret_store_backend,
     )
-    from hachi.core.security._untrusted_content import guard_untrusted
+    from hachi.core.security._tier_descriptions import TIER_DESCRIPTIONS, TierDescription
+    from hachi.core.security._turn_approvals import (
+        APPROVAL_TIMEOUT_SECONDS,
+        TurnApprovals,
+        build_session_permissions,
+        person_attached,
+        tool_approvals,
+        turn_approvals,
+    )
+    from hachi.core.security._untrusted_content import (
+        UNTRUSTED_MARK,
+        guard_untrusted,
+        truncate_guarded,
+    )
 
 _EXPORTS = {
     "ActionApprover": "_approvals",
@@ -83,6 +104,9 @@ _EXPORTS = {
     "SECRET_STORE_TIMEOUT_S": "_bounded_store",
     "SecretStoreTimeoutError": "_bounded_store",
     "set_secret_with_timeout": "_bounded_store",
+    "refuse_command": "_command_policy",
+    "refuse_launch": "_command_policy",
+    "split_command": "_command_policy",
     "CredentialVault": "_credential_vault",
     "remove_dotenv_value": "_dotenv_store",
     "write_dotenv_value": "_dotenv_store",
@@ -97,8 +121,14 @@ _EXPORTS = {
     "PermissionDecision": "_permissions",
     "PermissionGate": "_permissions",
     "PermissionRequest": "_permissions",
+    "PermissionResult": "_permissions",
     "generate_permissions_og": "_permissions",
     "permissions_hint": "_permissions",
+    "TIER_DESCRIPTIONS": "_tier_descriptions",
+    "TierDescription": "_tier_descriptions",
+    "TierChange": "_permissions_file",
+    "read_permissions_tier": "_permissions_file",
+    "set_permissions_tier": "_permissions_file",
     "AskBeforePolicy": "_policy_wiring",
     "build_action_approver": "_policy_wiring",
     "check_tool_ask_before": "_policy_wiring",
@@ -109,6 +139,8 @@ _EXPORTS = {
     "run_contained": "_process_containment",
     "OutboundRateLimiter": "_rate_limit",
     "RateLimiter": "_rate_limit",
+    "ToolAccess": "_read_only_tier",
+    "is_read_only": "_read_only_tier",
     "SandboxBackend": "_sandbox",
     "container_backend_available": "_sandbox",
     "create_sandbox_backend": "_sandbox",
@@ -125,12 +157,23 @@ _EXPORTS = {
     "SecretStore": "_secret_store",
     "create_default_secret_store": "_secret_store",
     "read_secret_store_backend": "_secret_store",
+    "APPROVAL_TIMEOUT_SECONDS": "_turn_approvals",
+    "TurnApprovals": "_turn_approvals",
+    "build_session_permissions": "_turn_approvals",
+    "person_attached": "_turn_approvals",
+    "tool_approvals": "_turn_approvals",
+    "turn_approvals": "_turn_approvals",
+    "UNTRUSTED_MARK": "_untrusted_content",
     "guard_untrusted": "_untrusted_content",
+    "truncate_guarded": "_untrusted_content",
 }
 
 __all__ = [
     "ALLOWLIST_FILENAME",
+    "APPROVAL_TIMEOUT_SECONDS",
     "SECRET_STORE_TIMEOUT_S",
+    "TIER_DESCRIPTIONS",
+    "UNTRUSTED_MARK",
     "ActionApprover",
     "ArchiveSecurityError",
     "AskBeforePolicy",
@@ -141,15 +184,21 @@ __all__ = [
     "PermissionDecision",
     "PermissionGate",
     "PermissionRequest",
+    "PermissionResult",
     "PolicyApprover",
     "RateLimiter",
     "RegistryApprover",
     "SandboxBackend",
     "SecretStore",
     "SecretStoreTimeoutError",
+    "TierChange",
+    "TierDescription",
+    "ToolAccess",
     "TreeScanError",
+    "TurnApprovals",
     "ValidationResult",
     "build_action_approver",
+    "build_session_permissions",
     "check_tool_ask_before",
     "confirm_spend_over_threshold",
     "container_backend_available",
@@ -160,17 +209,22 @@ __all__ = [
     "get_approval_registry",
     "guard_untrusted",
     "ip_is_public",
+    "is_read_only",
     "load_allowlist",
     "outbound_redaction_disabled",
     "permissions_hint",
+    "person_attached",
     "pin_url_candidates",
     "pin_url_to_resolved_ip",
     "read_explicit_settings_tier",
+    "read_permissions_tier",
     "read_secret_store_backend",
     "reconcile_permissions_gate",
     "redact_outbound",
     "redact_secrets",
     "redact_structure",
+    "refuse_command",
+    "refuse_launch",
     "remove_dotenv_value",
     "run_contained",
     "safe_extract",
@@ -178,8 +232,13 @@ __all__ = [
     "scan",
     "scan_tree",
     "secret_fingerprint",
+    "set_permissions_tier",
     "set_secret_with_timeout",
+    "split_command",
     "sync_permissions_og_tier",
+    "tool_approvals",
+    "truncate_guarded",
+    "turn_approvals",
     "validate_outbound_url",
     "write_dotenv_value",
 ]
