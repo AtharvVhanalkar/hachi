@@ -8,9 +8,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hachi.core.agent import read_ending
 from hachi.gateway._session_lifecycle import SessionLifecycleState
 from hachi.gateway._session_ownership import OwnerAccess
 from hachi.gateway._startup import GatewayStartup, startup_timeout_seconds
+from hachi.gateway.turn_endings import ending_fields
 from hachi.gateway.turns import ChatHandler, TurnRequest
 
 if TYPE_CHECKING:
@@ -501,6 +503,7 @@ class GatewayControlPlane:
         return {
             "session_id": response.session_id,
             "response": response.response,
+            **ending_fields(read_ending(response.response)),
         }
 
     def get_or_create_session(
@@ -675,12 +678,13 @@ class GatewayControlPlane:
                     }
                 )
             elif role == "assistant":
+                ending = read_ending(content)
                 seq += 1
                 events.append(
                     {
                         "sequence": seq,
                         "event_type": "text.stream.delta",
-                        "payload": {"text": content},
+                        "payload": {"text": ending.text},
                         "time": ts,
                     }
                 )
@@ -689,7 +693,7 @@ class GatewayControlPlane:
                     {
                         "sequence": seq,
                         "event_type": "session.chat.completed",
-                        "payload": {"model": msg.get("model")},
+                        "payload": {"model": msg.get("model"), **ending_fields(ending)},
                         "time": ts,
                     }
                 )
@@ -1388,11 +1392,10 @@ class GatewayControlPlane:
         return self._probe_provider(spec)
 
     def interrupt(self, session_id: str) -> dict[str, Any]:
-        """Signal a live session's execution loop to stop at its next iteration boundary.
+        """Stop a live session's turn within about a second.
 
-        Wires the HTTP-level Stop action to ``ExecutionLoop.cancel()`` so that a
-        browser disconnect or explicit Stop button actually stops the worker thread, not
-        just the awaiting coroutine.
+        Wires the HTTP-level Stop action to ``ExecutionLoop.cancel()``, so that Stop ends
+        the turn on its worker thread as well as the awaiting coroutine.
 
         Returns ``{"interrupted": True}`` when the signal was delivered to a live session,
         ``{"interrupted": False}`` when the session is not live (safe, no exception).

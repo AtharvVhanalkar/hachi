@@ -19,6 +19,8 @@ import { apiGet, apiSend, USE_MOCKS } from '../client';
 import { registerLoader } from '../live';
 import { dedupe } from '../dedupe';
 import { useStore } from '../../store/store';
+import { adaptSpendCap } from '../spendCap';
+import type { components } from '../schema';
 import { loadDailySpend } from './spend';
 import type { SafetyLevel, Provider, AskRule } from '../types';
 
@@ -39,7 +41,9 @@ interface GatewayAskBeforeSettings {
 }
 
 interface GatewayPermissionsSettings {
+  /** The tier in force, which can be stricter than the saved one. */
   tier?: 'sandbox' | 'guided' | 'unrestricted';
+  tier_notice?: string | null;
   ask_before?: GatewayAskBeforeSettings;
 }
 
@@ -141,6 +145,15 @@ export async function loadConfig(): Promise<void> {
   return dedupe('config', _loadConfigImpl);
 }
 
+/**
+ * Return the gateway's message when it can't use the settings file, or null for any
+ * other error. It names the file and the key to fix (BB-373).
+ */
+function settingsRefusal(err: unknown): string | null {
+  const isRefusal = err instanceof Error && 'code' in err && err.code === 'invalid_settings';
+  return isRefusal ? err.message : null;
+}
+
 async function _loadConfigImpl(): Promise<void> {
   if (USE_MOCKS) {
     // In mock mode, fixtures are already seeded, so just mark config as loaded.
@@ -165,40 +178,30 @@ async function _loadConfigImpl(): Promise<void> {
     const askRules = adaptAskRules(rawConfig?.permissions?.ask_before);
     const provider = adaptProvider(rawConfig?.provider);
 
-    // Hydrate spend caps from gateway limits. Fall back to current store values
-    // when fields are absent/null so we never overwrite user-edited in-session values.
-    const currentState = useStore.getState();
-    const limitsRaw = rawConfig?.limits;
-    const taskCap =
-      typeof limitsRaw?.per_task_cap_usd === 'number' && limitsRaw.per_task_cap_usd > 0
-        ? limitsRaw.per_task_cap_usd
-        : currentState.taskCap;
-    const dailyCap =
-      typeof limitsRaw?.daily_cap_usd === 'number' && limitsRaw.daily_cap_usd > 0
-        ? limitsRaw.daily_cap_usd
-        : currentState.dailyCap;
-
-    // `budget` is the denominator shown in the governance bar / home / settings
-    // spend readouts. Keep it in lockstep with the persisted daily cap so the
-    // value survives a refresh (previously only `dailyCap` was hydrated, leaving
-    // `budget` at its 5.0 default → "of $5.00" instead of the saved cap).
+    // `budget` is the denominator in the sidebar and in Settings. Keep it in
+    // lockstep with the saved daily cap so the value survives a refresh.
+    const dailyCap = adaptSpendCap(rawConfig?.limits?.daily_cap_usd);
     useStore.getState().hydrate({
       safety,
+      safetyNotice: rawConfig?.permissions?.tier_notice ?? null,
       askRules,
       provider,
-      taskCap,
+      taskCap: adaptSpendCap(rawConfig?.limits?.per_task_cap_usd),
       dailyCap,
       budget: dailyCap,
       configLoaded: true,
     });
 
     _hasEverSucceeded = true;
-  } catch {
+  } catch (err) {
+    const refusal = settingsRefusal(err);
+    if (refusal) useStore.getState().showToast(refusal, 'blocked');
     if (!_hasEverSucceeded) {
       // First-load failure: reset to safe defaults so we never present
       // the fixture provider/safety config as if it were real gateway data.
       useStore.getState().hydrate({
         safety: 'standard',
+        safetyNotice: "Hachi's settings didn't load, so the safety level in force is unknown.",
         provider: { name: 'anthropic', model: 'claude-haiku-4-5', key: '' },
         configLoaded: true,
       });
@@ -253,10 +256,15 @@ export async function setSafetyLive(level: SafetyLevel): Promise<void> {
     // Re-read config to confirm the write landed and clear any stale dedupe
     // result from a concurrent loadConfig() that ran before the PUT committed.
     await loadConfig();
-    useStore.getState().showToast('Safety level updated', 'success');
-  } catch {
+    if (useStore.getState().safety === level) {
+      useStore.getState().showToast('Safety level updated', 'success');
+    } else {
+      useStore.getState().showToast('Saved, but a stricter safety level still applies.', 'blocked');
+    }
+  } catch (err) {
     useStore.getState().setSafety(previous);
-    useStore.getState().showToast('Permissions not saved. Check that Hachi is running.', 'blocked');
+    const message = settingsRefusal(err) ?? 'Permissions not saved. Check that Hachi is running.';
+    useStore.getState().showToast(message, 'blocked');
   }
 }
 
@@ -281,12 +289,12 @@ export async function setAskRuleLive(id: string, on: boolean): Promise<void> {
       permissions: { ask_before: { [id]: on } },
     });
     useStore.getState().showToast(`"${ruleLabel}" updated`, 'success');
-  } catch {
+  } catch (err) {
     // Roll back the optimistic flip, because a silently-failed write must not look saved.
     useStore.getState().hydrate({ askRules: previousRules });
-    useStore
-      .getState()
-      .showToast(`Could not update "${ruleLabel}". Check that Hachi is running.`, 'blocked');
+    const message =
+      settingsRefusal(err) ?? `Could not update "${ruleLabel}". Check that Hachi is running.`;
+    useStore.getState().showToast(message, 'blocked');
   }
 }
 
@@ -312,22 +320,35 @@ export async function setProviderLive(patch: Partial<Provider>): Promise<void> {
 }
 
 /**
- * Persist the spend caps to the gateway via PUT /config/limits.
+ * Save one spend cap via PUT /config/limits, or clear it when `usd` is null.
  *
- * Unlike the optimistic setters above (which swallow network errors), this
- * PROPAGATES failures: the Settings "Save" button needs to distinguish success
- * from failure to keep the unsaved indicator and show the right toast. Pass a
- * non-positive value (or null) to clear a cap. No-ops in mock mode.
+ * Sends only the cap that changed: the gateway keeps a cap it isn't sent and
+ * clears one it is sent as 0. Shows the new cap at once, then reads back what the
+ * gateway stored. A failed save puts the previous cap back, because a cap that was
+ * never saved protects nobody (BB-1403).
  */
-export async function setLimitsLive(
-  perTaskCapUsd: number | null,
-  dailyCapUsd: number | null,
+export async function setSpendCapLive(
+  cap: 'taskCap' | 'dailyCap',
+  usd: number | null,
 ): Promise<void> {
-  if (USE_MOCKS) return;
-  await apiSend<GatewayConfig>('PUT', '/config/limits', {
-    per_task_cap_usd: perTaskCapUsd,
-    daily_cap_usd: dailyCapUsd,
-  });
+  const store = useStore.getState();
+  const showCap = cap === 'taskCap' ? store.setTaskCap : store.setDailyCap;
+  const previous = store[cap];
+  showCap(usd);
+  if (!USE_MOCKS) {
+    const saved = usd ?? 0;
+    const body: components['schemas']['LimitsRequest'] =
+      cap === 'taskCap' ? { per_task_cap_usd: saved } : { daily_cap_usd: saved };
+    try {
+      await apiSend('PUT', '/config/limits', body);
+    } catch (err) {
+      showCap(previous);
+      store.showToast(settingsRefusal(err) ?? 'Could not save limits. Try again', 'blocked');
+      return;
+    }
+    await loadDailySpend();
+  }
+  store.showToast('Spend limits saved', 'success');
 }
 
 /**

@@ -53,7 +53,7 @@ import {
   initialBudget,
   initialTaskSpent,
 } from '../data/fixtures';
-import { apiSend } from '../data/client';
+import type { SpendCap } from '../data/spendCap';
 import type {
   Approval,
   HistoryItem,
@@ -118,8 +118,8 @@ interface State extends ConversationHistory, ShellStatus {
   // data source: "live" calls the gateway; "mock" keeps seeded fixtures.
   dataMode: 'mock' | 'live';
   // budget
-  spent: number;
-  budget: number;
+  spent: number | undefined; // today's total; undefined until the gateway reports it
+  budget: SpendCap;
   taskSpent: number;
   // domain arrays
   approvals: Approval[];
@@ -155,6 +155,8 @@ interface State extends ConversationHistory, ShellStatus {
   sessions: Session[];
   skillUsage: SkillUsage[];
   safety: SafetyLevel;
+  /** Why the level in force isn't the saved one, or can't be known. */
+  safetyNotice: string | null;
   askRules: AskRule[];
   allowedFolders: string[];
   allowedCommands: string[];
@@ -203,8 +205,8 @@ interface State extends ConversationHistory, ShellStatus {
   // the activity panel over a phone screen
   activitySheetOpen: boolean;
   // spend caps (editable)
-  taskCap: number;
-  dailyCap: number;
+  taskCap: SpendCap;
+  dailyCap: SpendCap;
   // chat
   slashOpen: boolean;
   streaming: boolean;
@@ -354,8 +356,8 @@ interface Actions {
   // settings helpers
   addFolderWithPath: (path: string) => void;
   addCommandWithText: (cmd: string) => void;
-  setTaskCap: (v: number) => void;
-  setDailyCap: (v: number) => void;
+  setTaskCap: (v: SpendCap) => void;
+  setDailyCap: (v: SpendCap) => void;
   // session switching
   switchSession: (sessionId: string) => void;
   newSession: () => void;
@@ -406,8 +408,8 @@ function clearRunIv() {
 // ============================================================
 const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   dataMode: USE_MOCKS ? 'mock' : 'live',
-  spent: USE_MOCKS ? initialSpent : 0,
-  budget: USE_MOCKS ? initialBudget : 5.0,
+  spent: USE_MOCKS ? initialSpent : undefined,
+  budget: USE_MOCKS ? initialBudget : undefined,
   taskSpent: USE_MOCKS ? initialTaskSpent : 0,
   approvals: USE_MOCKS ? initApprovals() : [],
   history: USE_MOCKS ? history : [],
@@ -442,6 +444,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   sessions: USE_MOCKS ? sessions : [],
   skillUsage: USE_MOCKS ? skillUsage : [],
   safety: 'standard',
+  safetyNotice: null,
   askRules: USE_MOCKS ? askRules : [],
   allowedFolders: USE_MOCKS ? allowedFolders : [],
   allowedCommands: USE_MOCKS ? allowedCommands : [],
@@ -476,8 +479,8 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   kennelConsent: null,
   kennelBrowseOpen: false,
   activitySheetOpen: false,
-  taskCap: 1.0,
-  dailyCap: USE_MOCKS ? initialBudget : 5.0,
+  taskCap: USE_MOCKS ? 1.0 : undefined,
+  dailyCap: USE_MOCKS ? initialBudget : undefined,
   slashOpen: false,
   streaming: false,
   inContext: null,
@@ -634,7 +637,8 @@ export const useStore = create<State & Actions>()(
         return {
           runs: s.runs.filter((r) => r.id !== rv.id),
           finished: [finItem, ...s.finished],
-          spent: Math.round((s.spent + Math.max(0, s.runSpent - (rv.spent || 0))) * 100) / 100,
+          spent:
+            Math.round(((s.spent ?? 0) + Math.max(0, s.runSpent - (rv.spent || 0))) * 100) / 100,
         };
       };
 
@@ -761,6 +765,7 @@ export const useStore = create<State & Actions>()(
               // Preserve partial progress so the user resumes where they left off.
               // Reset to step 0 only when starting fresh or after completing the wizard.
               step: s.setup.step > 0 && !s.setup.completed ? s.setup.step : 0,
+              safety: s.setup.step > 0 && !s.setup.completed ? s.setup.safety : s.safety,
               mode: 'onboard' as const,
             },
           })),
@@ -885,7 +890,7 @@ export const useStore = create<State & Actions>()(
                     status: 'working' as const,
                     progress: 0.12,
                     spent: 0.0,
-                    budget: 1.0,
+                    budget: s.taskCap,
                     meta: 'Retrying',
                     owner: f.owner,
                     when: 'retrying now',
@@ -1308,7 +1313,7 @@ export const useStore = create<State & Actions>()(
             streaming: true,
             inContext: null,
             messages: s.messages.map((m) =>
-              m.id === retryHachiId ? { ...m, text: '', cards: [] } : m,
+              m.id === retryHachiId ? { ...m, text: '', error: false, cards: [] } : m,
             ),
           }));
           if (get().dataMode === 'live') {
@@ -1381,7 +1386,7 @@ export const useStore = create<State & Actions>()(
               set((s) => ({
                 streaming: false,
                 taskSpent: Math.round((s.taskSpent + 0.02) * 100) / 100,
-                spent: Math.round((s.spent + 0.02) * 100) / 100,
+                spent: Math.round(((s.spent ?? 0) + 0.02) * 100) / 100,
               }));
               toast('Sent. Hachi is resting', 'success');
             });
@@ -1389,27 +1394,11 @@ export const useStore = create<State & Actions>()(
         },
 
         icAlwaysAllow: () => {
-          // Always-allow: persist to gateway via POST /sessions/{id}/permissions/always-allow
-          // then fall through to the same optimistic path as icAllow.
-          const _ic = get().inContext;
-          if (!_ic) return;
+          if (!get().inContext) return;
 
           if (get().dataMode === 'live') {
-            // Persist always-allow rule to the gateway; report a failure to the user.
-            void (async () => {
-              try {
-                await apiSend('POST', `/sessions/current/permissions/always-allow`, {
-                  request: _ic.request,
-                  action: _ic.action,
-                });
-                // On success, let the live stream continue as "allow once" would
-                void allowLeashLive();
-                toast("Always allowed. Hachi won't ask again for this", 'success');
-              } catch {
-                // Endpoint returned an error: tell the user, don't silently proceed
-                toast('Could not save always-allow rule. Please try again', 'blocked');
-              }
-            })();
+            void allowLeashLive(true);
+            toast("Allowed. Hachi won't ask again for this in this session", 'success');
             return;
           }
 
@@ -1476,7 +1465,7 @@ export const useStore = create<State & Actions>()(
                 set((s) => ({
                   streaming: false,
                   taskSpent: Math.round((s.taskSpent + 0.03) * 100) / 100,
-                  spent: Math.round((s.spent + 0.03) * 100) / 100,
+                  spent: Math.round(((s.spent ?? 0) + 0.03) * 100) / 100,
                 })),
             );
           }, 1600);
@@ -1669,44 +1658,17 @@ export const useStore = create<State & Actions>()(
         },
 
         runAlwaysAllow: () => {
-          const rl = get().runLeash;
           if (get().dataMode === 'live') {
-            if (rl) {
-              // Persist the always-allow rule; report a failure to the user
-              void (async () => {
-                try {
-                  await apiSend('POST', `/sessions/current/permissions/always-allow`, {
-                    request: rl.request,
-                    action: rl.action,
-                  });
-                  set((s) => ({
-                    runLeash: null,
-                    runStreaming: true,
-                    runLines: [
-                      ...s.runLines,
-                      { text: '✓ always allowed, continuing', tone: 'success' },
-                    ],
-                  }));
-                  void allowLeashLive();
-                  toast("Saved. Hachi won't ask again for this", 'success');
-                } catch {
-                  // Endpoint returned an error: tell the user
-                  toast('Could not save always-allow rule. Please try again', 'blocked');
-                }
-              })();
-            } else {
-              // No leash context: allow without saving a rule
-              set((s) => ({
-                runLeash: null,
-                runStreaming: true,
-                runLines: [
-                  ...s.runLines,
-                  { text: '✓ always allowed, continuing', tone: 'success' },
-                ],
-              }));
-              void allowLeashLive();
-              toast("Saved. Hachi won't ask again for this", 'success');
-            }
+            set((s) => ({
+              runLeash: null,
+              runStreaming: true,
+              runLines: [
+                ...s.runLines,
+                { text: '✓ allowed for this session, continuing', tone: 'success' },
+              ],
+            }));
+            void allowLeashLive(true);
+            toast("Allowed. Hachi won't ask again for this in this session", 'success');
             return;
           }
 

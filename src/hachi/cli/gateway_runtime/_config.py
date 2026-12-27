@@ -8,12 +8,15 @@ from typing import Any
 from hachi.cli.gateway_runtime._base import _RuntimeBase
 from hachi.core.config import (
     OnboardingService,
+    SettingsFileError,
     apply_connection_answers,
     default_api_key_env_for,
     is_same_address,
     load_effective_config,
     looks_like_env_var_name,
+    permissions_in_force,
     persist_provider_api_key,
+    save_permission_tier,
     write_global_config,
 )
 from hachi.core.security import create_default_secret_store
@@ -22,6 +25,14 @@ from hachi.gateway.provider_routing import sync_routing_after_provider_switch
 from hachi.gateway.workspace import get_permissions_file
 
 _logger = logging.getLogger(__name__)
+
+
+def _show_tier_in_force(config: dict[str, Any]) -> None:
+    """Put the tier that new sessions get into a config response, and why it differs."""
+    permissions = permissions_in_force(get_permissions_file())
+    config.setdefault("permissions", {}).update(
+        tier=permissions.tier, tier_notice=permissions.notice
+    )
 
 
 class _ConfigMixin(_RuntimeBase):
@@ -94,6 +105,7 @@ class _ConfigMixin(_RuntimeBase):
         limits_block = raw.setdefault("limits", {})
         limits_block["per_task_cap_usd"] = getattr(config.limits, "max_turn_cost_usd", None)
         limits_block["daily_cap_usd"] = getattr(config.limits, "max_daily_cost_usd", None)
+        _show_tier_in_force(raw)
         return raw
 
     def update_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -252,22 +264,16 @@ class _ConfigMixin(_RuntimeBase):
 
         write_global_config(config)
 
-        # write_global_config persists the tier to settings.toml, but
-        # PermissionGate reads device-permissions.og (not settings.toml).  A tier
-        # change must therefore regenerate the .og so that (a) fresh boots pick it up
-        # and (b) boot_agent's reconcile step can detect the drift.
+        saved = config.model_dump(mode="python", exclude_none=True)
         if tier:
-            _perm_file = get_permissions_file()
             try:
-                from hachi.core.security import sync_permissions_og_tier
-
-                sync_permissions_og_tier(_perm_file, tier)
-            except Exception:
-                _logger.warning(
-                    "update_permissions: failed to regenerate device-permissions.og", exc_info=True
-                )
-
-        return config.model_dump(mode="python", exclude_none=True)
+                save_permission_tier(tier, permissions_file=get_permissions_file())
+            except (OSError, SettingsFileError) as exc:
+                raise GatewayProtocolError(f"the permission tier can't be saved: {exc}") from exc
+            _show_tier_in_force(saved)
+            # An open session has the old tier's gate and tools.
+            self._reload_agents(keep_conversation=True)
+        return saved
 
     def update_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
         memory = payload.get("memory", payload)
@@ -363,7 +369,7 @@ class _ConfigMixin(_RuntimeBase):
         state = service.resume_state()
         return {
             "state": state.model_dump(mode="python", exclude_none=True),
-            "needs_setup": service.needs_setup(),
+            "needs_setup": service.needs_setup() or service.needs_provider_key(),
             "environment": service.detect_environment(),
         }
 

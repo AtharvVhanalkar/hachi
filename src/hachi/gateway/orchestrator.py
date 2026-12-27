@@ -19,7 +19,7 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +29,15 @@ from hachi.core.agent import (
     ToolRegistry,
     TurnContext,
     build_stable_base,
+    cap_session_client,
+    read_ending,
 )
-from hachi.core.config import get_hachi_paths, read_env
+from hachi.core.config import (
+    ResolvedConfig,
+    get_hachi_paths,
+    permissions_in_force,
+    resolve_enforced_caps,
+)
 from hachi.core.events import (
     BOOT_COMPLETE,
     BOOT_PROGRESS,
@@ -64,36 +71,46 @@ from hachi.core.events import (
 )
 from hachi.core.llm import (
     BaseLLMClient,
+    Capability,
     CostTracker,
+    DailyBudget,
     Message,
     UnconfiguredLLMClient,
     clamp_nonnegative_cost_delta,
     create_llm_client,
+    identify_provider,
+    record_session_spend,
+    repair_text,
+    session_background_client,
     today_utc_str,
 )
 from hachi.core.mcp import MCPManager, MCPServerConfig
 from hachi.core.memory import (
     MemoryManager,
     MemoryProvider,
+    MemorySources,
     add_episodes,
+    message_texts,
+    recall_for_message,
+    render_recall,
     save_session_episode,
 )
 from hachi.core.obs.trace import TraceContext
 from hachi.core.obs.trace import bind as _bind_trace_ctx
 from hachi.core.obs.tracing import configure_from_env, span
 from hachi.core.security import (
+    APPROVAL_TIMEOUT_SECONDS,
     ActionApprover,
     AskBeforePolicy,
     CredentialVault,
-    InteractivePermissionGate,
     PermissionDecision,
     PermissionGate,
     PermissionRequest,
     SecretStore,
-    build_action_approver,
+    ToolAccess,
+    build_session_permissions,
     create_default_secret_store,
-    read_explicit_settings_tier,
-    reconcile_permissions_gate,
+    turn_approvals,
 )
 from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
@@ -102,6 +119,7 @@ from hachi.gateway.shared_services import (
     open_run_state_store,
     shutdown_session_resources,
 )
+from hachi.gateway.turn_endings import ending_fields
 from hachi.gateway.turn_rewind import TurnLog, TurnRewindMixin
 from hachi.gateway.turns import TurnRequest, new_turn_id
 from hachi.gateway.workspace import (
@@ -113,6 +131,7 @@ from hachi.gateway.workspace import (
 )
 from hachi.integrations.registry import NATIVE_INTEGRATIONS, ServicesFactory
 from hachi.integrations.rest_adapter import UniversalRestAdapter
+from hachi.integrations.result_labels import register_labeled_tools
 from hachi.integrations.runtime import IntegrationRuntime
 from hachi.integrations.service import IntegrationService
 from hachi.jobs import (
@@ -413,6 +432,7 @@ class AgentSession(TurnRewindMixin):
         self.integrations = integrations
         self.mcp_manager = mcp_manager
         self.permission_gate = permission_gate
+        self.action_approver: ActionApprover | None = None  # Set by boot_agent.
         self.model_name = model_name
         self._original_system_prompt = loop.base_system_prompt
         self._event_emitter = event_emitter or (lambda *_a, **_kw: None)
@@ -441,6 +461,7 @@ class AgentSession(TurnRewindMixin):
         # Session persistence
         self._session_store: SessionStore | None = None
         self._session_id: str | None = None
+        self.surface = "cli"  # Where the session's messages are typed.
         # Auto-title is generated once, from the first turn's exchange.
         self._title_generated: bool = False
         # Tracks the cumulative cost after the previous turn so we can compute the
@@ -1126,9 +1147,7 @@ class AgentSession(TurnRewindMixin):
         fallback baked into :func:`generate_title`. Persisting is guarded so a
         store hiccup never surfaces as a turn error.
         """
-        # Prefer the cheaper sub-agent client (a smaller model on Anthropic);
-        # fall back to the main loop client when no sub-agent client is wired.
-        client = getattr(self, "_sub_agent_client", None) or getattr(self.loop, "llm_client", None)
+        client = getattr(self, "_title_client", None) or getattr(self.loop, "llm_client", None)
         # Pass cost_tracker so title-generation tokens are counted in the session's
         # cumulative spend.  The ``cost_tracker`` kwarg on generate_title is optional;
         # the inspect guard means a titler without it never breaks title generation.
@@ -1147,6 +1166,8 @@ class AgentSession(TurnRewindMixin):
             title = generate_title(user_input, assistant_response, llm_client=client)
         if self._session_store:
             try:
+                if _tracker is not None:
+                    record_session_spend(_tracker, self._session_store, session_id)
                 self._session_store.set_session_title(session_id, title)
             except Exception:
                 # Log title persistence failures instead of swallowing them.
@@ -1229,7 +1250,7 @@ class AgentSession(TurnRewindMixin):
     # ==========================================
 
     def chat(
-        self, user_input: str, *, surface: str = "cli", turn: TurnRequest | None = None
+        self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None
     ) -> str:
         """Send a message to the agent and trigger the autonomous loop.
 
@@ -1249,14 +1270,15 @@ class AgentSession(TurnRewindMixin):
         Args:
             user_input: The user's message for this turn.
             surface: The originating surface for this request, e.g. "cli", "tui",
-                     "web", "webhook", or "schedule". Defaults to "cli". It is
-                     recorded on the TurnContext.
+                     "web", "webhook", or "schedule". Defaults to the session's own.
+                     It is recorded on the TurnContext and with the message.
             turn: The id to run the turn under, when the caller names it. Without
                   one, the turn gets a new id.
 
         Returns:
             The reply, always a string.
         """
+        user_input = repair_text(user_input)
         # Emit session.busy when another turn is already running so UIs can show
         # queued state. The acquire() then blocks until the current turn finishes.
         if not self._chat_lock.acquire(blocking=False):
@@ -1265,7 +1287,7 @@ class AgentSession(TurnRewindMixin):
 
         try:
             self._rewind_for(turn)
-            return self._chat_impl(user_input, surface=surface, turn=turn)
+            return self._chat_impl(user_input, surface=surface or self.surface, turn=turn)
         finally:
             self._chat_lock.release()
 
@@ -1409,7 +1431,10 @@ class AgentSession(TurnRewindMixin):
             today = today_utc_str()
             spent = self._session_store.get_daily_spend(today)
             if spent >= self._max_daily_cost_usd:
-                return f"daily cost cap reached (~${spent:.4f} >= ${self._max_daily_cost_usd:.2f})"
+                return (
+                    f"daily cost cap reached (~${spent:.4f} >= ${self._max_daily_cost_usd:.2f}). "
+                    "Raise `limits.max_daily_cost_usd`, then start a new session."
+                )
         except Exception:
             logger.warning(
                 "_daily_cap_exceeded: failed to read daily spend; skipping cap check",
@@ -1439,37 +1464,18 @@ class AgentSession(TurnRewindMixin):
 
         self._memory_snapshot = self._build_frozen_snapshot()
 
-        # 2. Consume async prefetch from previous turn (or sync-fetch on first turn).
-        #    Prefetch includes both semantic + episodic recall so the turn path
-        #    is non-blocking on turns 2+.  Turn 1 falls back to inline for both.
-        recalled = self._pop_prefetch()
-        if not recalled and self._memory_provider is not None:
-            # Turn 1 (no prefetch available yet): run semantic + episodic inline.
-            try:
-                recalled = self.search_memory(user_input, top_k=5)
-            except Exception:
-                # Log synchronous recall failures instead of swallowing them.
-                logger.warning(
-                    "_chat_impl_inner: synchronous memory recall failed for turn %s",
-                    turn_id,
-                    exc_info=True,
-                )
-                recalled = []
-            recalled = add_episodes(
-                recalled, self._memory_provider, user_input, self._episodic_top_k
-            )
+        # 2. Recall for this message. The previous turn's prefetch embeds new facts ahead of
+        #    time, and its result stands in when the search for this message fails.
+        turns = self._session_store.turns if self._session_store else None
+        recalled = recall_for_message(
+            user_input,
+            MemorySources(self._memory_provider, turns, self._episodic_top_k),
+            in_context=message_texts(self.memory.history),
+            prefetched=self._pop_prefetch(),
+        )
 
         # 3. Build the dynamic recall injection
-        recall_block = ""
-        if recalled:
-            lines = [f"- {r['content']}" for r in recalled]
-            # prose: off
-            recall_block = (
-                "\n[Recalled Context]\nRelevant facts from long-term memory:\n"
-                + "\n".join(lines)
-                + "\n"
-            )
-            # prose: on
+        recall_block = render_recall(recalled)
 
         # 3b. Stage-C graph expansion: appends a graph-traversed section to recall_block.
         #     Additive only; never replaces the semantic/episodic floor.  Wrapped in a
@@ -1512,7 +1518,9 @@ class AgentSession(TurnRewindMixin):
         checkpoint = self.memory.capture_turn_checkpoint()
         user_message = self.loop.add_user_message(user_input)
         # loop.run() may return None (e.g. empty content path); normalize to str
-        response: str = self.loop.run(turn_context=turn_context) or ""
+        with turn_approvals(self.action_approver) as approvals:
+            turn_context = replace(turn_context, approvals=approvals)
+            response: str = self.loop.run(turn_context=turn_context) or ""
 
         # 5b. If the loop suspended this turn, persist a durable WAITING run + arm its wait
         #     condition. This gives the wake/recover/sweep subsystem and
@@ -1528,6 +1536,10 @@ class AgentSession(TurnRewindMixin):
                 user_row_id = self._session_store.log_message(self._session_id, "user", user_input)
                 self._session_store.log_message(
                     self._session_id, "assistant", response or "", model=self.model_name or None
+                )
+                used = getattr(self.loop, "last_tool_calls", None)
+                self._session_store.turns.record_origin(
+                    self._session_id, surface=surface, tools=used
                 )
                 self._record_turn(turn_id, user_message, user_row_id, checkpoint)
                 self._emit_event(
@@ -1551,14 +1563,9 @@ class AgentSession(TurnRewindMixin):
             try:
                 tracker = getattr(self.loop, "cost_tracker", None)
                 if tracker is not None:
-                    snap = tracker.snapshot()
-                    self._session_store.record_session_cost(
-                        self._session_id,
-                        snap.total_tokens,
-                        snap.estimated_cost_usd,
-                    )
-                    # Compute the per-turn delta from the cumulative snapshot so the
-                    # daily ledger accumulates exactly what this turn spent.
+                    snap = record_session_spend(tracker, self._session_store, self._session_id)
+                    # Compute the per-turn delta from the cumulative snapshot for the
+                    # turn's row in the interaction log.
                     turn_delta = snap.estimated_cost_usd - self._last_recorded_cost_usd
                     self._last_recorded_cost_usd = snap.estimated_cost_usd
                     # BB-56: a negative delta (e.g. a cost_tracker reset mid-session)
@@ -1569,10 +1576,6 @@ class AgentSession(TurnRewindMixin):
                     )
                     _turn_tokens = max(0, snap.total_tokens - self._last_recorded_tokens)
                     self._last_recorded_tokens = snap.total_tokens
-                    if _turn_cost_usd > 0:
-                        # BB-56: key on UTC (matching _daily_cap_exceeded's read side),
-                        # not the host's local date.
-                        self._session_store.record_daily_cost(today_utc_str(), _turn_cost_usd)
             except Exception:
                 # Log cost persistence failures instead of swallowing them.
                 logger.warning(
@@ -1587,7 +1590,11 @@ class AgentSession(TurnRewindMixin):
                 turn_id=turn_id,
                 user_input=user_input,
                 response=response or "",
-                recalled=recalled,
+                # The id of a past message, not its text, which is deleted with its session.
+                recalled=[
+                    {"content": item.text if item.source in {"fact", "session"} else item.id}
+                    for item in recalled
+                ],
                 turn_cost_usd=_turn_cost_usd,
                 turn_tokens=_turn_tokens,
             )
@@ -1595,7 +1602,8 @@ class AgentSession(TurnRewindMixin):
             # Generate a session title once, from the opening exchange. Runs on the
             # job queue so it never blocks this turn (drained at the next turn /
             # shutdown); falls back to inline generation when no queue is wired.
-            if not self._title_generated:
+            # A turn stopped by a cap has no exchange to title, and the title costs a call.
+            if not (self._title_generated or response.startswith("[BUDGET LIMIT REACHED]")):
                 self._title_generated = True
                 self._enqueue_title_job(self._session_id, user_input, response or "")
 
@@ -1615,6 +1623,7 @@ class AgentSession(TurnRewindMixin):
                 "turn_id": turn_id,
                 "session_id": self._session_id,
                 "response_preview": (response or "")[:180],
+                **ending_fields(read_ending(response)),
                 # C-MODEL: actual model id for the last turn (None before first turn).
                 "model": self.model_name or None,
                 # Token split for per-turn usage display.
@@ -1664,6 +1673,7 @@ class AgentSession(TurnRewindMixin):
         # creates its own ThreadPoolExecutor per session; leaving it running
         # after session close leaks 4 worker threads per ended session).
         try:
+            self.loop.cancel()  # Ends a turn that waits for approval, which denies it.
             self.loop.shutdown(wait=False)
         except Exception:
             # Log tool-pool shutdown failures instead of swallowing them.
@@ -1674,6 +1684,8 @@ class AgentSession(TurnRewindMixin):
         for client in (
             getattr(self.loop, "llm_client", None),
             getattr(self, "_sub_agent_client", None),
+            getattr(self, "_title_client", None),
+            getattr(getattr(self, "memory", None), "_llm_client", None),
         ):
             close = getattr(client, "close", None)
             if callable(close):
@@ -2231,6 +2243,7 @@ def boot_agent(
     on_permission_request: Callable[[PermissionRequest], PermissionDecision] | None = None,
     resume_session_id: str | None = None,
     session_id: str | None = None,
+    approval_timeout: float = APPROVAL_TIMEOUT_SECONDS,
 ) -> AgentSession:
     """Factory function to initialize and boot the Hachi agent.
 
@@ -2251,7 +2264,9 @@ def boot_agent(
             for example by asking the user.
         resume_session_id: The id of a persisted session whose history the new
             session starts from, or None for a fresh session.
-        session_id: Originating gateway session ID for approval ownership checks.
+        session_id: The gateway session, whose client can answer permission requests
+            when *on_permission_request* is None.
+        approval_timeout: Seconds a request waits for that answer before it is denied.
 
     Returns:
         An active AgentSession ready to receive user input.
@@ -2303,8 +2318,17 @@ def boot_agent(
     # 0. Inspect pre-boot settings.toml / device-permissions.og before ensure_workspace()
     # writes default settings.toml so an existing .og file is never silently escalated.
     permissions_file = get_workspace_dir() / "device-permissions.og"
-    _had_permissions_file = permissions_file.exists()
-    _explicit_settings_tier = read_explicit_settings_tier(get_hachi_paths().global_config_toml)
+    from hachi.core.config._permission_tier import write_missing_permissions
+
+    write_missing_permissions(permissions_file)
+    permissions = permissions_in_force(permissions_file)
+    gate = permissions.gate
+    if permissions.notice:
+        logger.warning("Permission tier: %s", permissions.notice)
+    runtime_gate: Any
+    runtime_gate, action_approver = build_session_permissions(
+        gate, emit_runtime_event, on_permission_request, session_id, approval_timeout
+    )
 
     emit_runtime_event(
         BOOT_PROGRESS,
@@ -2322,27 +2346,6 @@ def boot_agent(
 
     _perms_cfg = (
         config.get("permissions", {}) if isinstance(config.get("permissions"), dict) else {}
-    )
-    _config_tier = str(_perms_cfg.get("tier") or "").strip().lower()
-    gate = reconcile_permissions_gate(
-        permissions_file,
-        config_tier=_config_tier,
-        explicit_settings_tier=_explicit_settings_tier,
-        had_permissions_file=_had_permissions_file,
-    )
-    runtime_gate: Any = gate
-    if on_permission_request:
-        runtime_gate = InteractivePermissionGate(
-            base_gate=gate,
-            approval_handler=on_permission_request,
-            event_emitter=emit_runtime_event,
-        )
-
-    action_approver: ActionApprover = build_action_approver(
-        gate.tier,
-        emit_runtime_event,
-        on_permission_request=on_permission_request,
-        session_id=session_id,
     )
     _ask_before_policy = AskBeforePolicy.from_config(_perms_cfg.get("ask_before"))
 
@@ -2547,8 +2550,7 @@ def boot_agent(
     _model_router = None
     _provider_registry = None
     try:
-        from hachi.core.config import ResolvedConfig
-        from hachi.core.llm import ModelRegistry, ModelRouter, RoutingPolicy
+        from hachi.core.llm import ModelRegistry, ModelRouter, RoutingPolicy, limit_first_answer
         from hachi.core.providers.registry import ProviderRegistry
         from hachi.core.resilience import RetryPolicy
 
@@ -2561,6 +2563,7 @@ def boot_agent(
         if _routing_policy.auto:
             _routing_policy = _routing_policy.derive_auto_policy(_model_registry)
         _retry_policy = RetryPolicy.from_config(_resolved_cfg)
+        limit_first_answer(client, _retry_policy.timeout_s)
         _model_router = ModelRouter(
             registry=_model_registry,
             policy=_routing_policy,
@@ -2628,10 +2631,12 @@ def boot_agent(
     )
 
     # 7. Initialize the Memory Manager.
-    # Pass the shared LLM client so background memory ops (fact extraction,
-    # sliding-window summary) reuse the already-open HTTP/TLS connection pool
-    # instead of constructing a new AnthropicClient on every background job.
-    memory = MemoryManager(max_active_messages=30, job_queue=job_queue, llm_client=client)
+    # Background calls go to the user's own provider, unless the settings name another
+    # model for them (BB-1420).
+    settings = ResolvedConfig.model_validate(config)
+    summary_client = session_background_client(settings, Capability.COMPACTION, client)
+    memory = MemoryManager(max_active_messages=30, job_queue=job_queue, llm_client=summary_client)
+    memory.provider_id = identify_provider(settings.provider)
 
     emit_runtime_event(
         BOOT_PROGRESS,
@@ -2646,7 +2651,7 @@ def boot_agent(
     # 8. Build infrastructure objects needed for tool registration.
     # These are created before the TOOL_SPECS table so BootDeps can reference
     # fully-constructed objects rather than lazy placeholders.
-    tool_registry = ToolRegistry()
+    tool_registry = ToolRegistry(ToolAccess(gate.tier))
     # File-change checkpoints give the user an undo for agent edits (rollback_changes tool).
     checkpoint_manager = CheckpointManager(get_hachi_paths().checkpoints_dir)
     # Proactive scheduling (cron/interval/once), persisted across restarts.
@@ -2689,22 +2694,12 @@ def boot_agent(
     # down to register_delegation_tools -> every sub-agent's own ExecutionLoop.
     # A delegated sub-agent must never be able to silently outspend what the user
     # configured for the parent session.
-    limits_cfg = config.get("limits", {}) if isinstance(config.get("limits"), dict) else {}
-    max_daily_cost_usd = _coerce_float(
-        limits_cfg.get("max_daily_cost_usd"), read_env("HACHI_MAX_DAILY_COST_USD")
-    )
-    max_session_cost_usd = _coerce_float(
-        limits_cfg.get("max_session_cost_usd"), read_env("HACHI_MAX_SESSION_COST_USD")
-    )
-    max_session_tokens = _coerce_int(
-        limits_cfg.get("max_session_tokens"), read_env("HACHI_MAX_SESSION_TOKENS")
-    )
-    max_turn_cost_usd = _coerce_float(
-        limits_cfg.get("max_turn_cost_usd"), read_env("HACHI_MAX_TURN_COST_USD")
-    )
-    max_turn_tokens = _coerce_int(
-        limits_cfg.get("max_turn_tokens"), read_env("HACHI_MAX_TURN_TOKENS")
-    )
+    caps = resolve_enforced_caps(config.get("limits") or {})
+    max_daily_cost_usd = _coerce_float(caps.max_daily_cost_usd)
+    max_session_cost_usd = _coerce_float(caps.max_session_cost_usd)
+    max_session_tokens = _coerce_int(caps.max_session_tokens)
+    max_turn_cost_usd = _coerce_float(caps.max_turn_cost_usd)
+    max_turn_tokens = _coerce_int(caps.max_turn_tokens)
 
     def _make_deps() -> BootDeps:
         return BootDeps(
@@ -2763,7 +2758,7 @@ def boot_agent(
             continue
 
         for service in services:
-            service.register_tools(tool_registry)
+            register_labeled_tools(service, tool_registry)
             native_registration_count += 1
 
     # Classify tools into lazy-loading groups now that every tool is registered.
@@ -2855,7 +2850,14 @@ def boot_agent(
         router=_model_router,
         routing_store=getattr(_shared, "routing_store", None),
     )
-    loop.configure_ask_before(_ask_before_policy, action_approver)
+    loop.configure_ask_before(
+        AskBeforePolicy(
+            spend_over_threshold=_ask_before_policy.spend_over_threshold,
+            network_egress=False,
+            delete_files=False,
+        ),
+        action_approver,
+    )
 
     # BB-32: if live MCP servers were present at boot, persist "mcp" as an
     # always-on group so MCP tools are visible to the LLM every turn without
@@ -2876,12 +2878,19 @@ def boot_agent(
         read_models=read_models,
         job_queue=job_queue,
     )
+    session.action_approver = action_approver
     session.set_session_store(session_store, model=model_name)
     _shared.attach_session(session)
     session.action_approver = action_approver
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
         session._max_daily_cost_usd = max_daily_cost_usd
+        # The loop and its sub-agents check the cap again before each call (BB-1402).
+        cost_tracker.spend_scope.daily_budget = DailyBudget(
+            limit_usd=max_daily_cost_usd,
+            read_ledger=lambda: session_store.get_daily_spend(today_utc_str()),
+            read_recorded=lambda: cost_tracker.spend_scope.recorded_usd,
+        )
     if resume_session_id:
         try:
             seeded = session.resume_from_session(resume_session_id)
@@ -2900,6 +2909,12 @@ def boot_agent(
                 exc_info=True,
             )
     session._sub_agent_client = sub_agent_client  # closed on shutdown alongside the main client
+    title_client = session_background_client(settings, Capability.TITLE_GENERATION, client)
+    caps = (max_session_tokens, max_session_cost_usd)
+    session._title_client = cap_session_client(title_client, cost_tracker, caps, "a session title")
+    memory._llm_client = cap_session_client(
+        summary_client, cost_tracker, caps, "a conversation summary", ledger_feature="compaction"
+    )
     session._browser_controller = browser_controller  # closed on shutdown (no-op if never used)
     # M1: episodic recall top-k from memory settings (0 = disabled).
     session._episodic_top_k = _memory_settings.episodic_top_k

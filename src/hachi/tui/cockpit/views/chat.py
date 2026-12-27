@@ -93,6 +93,7 @@ _EV_CHAT_COMPLETED = SESSION_CHAT_COMPLETED  # "session.chat.completed"
 _EV_CHAT_STARTED = SESSION_CHAT_STARTED  # "session.chat.started"
 _EV_CANCELLED = SESSION_CANCELLED  # "session.turn.cancelled"
 
+
 class _TranscriptMessage:
     """Mutable transcript entry.  speaker: 'you' | 'hachi' | 'tool'."""
 
@@ -359,7 +360,7 @@ class ChatView(CockpitView):
           - ``tool.call.completed``  → append a tool-done card
           - ``permission.requested`` → push ApprovalModal (if request_id present)
           - ``session.chat.completed`` / ``session.turn.cancelled`` → finalize line
-          - All others → ignored silently
+          - ``budget.unenforced`` → append a warning card; all others → ignored silently
         """
         et = ev.event_type
         p = ev.payload
@@ -391,14 +392,13 @@ class ChatView(CockpitView):
             self._handle_permission_event(p)
 
         elif et in (_EV_CHAT_COMPLETED, _EV_CANCELLED):
-            self._finalize_streaming_line()
-            self._stop.set()
+            chat_turn.end_reply(self, p)
 
         elif et == _EV_CHAT_STARTED:
             # Nothing to render; stream is underway
             pass
-
-        # All other event types are intentionally ignored.
+        else:
+            chat_turn.show_budget_notice(self, ev)  # All other event types are ignored.
 
     def _append_to_streaming_line(self, delta: str) -> None:
         """Append *delta* to the last in-progress hachi message."""
@@ -484,9 +484,8 @@ class ChatView(CockpitView):
         self._render_transcript()
 
     def _interrupt_stream(self) -> None:
-        """Set the stop event to cancel the active stream worker."""
-        self._stop.set()
-        self._finalize_streaming_line()
+        """Stop the running turn."""
+        chat_turn.stop_turn(self)
 
     # ------------------------------------------------------------------
     # Transcript renderer
