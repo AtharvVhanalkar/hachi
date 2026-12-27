@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,6 +15,8 @@ from hachi.core.llm._anthropic_access import KeyNames, resolve_anthropic_access
 from hachi.core.llm._saved_key import read_saved_key
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from hachi.core.security import SecretStore
 
 
