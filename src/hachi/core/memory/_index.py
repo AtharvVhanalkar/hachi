@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -18,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hachi.core.memory._validity import has_ended, read_node_edges
 from hachi.core.storage import FTS_TOKENIZER, is_damage, match_any_word, set_aside_database
 
 if TYPE_CHECKING:
@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS mem_nodes (
     name        TEXT NOT NULL,
     keywords    TEXT NOT NULL DEFAULT '',
     dense       TEXT NOT NULL DEFAULT '',
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    from_chat   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS mem_meta (
@@ -68,6 +69,7 @@ class MemoryIndex:
         self._memory_dir = memory_dir
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._files_with_bad_bytes: set[Path] = set()
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -105,6 +107,11 @@ class MemoryIndex:
     def _create_tables(self) -> None:
         with self._conn() as conn:
             conn.executescript(_FTS5_SCHEMA)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(mem_nodes)")}
+            if "from_chat" not in columns:
+                conn.execute(
+                    "ALTER TABLE mem_nodes ADD COLUMN from_chat INTEGER NOT NULL DEFAULT 0"
+                )
             row = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'mem_fts'").fetchone()
             # An index that splits words another way is replaced; the next refresh fills it.
             if row is None or row["sql"] != _CREATE_TEXT_INDEX:
@@ -115,24 +122,39 @@ class MemoryIndex:
     # Indexing
     # ------------------------------------------------------------------
 
+    def _read_text(self, og_file: Path) -> str:
+        """Return a file's text, with a mark in place of each byte that isn't UTF-8."""
+        try:
+            return og_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            if og_file not in self._files_with_bad_bytes:
+                self._files_with_bad_bytes.add(og_file)
+                logger.warning(
+                    "%s holds bytes that aren't UTF-8. Hachi shows \ufffd in their place. "
+                    "Save the file as UTF-8 to fix it.",
+                    og_file,
+                )
+            return og_file.read_text(encoding="utf-8", errors="replace")
+
     def refresh(self) -> int:
         """Re-scan the memory dir and rebuild the FTS5 index. Returns node count."""
         og_files = list(self._memory_dir.rglob("*.og"))
         if og_files:
             try:
-                from hachi.og_engine.parser import parse_og_file
+                from hachi.og_engine.parser import parse_og_text
             except ImportError:
                 logger.warning("MemoryIndex: og_engine parser not available; index is empty")
                 return 0
 
         refreshed_at = datetime.now(UTC).isoformat()
-        nodes: list[dict[str, str]] = []
+        nodes: list[dict[str, str | int]] = []
         for og_file in og_files:
             rel = og_file.relative_to(self._memory_dir)
             file_stem = rel.stem  # e.g. "profile" from "profile.og"
             try:
-                parsed = parse_og_file(str(og_file))
-                written = _node_write_times(og_file.read_text(encoding="utf-8"))
+                text = self._read_text(og_file)
+                parsed = parse_og_text(text, str(og_file))
+                edges = read_node_edges(text)
                 # A node added by hand has no time of its own.
                 edited_at = datetime.fromtimestamp(og_file.stat().st_mtime, UTC).isoformat()
             except Exception as exc:
@@ -140,6 +162,9 @@ class MemoryIndex:
                 continue
 
             for node in parsed.nodes:
+                written = edges.get(node.name, {})
+                if has_ended(written.get("valid_until", "")):
+                    continue  # It stays in the file as history.
                 # The same id on every OS, so it reads as a URL path (BB-144).
                 node_id = f"{rel.with_suffix('').as_posix()}:{node.name}"
                 kw_text = " ".join(node.keywords)
@@ -152,7 +177,8 @@ class MemoryIndex:
                         "name": node.name,
                         "keywords": kw_text,
                         "dense": node.dense or "",
-                        "updated_at": written.get(node.name, edited_at),
+                        "updated_at": written.get("updated", edited_at),
+                        "from_chat": int("evidence" in written),
                         "searchable": searchable,
                     }
                 )
@@ -167,9 +193,9 @@ class MemoryIndex:
             if nodes:
                 conn.executemany(
                     "INSERT OR REPLACE INTO mem_nodes"
-                    " (node_id, file_stem, node_type, name, keywords, dense, updated_at)"
+                    " (node_id, file_stem, node_type, name, keywords, dense, updated_at, from_chat)"
                     " VALUES (:node_id, :file_stem, :node_type,"
-                    " :name, :keywords, :dense, :updated_at)",
+                    " :name, :keywords, :dense, :updated_at, :from_chat)",
                     nodes,
                 )
                 conn.executemany(
@@ -238,12 +264,16 @@ class MemoryIndex:
             row = conn.execute("SELECT value FROM mem_meta WHERE key = 'refreshed_at'").fetchone()
             return str(row[0]) if row else ""
 
-    def read_file_nodes(self, file_name: str, limit: int) -> list[dict[str, str]]:
+    def read_file_nodes(
+        self, file_name: str, limit: int, *, requested_first: bool = False
+    ) -> list[dict[str, str]]:
         """Return the newest nodes of one top-level memory file, such as ``profile``.
 
         Args:
             file_name: The file's name without ``.og``; files in subfolders don't match.
             limit: The most nodes to return.
+            requested_first: Put what Hachi was asked to save before what it saved on its
+                own from a chat.
 
         Returns:
             Nodes shaped like search results, newest first.
@@ -251,10 +281,24 @@ class MemoryIndex:
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT node_id, node_type, dense, name, updated_at FROM mem_nodes"
-                " WHERE node_id LIKE ? ORDER BY updated_at DESC LIMIT ?",
-                (f"{file_name}:%", limit),
+                " WHERE node_id LIKE ? ORDER BY from_chat * ?, updated_at DESC LIMIT ?",
+                (f"{file_name}:%", int(requested_first), limit),
             ).fetchall()
         return [_result(row) for row in rows]
+
+    def count_file_nodes(self, file_name: str, *, with_chats: bool) -> int:
+        """Count the nodes of one top-level memory file.
+
+        Args:
+            file_name: The file's name without ``.og``.
+            with_chats: Whether to count what Hachi saved on its own from chats, too.
+        """
+        with self._conn() as conn:
+            (count,) = conn.execute(
+                "SELECT COUNT(*) FROM mem_nodes WHERE node_id LIKE ? AND from_chat <= ?",
+                (f"{file_name}:%", int(with_chats)),
+            ).fetchone()
+        return int(count)
 
     def read_recent_facts(self, limit: int) -> list[dict[str, str]]:
         """Return the newest fact and task nodes, outside the profile and agent files.
@@ -324,25 +368,6 @@ class MemoryIndex:
         with self._conn() as conn:
             row = conn.execute("SELECT COUNT(*) FROM mem_nodes").fetchone()
             return int(row[0]) if row else 0
-
-
-_NODE_HEADER = re.compile(r"^::node\[([^\]]+)\]", re.MULTILINE)
-_UPDATED = re.compile(r"->\[:updated=([^\]]+)\]")
-
-
-def _node_write_times(text: str) -> dict[str, str]:
-    """Map each node in an ``.og`` file to the ``updated`` time MemoryWriter stamped on it.
-
-    The ``.og`` parser keeps no edge attributes, so the times are read from the text.
-    """
-    headers = list(_NODE_HEADER.finditer(text))
-    times: dict[str, str] = {}
-    for header, following in zip(headers, [*headers[1:], None], strict=True):
-        block = text[header.end() : following.start() if following else len(text)]
-        updated = _UPDATED.search(block)
-        if updated:
-            times[header.group(1)] = updated.group(1).strip()
-    return times
 
 
 def _result(row: sqlite3.Row) -> dict[str, str]:

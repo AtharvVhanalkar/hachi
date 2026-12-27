@@ -138,6 +138,7 @@ class LLMResponse(BaseModel):
             "clean completion apart from a max_tokens cutoff mid-tool-call (BB-54)."
         ),
     )
+    interruption: str = Field(default="", description="Why the reply broke off, if it did.")
 
 
 class BaseLLMClient(abc.ABC):
@@ -939,8 +940,7 @@ def create_llm_client(
     # local servers that reject unknown fields can set it False in provider config.
     stream_usage: bool = bool(provider_config.get("stream_usage", True))
     extra_headers = provider_config.get("headers")
-    raw_timeout = provider_config.get("timeout")
-    timeout_s: float = float(raw_timeout) if raw_timeout is not None else 60.0
+    timeout_s: float = float(provider_config["timeout"]) if "timeout" in provider_config else 60.0
 
     api_key: str | None = None
     if api_key_ref and secret_store is not None:

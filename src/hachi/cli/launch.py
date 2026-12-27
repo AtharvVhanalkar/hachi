@@ -24,7 +24,8 @@ from hachi.cli.first_run import (
 from hachi.cli.gateway_server import _resolve_gateway_auth_token, _start_gateway_server
 from hachi.cli.run_status import TOOLS_RAN, RunStatus, explain, run_status
 from hachi.cli.waiting_notice import WaitingNotice
-from hachi.core.agent import TurnOutcome, turn_outcome
+from hachi.core.agent import TurnOutcome, read_ending, turn_outcome
+from hachi.core.config import permissions_in_force
 from hachi.core.sessions import SessionStore
 from hachi.core.storage import is_damage
 from hachi.gateway.orchestrator import AgentSession, boot_agent
@@ -163,6 +164,8 @@ def _run_repl(resume_session_id: str | None = None) -> None:
             border_style="magenta",
         )
     )
+    if notice := permissions_in_force().notice:
+        console.print(notice, style="yellow", markup=False)
 
     while True:
         try:
@@ -181,7 +184,7 @@ def _run_repl(resume_session_id: str | None = None) -> None:
 
             # Render the final response
             console.print(Rule("[bold magenta]Hachi[/bold magenta]", style="magenta"))
-            console.print(Markdown(response))
+            console.print(Markdown(response if response.strip() else read_ending(response).notice))
 
         except KeyboardInterrupt:
             console.print("\n[dim]Session interrupted. Shutting down...[/dim]")

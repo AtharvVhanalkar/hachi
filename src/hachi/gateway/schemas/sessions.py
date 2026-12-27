@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from hachi.core.agent import TurnOutcome
 from hachi.gateway.control_plane import PROTOCOL_VERSION
 from hachi.gateway.turns import TURN_ID_PATTERN
 
@@ -60,8 +61,12 @@ class SessionMessageResponse(BaseModel):
     # literal "None") is noise. Excluded from the payload when None via the
     # route's response_model_exclude_none.
     session_id: str | None = None
-    # The id of the turn that produced the reply. Slash-command replies run no turn
-    # and omit it.
+    # How the turn ended, and what to show when ``response`` isn't an answer from the model:
+    # why there is none, and what to do next. A slash command has neither.
+    outcome: TurnOutcome | None = None
+    notice: str | None = None
+    # The id of the turn that produced the reply, as its events name it. Slash-command
+    # replies run no turn and omit it.
     turn_id: str | None = None
 
 

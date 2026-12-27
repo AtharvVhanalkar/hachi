@@ -33,6 +33,7 @@ from typing import Any
 from hachi.core.agent import _safety_guards, _schema_validation, _spend_guard
 from hachi.core.agent._tool_results import ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
+from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, unfinished_note
 from hachi.core.events import (
     BUDGET_EXCEEDED,
     BUDGET_UNENFORCED,
@@ -46,8 +47,11 @@ from hachi.core.llm import (
     LLMResponse,
     Message,
     ToolCall,
+    keep_what_arrived,
+    pause,
     repair_json,
     repair_text,
+    stoppable_by,
     stream_well_formed,
     tool_use_history_block,
 )
@@ -61,12 +65,6 @@ from hachi.core.obs.tracing import span
 from hachi.core.security import ToolAccess, truncate_guarded
 
 logger = logging.getLogger(__name__)
-
-# BB-114: appended to a returned final answer cut off by the output-token limit.
-_TRUNCATED_ANSWER_MARKER = (
-    "\n\n[Response truncated: the model reached its output-token limit. "
-    "Reply 'continue' for the rest.]"
-)
 
 # Transient HTTP statuses worth retrying on (rate limit, overloaded, gateway errors).
 _RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
@@ -119,15 +117,6 @@ class AgentException(Exception):
     """Base exception for agent execution errors."""
 
     pass
-
-
-# ExecutionLoop.run() does NOT raise when max_iterations is exhausted. It
-# returns this prefix in a partial-summary string instead (see run()'s
-# SESSION_ITERATION_LIMIT branch). Callers that need to tell "the task
-# finished" from "the loop was cut off mid-task" (e.g. SubAgentRuntime
-# mapping this to a non-SUCCESS status) must check for this prefix on the
-# returned string. There is no exception to catch.
-INCOMPLETE_RESULT_PREFIX = "[INCOMPLETE]"
 
 
 class SuspendWorkflow(Exception):
@@ -682,12 +671,14 @@ class ExecutionLoop:
             self._turn_client = self.llm_client
 
     def cancel(self) -> None:
-        """Signal the loop to stop at the start of the next iteration.
+        """Stop the turn within about a second, also while it waits for the model.
 
-        Thread-safe. The current LLM call and any in-progress tool execution
-        finish normally; the loop exits cleanly at the top of the following
-        iteration, preserving well-formed history (all tool_use blocks have
-        matching tool_result blocks).
+        Thread-safe. The reply keeps the text that had arrived, and the history stays
+        well-formed (all tool_use blocks have matching tool_result blocks). A tool that
+        is running isn't interrupted, but the turn no longer waits for it.
+
+        Two waits last longer: a new connection to the model's server, up to 10 seconds,
+        and the call that summarizes a long conversation.
         """
         self._cancel_event.set()
 
@@ -708,11 +699,12 @@ class ExecutionLoop:
         caught immediately in ``run()``) when interrupted mid-stream so the caller
         can commit partial text and return a clean result without touching LLMResponse.
         """
-        delay = _LLM_RETRY_BASE_DELAY
+        delay = 0.0
         for attempt in range(1, _MAX_LLM_RETRIES + 1):
             chunks_yielded = 0
             streamed_parts: list[str] = []
             try:
+                pause(delay)
                 gen = stream_well_formed(self._turn_client, **kwargs)
                 while True:
                     try:
@@ -740,6 +732,7 @@ class ExecutionLoop:
                     or not _is_retryable_llm_error(exc)
                 ):
                     raise
+                delay = delay * 2 or _LLM_RETRY_BASE_DELAY
                 logger.warning(
                     "LLM stream failed pre-output (attempt %d/%d): %s; retrying in %.1fs",
                     attempt,
@@ -748,8 +741,6 @@ class ExecutionLoop:
                     delay,
                 )
                 self.on_event(LLM_RETRY, {"attempt": attempt, "error": str(exc)})
-                time.sleep(delay)
-                delay *= 2
         return LLMResponse()  # unreachable; satisfies type checker
 
     def _budget_exceeded(self) -> str | None:
@@ -982,8 +973,8 @@ class ExecutionLoop:
 
                 # Cooperative cancel: check before each LLM call so a cancel()
                 # call from another thread stops the loop at the iteration boundary
-                # without interrupting a running LLM call or leaving orphaned
-                # tool_use blocks in history.
+                # without leaving orphaned tool_use blocks in history.
+                # A cancel() during the call ends it in _stream_generate.
                 if self._cancel_event.is_set():
                     partial = "".join(self._partial_text)
                     self.on_event(
@@ -1095,8 +1086,8 @@ class ExecutionLoop:
 
                 try:
                     _llm_model = getattr(self._turn_client, "model", "unknown")
-                    with span("llm.generate", model=_llm_model):
-                        response = self._stream_generate(on_delta=_on_delta, **gen_kwargs)
+                    with span("llm.generate", model=_llm_model), stoppable_by(self._cancel_event):
+                        response = keep_what_arrived(self._stream_generate, _on_delta, **gen_kwargs)
                         if response is None:
                             # Defense in depth: a resilient/streaming provider path can
                             # complete with a None value instead of raising when the
@@ -1211,14 +1202,15 @@ class ExecutionLoop:
                 if not response.tool_calls:
                     # Sync facts and log the completed task via the memory seam.
                     self.memory.complete_task(user_input_for_turn, response.content or "")
-                    # BB-114: flag an answer cut off by the output-token limit in the
-                    # returned reply; the loop's own history keeps the model's raw text.
-                    if response.stop_reason in {"max_tokens", "length"}:
+                    # BB-114: flag an answer that isn't whole in the returned reply; the
+                    # loop's own history keeps the model's raw text.
+                    note = unfinished_note(response)
+                    if note:
                         logger.warning(
-                            "Final answer truncated by output-token limit (stop_reason=%s)",
-                            response.stop_reason,
+                            "Final answer isn't whole (stop_reason=%s)", response.stop_reason
                         )
-                        return (response.content or "") + _TRUNCATED_ANSWER_MARKER
+                        self.on_event("text_delta", {"text": note})  # BB-374
+                        return (response.content or "") + note
                     return response.content
 
                 # 3. Execute requested tools and detect skill switches

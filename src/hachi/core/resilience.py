@@ -25,7 +25,14 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
-from hachi.core.llm import BaseLLMClient, LLMResponse, Message, limit_first_answer
+from hachi.core.llm import (
+    BaseLLMClient,
+    LLMResponse,
+    Message,
+    ModelCallStoppedError,
+    limit_first_answer,
+    pause,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +302,8 @@ def resilient_call(
             latency_ms = (time.monotonic() - t0) * 1000
             recorder.record_success(latency_ms)
             return result
+        except ModelCallStoppedError:
+            raise  # A Stop says nothing about the provider's health.
         except Exception as exc:
             last_exc = exc
             recorder.record_failure()
@@ -311,7 +320,7 @@ def resilient_call(
             )
             if on_failover is not None:
                 on_failover(attempt, exc)
-            time.sleep(wait)
+            pause(wait)
 
     if last_exc is not None:
         raise last_exc
@@ -392,6 +401,8 @@ class ResilientClient(BaseLLMClient):
                 self._active_client = client
                 self.model = getattr(client, "model", self.model)
                 return response
+            except ModelCallStoppedError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 logger.error(
@@ -510,6 +521,8 @@ class ResilientClient(BaseLLMClient):
             self._active_client = self._inner
             self.model = getattr(self._inner, "model", self.model)
             return response
+        except ModelCallStoppedError:
+            raise
         except Exception as exc:
             self._recorder.record_failure()
             if emitted or not self._fallbacks:

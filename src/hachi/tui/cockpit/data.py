@@ -65,7 +65,7 @@ from hachi.client.models import (
     ToolCallRow,
     TrustBarSnapshot,
 )
-from hachi.client.sse import RuntimeEvent, StreamQuery, stream_events
+from hachi.client.sse import RuntimeEvent, StreamQuery, follow_events, stream_events
 
 if TYPE_CHECKING:
     import threading
@@ -436,6 +436,13 @@ class CockpitData:
         result: dict[str, object] = self._client.send_message(session_id, text, timeout=timeout)
         return result
 
+    def interrupt(self, session_id: str) -> None:
+        """Stop the running turn of *session_id*, and raise if the gateway can't."""
+        if self._client is None:
+            raise GatewayError("No gateway connection is available.")
+        if not self._client.interrupt_session(session_id):
+            raise GatewayError("The gateway doesn't run this conversation anymore.")
+
     def stream(
         self,
         session_id: str,
@@ -446,10 +453,13 @@ class CockpitData:
 
         Intended to run inside a Textual thread worker; pass a ``stop_event`` to
         cancel the stream cleanly when the view unmounts or the turn is interrupted.
+        With one, the events continue until it is set (BB-374).
         """
         if self._client is None:
             empty: list[RuntimeEvent] = []
             return iter(empty)
+        if stop_event is not None:
+            return follow_events(self._client, session_id, after=after, stop_event=stop_event)
         return stream_events(
             self._client, session_id, StreamQuery(after=after), stop_event=stop_event
         )
