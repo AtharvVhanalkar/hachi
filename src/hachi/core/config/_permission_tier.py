@@ -3,7 +3,7 @@
 The tier is in the permissions file, next to the rules it governs, and in settings.toml,
 where people look for a setting. Hachi writes both. When a hand edit makes them disagree,
 nobody can tell which one the user meant, so the strictest applies and Hachi says so
-(BB-369).
+(BB-1427).
 """
 
 from __future__ import annotations
@@ -99,6 +99,25 @@ def permissions_in_force(
     return PermissionsInForce(
         gate, f"{_describe(sources, gate.tier)} {_advise(sources, gate.tier)}"
     )
+
+
+def write_missing_permissions(
+    permissions_file: Path | None = None, paths: HachiPaths | None = None
+) -> None:
+    """Write the permissions file if there is none, for the tier that settings.toml names."""
+    paths = paths or get_hachi_paths()
+    path = permissions_file or paths.permissions_file
+    if path.exists():
+        return
+    settings = _read_settings_source(paths)
+    is_new_home = not settings.speaks and not paths.onboarding_state_file.exists()
+    tier = "guided" if is_new_home else settings.tier
+    if tier not in {"sandbox", "guided", "unrestricted"}:
+        return
+    from hachi.core.security import generate_permissions_og
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(generate_permissions_og(tier), encoding="utf-8")
 
 
 def read_folder_answer(answer: object) -> list[str] | None:

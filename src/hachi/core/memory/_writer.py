@@ -85,7 +85,7 @@ class MemoryNode:
 
 
 def _slugify(text: str, max_len: int = 48) -> str:
-    """Convert text in any script into a safe OG node-name / file-stem slug (BB-396)."""
+    """Convert text in any script into a safe OG node-name / file-stem slug (BB-1445)."""
     lowered = unicodedata.normalize("NFC", text.lower().strip())
     slug = "".join(c if c in "_-" or unicodedata.category(c)[0] in "LMN" else "-" for c in lowered)
     slug = re.sub(r"-+", "-", slug).strip("-")

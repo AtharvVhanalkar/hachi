@@ -1,4 +1,4 @@
-"""Paid calls outside the model loop count toward the spend and stay under the caps (BB-384).
+"""Paid calls outside the model loop count toward the spend and stay under the caps (BB-1435).
 
 Tools, the voice routes, skill authoring, and ``hachi session retitle`` pay for calls of
 their own. Each test runs the real entry point against a server on this machine.
@@ -84,7 +84,7 @@ def test_a_speech_tool_counts_once(
     name: str,
     price: float,
 ) -> None:
-    """BB-384: speech that the agent paid for was missing from the session and the ledger."""
+    """BB-1435: speech that the agent paid for was missing from the session and the ledger."""
     configure(chosen, *PRICED, more=VOICE + MAY_READ)
     session = boot()
 
@@ -208,7 +208,7 @@ def test_speech_from_elevenlabs_counts_at_its_own_price(
     chosen: ModelServer,
     network: Network,  # noqa: F811
 ) -> None:
-    """BB-384: it was counted at the price of OpenAI's tts-1, a twentieth of its own."""
+    """BB-1435: it was counted at the price of OpenAI's tts-1, a twentieth of its own."""
     configure(chosen, *PRICED, more='[voice]\ntts_provider = "elevenlabs"\n')
 
     voice_endpoints.speak("x" * 1_000)

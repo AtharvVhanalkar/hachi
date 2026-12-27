@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 # HTTP status codes / exception patterns that indicate a transient error worth retrying.
-_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529})
 
 # Exception type names that are transient (matched by class name substring).
 _TRANSIENT_EXCEPTION_NAMES: tuple[str, ...] = (
@@ -325,7 +326,8 @@ def resilient_call(
             recorder.record_failure(exc)
             if not _is_transient(exc) or attempt >= policy.max_attempts:
                 raise
-            wait = policy.backoff_base_s * (2 ** (attempt - 1))
+            base_wait = policy.backoff_base_s * (2 ** (attempt - 1))
+            wait = base_wait * random.uniform(0.5, 1.5) if base_wait > 0.0 else 0.0  # noqa: S311 - retry jitter, not crypto
             logger.debug(
                 "resilient_call: attempt %d/%d failed (%s); retrying in %.2fs",
                 attempt,
@@ -390,6 +392,7 @@ class ResilientClient(BaseLLMClient):
             limit_first_answer(client, policy.timeout_s)
         # Expose `model` attribute from inner for cost tracking / introspection.
         self.model: str = getattr(inner, "model", "unknown")
+        self._active_client: BaseLLMClient = inner
 
     def _call_with_chain(
         self,
@@ -429,8 +432,9 @@ class ResilientClient(BaseLLMClient):
             fn = fn_builder(client)
             try:
                 response = resilient_call(fn, self._policy, recorder)
-                if client is not self._inner:
-                    response.model = str(getattr(client, "model", ""))
+                response.model = str(getattr(client, "model", ""))
+                self._active_client = client
+                self.model = getattr(client, "model", self.model)
                 return response
             except ModelCallStoppedError:
                 raise
@@ -471,6 +475,35 @@ class ResilientClient(BaseLLMClient):
 
         return self._call_with_chain(_build)
 
+    def _fallback_stream_generate(
+        self,
+        messages: list[Message],
+        system_prompt: str | None,
+        tools: list[dict[str, Any]] | None,
+        dynamic_system: str | None,
+        earlier: Exception | None = None,
+    ) -> Generator[str, None, LLMResponse]:
+        """Run non-streaming generate across fallbacks and yield its text once.
+
+        The loop repeats this call, so no fallback waits by itself (BB-787).
+        """
+        with leave_waits_to_caller():
+            response = self._call_with_chain(
+                lambda c: (
+                    lambda: c.generate(  # noqa: E731
+                        messages=messages,
+                        system_prompt=system_prompt,
+                        tools=tools,
+                        dynamic_system=dynamic_system,
+                    )
+                ),
+                include_primary=False,
+                earlier=earlier,
+            )
+        if response.content:
+            yield response.content
+        return response
+
     def generate_stream(
         self,
         messages: list[Message],
@@ -479,6 +512,31 @@ class ResilientClient(BaseLLMClient):
         dynamic_system: str | None = None,
     ) -> Generator[str, None, LLMResponse]:
         """Stream text deltas via the primary client (fallback uses generate)."""
+        others_error: Exception | None = None
+        limit = self._recorder.limit
+        if not self._recorder.snapshot().is_usable():
+            error = limit or RuntimeError(
+                f"Provider {self._recorder._provider} circuit breaker is open"
+            )
+            if self._fallbacks:
+                logger.warning(
+                    "ResilientClient.generate_stream: primary circuit breaker open; "
+                    "failing over to fallback chain"
+                )
+                try:
+                    return (
+                        yield from self._fallback_stream_generate(
+                            messages, system_prompt, tools, dynamic_system, error
+                        )
+                    )
+                except ModelCallStoppedError:
+                    raise
+                except Exception as exc:
+                    error = exc
+            if limit is None:
+                raise error
+            others_error = error
+
         # Streaming complicates the retry/fallback story; we use the primary directly
         # for streaming and fall back to generate() on failure.
         t0 = time.monotonic()
@@ -513,39 +571,29 @@ class ResilientClient(BaseLLMClient):
                     raise
             latency_ms = (time.monotonic() - t0) * 1000
             self._recorder.record_success(latency_ms)
+            self._active_client = self._inner
+            self.model = getattr(self._inner, "model", self.model)
             return response
         except ModelCallStoppedError:
             raise
         except Exception as exc:
             self._recorder.record_failure(exc)
-            if emitted:
+            if emitted or not self._fallbacks:
                 # BB-118: mid-stream failure; never retry/fail over (matches
                 # ExecutionLoop._stream_generate).
                 raise
-            if self._fallbacks:
-                logger.warning(
-                    "ResilientClient.generate_stream: primary failed (%s); "
-                    "falling back to generate() via chain",
-                    type(exc).__name__,
+            if others_error is not None:
+                raise _worth_waiting_for([others_error, exc]) from exc
+            logger.warning(
+                "ResilientClient.generate_stream: primary failed (%s); "
+                "falling back to generate() via chain",
+                type(exc).__name__,
+            )
+            return (
+                yield from self._fallback_stream_generate(
+                    messages, system_prompt, tools, dynamic_system, exc
                 )
-                # The loop repeats this call, so no fallback waits by itself (BB-787).
-                with leave_waits_to_caller():
-                    response = self._call_with_chain(
-                        lambda c: (
-                            lambda: c.generate(  # noqa: E731
-                                messages=messages,
-                                system_prompt=system_prompt,
-                                tools=tools,
-                                dynamic_system=dynamic_system,
-                            )
-                        ),
-                        include_primary=False,
-                        earlier=exc,
-                    )
-                if response.content:
-                    yield response.content
-                return response
-            raise
+            )
 
     def close(self) -> None:
         """Close the connections of each client in the chain that holds any."""
@@ -563,12 +611,12 @@ class ResilientClient(BaseLLMClient):
 
     @property
     def supports_vision(self) -> bool:
-        """Return ``True`` when the primary inner client's model has the VISION capability.
+        """Return ``True`` when the active client's model has the VISION capability.
 
-        Delegates to the inner client's ``supports_vision`` property so callers
-        need not unwrap the resilience layer.
+        Delegates to the active client's ``supports_vision`` property so callers
+        need not unwrap the resilience layer and failover updates the answer.
         """
-        return bool(getattr(self._inner, "supports_vision", False))
+        return bool(getattr(self._active_client, "supports_vision", False))
 
     @property
     def max_tokens(self) -> int:

@@ -116,7 +116,7 @@ def _write_rules(tier: str, **values: str) -> str:
 
 
 class TestTheUsersRulesSurvive:
-    """BB-371: choosing a tier replaced the whole file."""
+    """BB-1412: choosing a tier replaced the whole file."""
 
     @every_way
     @pytest.mark.parametrize(
@@ -275,7 +275,7 @@ def _shown() -> dict[str, tuple[str, str]]:
 
 
 class TestTheTierInForce:
-    """BB-369: a tier saved in settings.toml changed nothing when a permissions file existed."""
+    """BB-1427: a tier saved in settings.toml changed nothing when a permissions file existed."""
 
     @pytest.mark.parametrize("choose", _ALL_CHOICES.values(), ids=_ALL_CHOICES)
     @pytest.mark.parametrize(
@@ -346,14 +346,25 @@ class TestTheTierInForce:
 
         assert "permissions.unrestricted_tier" in {finding["check_id"] for finding in findings}
 
-    def test_a_missing_file_means_sandbox_and_the_uis_say_so(self) -> None:
-        _save_settings('[permissions]\ntier = "guided"\n')
+    def test_a_missing_file_means_sandbox_if_the_settings_name_no_tier_either(self) -> None:
+        _run("setup")
+        get_hachi_paths().permissions_file.unlink()
+        _save_settings("[agent]\nmax_tokens = 4096\n")
 
         assert _tier_of_next_session() == "sandbox"
         permissions = _gateway().get("/config").json()["permissions"]
         assert permissions["tier"] == "sandbox"
-        assert "device-permissions.og is missing" in str(permissions.get("tier_notice"))
-        assert "sandbox" in _run("permissions")
+
+    def test_the_environment_decides_no_tier_for_a_missing_file(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """BB-1427: the environment can only make the tier stricter."""
+        _save_settings("[agent]\nmax_tokens = 4096\n")
+        monkeypatch.setenv("HACHI_PERMISSION_TIER", "unrestricted")
+
+        assert "Hachi uses the sandbox tier" in _words(_run("permissions"))
+        assert _tier_of_next_session() == "guided"  # The first session saves the default.
+
 
     @pytest.mark.parametrize("settings", ["[permissions\ntier = 'sandbox'", b"\xff\xfe"])
     def test_an_unreadable_settings_file_means_sandbox(self, settings: str | bytes) -> None:

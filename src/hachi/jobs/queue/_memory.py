@@ -162,6 +162,21 @@ class InMemoryJobQueue(JobQueue):
         logger.info("InMemoryJobQueue: re-drove %d dead-letter job(s)", count)
         return count
 
+    def discard_pending_func_jobs(self, session_id: str) -> int:
+        """Drop the queued in-process callables of a session that has ended."""
+        with self._lock:
+            gone = {
+                job_id
+                for job_id, job in self._jobs.items()
+                if job.status == JobStatus.PENDING
+                and job.func is not None
+                and job.session_id == session_id
+            }
+            for job_id in gone:
+                self._jobs.pop(job_id, None)
+            self._pending_queue = [i for i in self._pending_queue if i not in gone]
+        return len(gone)
+
     def forget_session(self, session_id: str, message_id: int | None = None) -> int:
         """Delete the jobs that hold text of a session, because the user took it back."""
 

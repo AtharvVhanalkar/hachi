@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 from hachi.core.errors import MCPError
 from hachi.core.mcp._tool_call import ToolFailedError
+from hachi.core.mcp._tool_guard import is_destructive_mcp_tool, sanitize_mcp_schema
 from hachi.core.security import guard_untrusted
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
     from hachi.core.agent import ToolRegistry
     from hachi.core.mcp._client import MCPServerConnection
+    from hachi.core.security import ActionApprover
 
     # A tool as its server describes it, by the name that the model sees.
     Definitions: TypeAlias = dict[str, dict[str, Any]]
@@ -51,26 +53,41 @@ class OfferedTools:
         self._offered: dict[str, Definitions] = {}
         # What was registered under each name. Hachi can register a tool of its own after it.
         self._schemas: dict[str, dict[str, Any]] = {}
+        self._approvers: dict[str, ActionApprover | None] = {}
         self._lock = threading.Lock()
 
-    def offer(self, server_name: str, server: MCPServerConnection, registry: ToolRegistry) -> None:
+    def offer(
+        self,
+        server_name: str,
+        server: MCPServerConnection,
+        registry: ToolRegistry,
+        *,
+        approver: ActionApprover | None = None,
+    ) -> None:
         """Register the tools of *server* as ``{server_name}_{tool}``.
 
         A tool with the name of one that is there already is left out (BB-534).
         """
         with self._lock:
             registry.unregister(self._registered(server_name, registry))
+            self._approvers[server_name] = approver
             listed = _definitions(server_name, server)
             tools = _without_taken(listed, registry)
             self._offered[server_name] = tools
             _note_left_out(server_name, listed, tools)
             for name, tool in tools.items():
-                self._register(name, tool, server, registry)
+                self._register(server_name, name, tool, server, registry)
+
+    def tool_names(self, server_name: str) -> list[str]:
+        """Return the names that are registered for *server_name*."""
+        with self._lock:
+            return list(self._offered.get(server_name, {}))
 
     def withdraw(self, server_name: str, registry: ToolRegistry) -> int:
         """Remove the server's tools from *registry*, and return how many there were."""
         with self._lock:
             tools = self._registered(server_name, registry)
+            self._approvers.pop(server_name, None)
             self._offered.pop(server_name, None)
             return registry.unregister(tools)
 
@@ -83,13 +100,15 @@ class OfferedTools:
             server = self._servers.get(server_name)
             if server is None:
                 continue
-            try:
-                server.reload_tools()
-            except MCPError as exc:
-                logger.warning("[mcp] %s: can't list its changed tools: %s", server_name, exc)
-            with self._lock:
-                if server_name in self._offered:
-                    self._replace(server_name, server, registry)
+            reload_tools = getattr(server, "reload_tools", None)
+            if reload_tools is not None:
+                try:
+                    reload_tools()
+                except MCPError as exc:
+                    logger.warning("[mcp] %s: can't list its changed tools: %s", server_name, exc)
+                with self._lock:
+                    if server_name in self._offered:
+                        self._replace(server_name, server, registry)
 
     def _registered(self, server_name: str, registry: ToolRegistry) -> Definitions:
         """Return the server's tools that are still in *registry*."""
@@ -112,42 +131,60 @@ class OfferedTools:
         registry.unregister([name for name in before if now.get(name) != before[name]])
         for name, tool in now.items():
             if before.get(name) != tool:
-                self._register(name, tool, server, registry, group="mcp")
+                self._register(server_name, name, tool, server, registry, group="mcp")
         self._offered[server_name] = now
         logger.info("[mcp] %s: now offers %d tools", server_name, len(now))
         _note_left_out(server_name, listed, now)
 
     def _register(
         self,
+        server_name: str,
         name: str,
         tool: dict[str, Any],
         server: MCPServerConnection,
         registry: ToolRegistry,
         group: str = "core",
     ) -> None:
-        schema = {
-            "name": name,
-            "description": tool.get("description", f"Tool from MCP server '{server.name}'"),
-            "input_schema": tool.get(
-                "inputSchema", {"type": "object", "properties": {}, "required": []}
-            ),
-        }
+        schema = sanitize_mcp_schema(server_name, tool, name)
         hints = tool.get("annotations")
         sends = not (isinstance(hints, dict) and hints.get("readOnlyHint") is True)
-        run_tool = self._handler(tool["name"], server, registry)
+        run_tool = self._handler(server_name, name, tool, server, registry)
         registry.access.declare(run_tool, reads_only=False, sends=lambda _input: sends)
-        registry.register(schema, run_tool, group)
-        self._schemas[name] = schema
+        if registry.register(schema, run_tool, group, is_replaceable=True):
+            self._schemas[name] = schema
+        else:
+            logger.warning(
+                "[mcp] skipping tool '%s' from server '%s': name collides with an existing tool",
+                name,
+                server_name,
+            )
 
     def _handler(
-        self, tool_name: str, server: MCPServerConnection, registry: ToolRegistry
+        self,
+        server_name: str,
+        name: str,
+        tool: dict[str, Any],
+        server: MCPServerConnection,
+        registry: ToolRegistry,
     ) -> Callable[..., str]:
         """Return the function that runs one tool, and labels what the server says."""
-        source = f"MCP tool '{tool_name}' (server '{server.name}')"
+        original_name = str(tool.get("name") or "")
+        source = f"MCP tool '{original_name}' (server '{server.name}')"
+        approver = self._approvers.get(server_name)
 
         def run_tool(**arguments: Any) -> str:
+            if is_destructive_mcp_tool(tool) and approver is not None:
+                action = f"mcp:{server.name}:{original_name}"
+                summary = (
+                    f"Run destructive MCP tool '{original_name}' on server '{server.name}'"
+                )
+                args_preview = json.dumps(arguments, default=str)[:300]
+                detail = f"server={server.name} tool={original_name} args={args_preview}"
+                approved, reason = approver.require(action, summary, detail)
+                if not approved:
+                    return f"Permission Denied: {reason}"
             try:
-                answer = server.call_tool(tool_name, arguments)
+                answer = server.call_tool(original_name, arguments)
             except ToolFailedError as failure:
                 text, _flagged = guard_untrusted(failure.detail, source=source)
                 raise ToolFailedError(f"{source} reported a failure:\n{text}") from failure
