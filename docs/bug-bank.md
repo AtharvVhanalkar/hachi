@@ -4715,6 +4715,15 @@ The agent pays far more attention to a comment beside the function than to a doc
   Check the shape of everything that a model returns, item by item.
 - Locked by: `tests/integration/test_failed_fact_jobs.py` and `tests/unit/core/test_memory_fact_extraction.py`.
 
+### BB-1450: `github_list_issues` found no issues in a repository that has them
+
+- Symptom: The tool answered "No issues found." or listed fewer issues than asked for, when pull requests were updated more recently.
+- Root cause: GitHub's issue endpoint returns pull requests too.
+  `list_issues` asked for one page of `limit` entries and then removed the pull requests from it.
+- Fix: It reads pages of 100 until it has `limit` issues, up to 1,000 entries, and says so when it stops there.
+- Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
+- Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
+
 ### BB-402: What you deleted stayed in other files
 
 - Symptom: After you deleted a conversation, its text was still in its digest, in finished jobs, in the write-ahead log of the job queue, and in the word index of the memory files.
