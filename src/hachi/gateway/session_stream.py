@@ -26,13 +26,13 @@ from hachi.gateway.control_plane import (
 if TYPE_CHECKING:
     from hachi.gateway.session_view import SessionView
 
-# How often a stream looks for events while its session works. Text arrives in small pieces.
+# How often a stream looks for more events after a batch arrives. Text arrives in small pieces.
 _BUSY_PAUSE_SECONDS = 0.05
 
 
 @dataclass(frozen=True, slots=True)
 class StreamWindow:
-    """Where the stream starts and how it waits while the session is idle."""
+    """Where the stream starts and how it waits while the session is idle or quiet."""
 
     after: int
     poll_interval: float
@@ -90,7 +90,8 @@ async def session_event_stream(
 
     The stream ends after ``window.max_idle_cycles`` idle polls, when the client
     disconnects, or when the session closes. A session that answers a message isn't idle,
-    and neither is one whose approval request waits for a person.
+    and neither is one whose approval request waits for a person. While a turn runs with no
+    new events, the stream waits on the running-turns bell for up to ``poll_interval``.
 
     With a *view*, each poll finds the session anew, because a client opens the stream of a
     saved conversation before the message that resumes it, under another id.
@@ -104,7 +105,7 @@ async def session_event_stream(
         while True:
             if await request.is_disconnected():
                 live_id = await anyio.to_thread.run_sync(source.live_session)
-                _handle_disconnect(control_plane, live_id)
+                await anyio.to_thread.run_sync(_handle_disconnect, control_plane, live_id)
                 break
             # Asked before the poll: a turn records its last event before it stops running.
             is_running = turns.is_running(session_id) or turns.is_running(live_id)
@@ -119,8 +120,11 @@ async def session_event_stream(
             for event in batch.get("events", []):
                 cursor, idle = event["sequence"], 0
                 yield _format(event)
-            if batch.get("events") or is_running:
+            if batch.get("events"):
                 await asyncio.sleep(_BUSY_PAUSE_SECONDS)
+                continue
+            if is_running:
+                await _wait(bell, window.poll_interval)
                 continue
             idle += 0 if _waits_for_approval(live_id) else 1
             if idle >= window.max_idle_cycles:
@@ -135,5 +139,8 @@ def _format(event: dict[str, Any]) -> str:
 
 async def _wait(bell: asyncio.Event, seconds: float) -> None:
     """Wait until a session starts to answer a message, or for some time at most."""
+    if seconds <= 0.0:
+        await asyncio.sleep(0)
+        return
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(bell.wait(), timeout=seconds)
