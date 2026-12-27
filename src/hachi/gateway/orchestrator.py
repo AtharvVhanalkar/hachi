@@ -30,8 +30,9 @@ from hachi.core.agent import (
     ToolRegistry,
     TurnContext,
     build_stable_base,
+    cap_session_client,
 )
-from hachi.core.config import get_hachi_paths, read_env
+from hachi.core.config import ResolvedConfig, get_hachi_paths, read_env
 from hachi.core.events import (
     BOOT_COMPLETE,
     BOOT_PROGRESS,
@@ -65,13 +66,17 @@ from hachi.core.events import (
 )
 from hachi.core.llm import (
     BaseLLMClient,
+    Capability,
     CostTracker,
     DailyBudget,
     Message,
     UnconfiguredLLMClient,
     clamp_nonnegative_cost_delta,
     create_llm_client,
+    identify_provider,
+    record_session_spend,
     repair_text,
+    session_background_client,
     today_utc_str,
 )
 from hachi.core.mcp import MCPManager, MCPServerConfig
@@ -451,6 +456,7 @@ class AgentSession(TurnRewindMixin):
         # Session persistence
         self._session_store: SessionStore | None = None
         self._session_id: str | None = None
+        self.surface = "cli"  # Where the session's messages are typed.
         # Auto-title is generated once, from the first turn's exchange.
         self._title_generated: bool = False
         # Tracks the cumulative cost after the previous turn so we can compute the
@@ -1136,9 +1142,7 @@ class AgentSession(TurnRewindMixin):
         fallback baked into :func:`generate_title`. Persisting is guarded so a
         store hiccup never surfaces as a turn error.
         """
-        # Prefer the cheaper sub-agent client (a smaller model on Anthropic);
-        # fall back to the main loop client when no sub-agent client is wired.
-        client = getattr(self, "_sub_agent_client", None) or getattr(self.loop, "llm_client", None)
+        client = getattr(self, "_title_client", None) or getattr(self.loop, "llm_client", None)
         # Pass cost_tracker so title-generation tokens are counted in the session's
         # cumulative spend.  The ``cost_tracker`` kwarg on generate_title is optional;
         # the inspect guard means a titler without it never breaks title generation.
@@ -1157,6 +1161,8 @@ class AgentSession(TurnRewindMixin):
             title = generate_title(user_input, assistant_response, llm_client=client)
         if self._session_store:
             try:
+                if _tracker is not None:
+                    record_session_spend(_tracker, self._session_store, session_id)
                 self._session_store.set_session_title(session_id, title)
             except Exception:
                 # Log title persistence failures instead of swallowing them.
@@ -1239,7 +1245,7 @@ class AgentSession(TurnRewindMixin):
     # ==========================================
 
     def chat(
-        self, user_input: str, *, surface: str = "cli", turn: TurnRequest | None = None
+        self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None
     ) -> str:
         """Send a message to the agent and trigger the autonomous loop.
 
@@ -1259,8 +1265,8 @@ class AgentSession(TurnRewindMixin):
         Args:
             user_input: The user's message for this turn.
             surface: The originating surface for this request, e.g. "cli", "tui",
-                     "web", "webhook", or "schedule". Defaults to "cli". It is
-                     recorded on the TurnContext.
+                     "web", "webhook", or "schedule". Defaults to the session's own.
+                     It is recorded on the TurnContext and with the message.
             turn: The id to run the turn under, when the caller names it. Without
                   one, the turn gets a new id.
 
@@ -1276,7 +1282,7 @@ class AgentSession(TurnRewindMixin):
 
         try:
             self._rewind_for(turn)
-            return self._chat_impl(user_input, surface=surface, turn=turn)
+            return self._chat_impl(user_input, surface=surface or self.surface, turn=turn)
         finally:
             self._chat_lock.release()
 
@@ -1528,8 +1534,9 @@ class AgentSession(TurnRewindMixin):
                     self._session_id, "assistant", response or "", model=self.model_name or None
                 )
                 used = getattr(self.loop, "last_tool_calls", None)
-                if used is not None:
-                    self._session_store.turns.record_tools(self._session_id, used)
+                self._session_store.turns.record_origin(
+                    self._session_id, surface=surface, tools=used
+                )
                 self._record_turn(turn_id, user_message, user_row_id, checkpoint)
                 self._emit_event(
                     SESSION_PERSISTED,
@@ -1552,14 +1559,9 @@ class AgentSession(TurnRewindMixin):
             try:
                 tracker = getattr(self.loop, "cost_tracker", None)
                 if tracker is not None:
-                    snap = tracker.snapshot()
-                    self._session_store.record_session_cost(
-                        self._session_id,
-                        snap.total_tokens,
-                        snap.estimated_cost_usd,
-                    )
-                    # Compute the per-turn delta from the cumulative snapshot so the
-                    # daily ledger accumulates exactly what this turn spent.
+                    snap = record_session_spend(tracker, self._session_store, self._session_id)
+                    # Compute the per-turn delta from the cumulative snapshot for the
+                    # turn's row in the interaction log.
                     turn_delta = snap.estimated_cost_usd - self._last_recorded_cost_usd
                     self._last_recorded_cost_usd = snap.estimated_cost_usd
                     # BB-56: a negative delta (e.g. a cost_tracker reset mid-session)
@@ -1570,10 +1572,6 @@ class AgentSession(TurnRewindMixin):
                     )
                     _turn_tokens = max(0, snap.total_tokens - self._last_recorded_tokens)
                     self._last_recorded_tokens = snap.total_tokens
-                    if _turn_cost_usd > 0:
-                        # BB-56: key on UTC (matching _daily_cap_exceeded's read side),
-                        # not the host's local date.
-                        self._session_store.record_daily_cost(today_utc_str(), _turn_cost_usd)
             except Exception:
                 # Log cost persistence failures instead of swallowing them.
                 logger.warning(
@@ -1681,6 +1679,8 @@ class AgentSession(TurnRewindMixin):
         for client in (
             getattr(self.loop, "llm_client", None),
             getattr(self, "_sub_agent_client", None),
+            getattr(self, "_title_client", None),
+            getattr(getattr(self, "memory", None), "_llm_client", None),
         ):
             close = getattr(client, "close", None)
             if callable(close):
@@ -2680,7 +2680,6 @@ def boot_agent(
     _model_router = None
     _provider_registry = None
     try:
-        from hachi.core.config import ResolvedConfig
         from hachi.core.llm import ModelRegistry, ModelRouter, RoutingPolicy, limit_first_answer
         from hachi.core.providers.registry import ProviderRegistry
         from hachi.core.resilience import RetryPolicy
@@ -2762,10 +2761,12 @@ def boot_agent(
     )
 
     # 7. Initialize the Memory Manager.
-    # Pass the shared LLM client so background memory ops (fact extraction,
-    # sliding-window summary) reuse the already-open HTTP/TLS connection pool
-    # instead of constructing a new AnthropicClient on every background job.
-    memory = MemoryManager(max_active_messages=30, job_queue=job_queue, llm_client=client)
+    # Background calls go to the user's own provider, unless the settings name another
+    # model for them (BB-1420).
+    settings = ResolvedConfig.model_validate(config)
+    summary_client = session_background_client(settings, Capability.COMPACTION, client)
+    memory = MemoryManager(max_active_messages=30, job_queue=job_queue, llm_client=summary_client)
+    memory.provider_id = identify_provider(settings.provider)
 
     emit_runtime_event(
         BOOT_PROGRESS,
@@ -3028,7 +3029,7 @@ def boot_agent(
         cost_tracker.spend_scope.daily_budget = DailyBudget(
             limit_usd=max_daily_cost_usd,
             read_ledger=lambda: session_store.get_daily_spend(today_utc_str()),
-            read_recorded=lambda: session._last_recorded_cost_usd,
+            read_recorded=lambda: cost_tracker.spend_scope.recorded_usd,
         )
     if resume_session_id:
         try:
@@ -3048,6 +3049,12 @@ def boot_agent(
                 exc_info=True,
             )
     session._sub_agent_client = sub_agent_client  # closed on shutdown alongside the main client
+    title_client = session_background_client(settings, Capability.TITLE_GENERATION, client)
+    caps = (max_session_tokens, max_session_cost_usd)
+    session._title_client = cap_session_client(title_client, cost_tracker, caps, "a session title")
+    memory._llm_client = cap_session_client(
+        summary_client, cost_tracker, caps, "a conversation summary", ledger_feature="compaction"
+    )
     session._browser_controller = browser_controller  # closed on shutdown (no-op if never used)
     # M1: episodic recall top-k from memory settings (0 = disabled).
     session._episodic_top_k = _memory_settings.episodic_top_k
