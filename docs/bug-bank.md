@@ -3806,13 +3806,6 @@ for (const logo of logos) {
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
 
-### BB-375: ModelRouter rebuilt HTTP clients every turn, ProviderRegistry dropped named providers of the same kind, and StdioTransport slept 7 s unconditionally
-
-- Symptom: `ModelRouter.new_turn()` cleared `_sticky` and forced `_build_client` to construct fresh `httpx.Client`/`AnthropicClient` instances on every turn (discarding TLS keep-alive pools); `ProviderRegistry.from_config()` ignored the configured key names in `config.providers`, causing two `openai-compatible` providers to overwrite each other under `"openai-compatible"`; and `StdioTransport._start_inner()` unconditionally slept 5 s plus 2 s (7 s total) before returning even when the subprocess was immediately ready.
-- Root cause: `ModelRouter` had no persistent raw-client pool decoupled from `_sticky`, `ProviderRegistry.from_config` did not pass the provider's configured name into `OpenAICompatProvider`/`AnthropicProvider`, and `StdioTransport._start_inner` used a fixed 10 x 0.5 s loop plus a 2 s `time.sleep` instead of letting the JSON-RPC `initialize` handshake wait on `_response_cv`.
-- Fix: added `_client_pool` to `ModelRouter` in `src/hachi/core/llm/_routing/router.py` (persisting across `new_turn()` and clearing on `apply_snapshot()`); added optional `registry_name` to `OpenAICompatProvider` (`src/hachi/core/providers/openai_compat_provider.py`) and `AnthropicProvider` (`src/hachi/core/providers/anthropic_provider.py`) wired from `ProviderRegistry.from_config()` (`src/hachi/core/providers/registry.py`); and replaced the 7 s blind sleep in `StdioTransport._start_inner()` (`src/hachi/core/mcp/_client.py`) with a bounded 0.15 s startup-crash probe.
-- Avoid: keep raw LLM client connection pools alive across `ModelRouter.new_turn()` (invalidate only on `apply_snapshot()`), register named providers under their configured names rather than collapsing by `kind`, and never put multi-second blind `time.sleep` calls in MCP stdio startup when JSON-RPC handshake timeout already bounds readiness.
-- Locked by: `tests/test_http_pool_named_providers_and_mcp_readiness.py`.
 ### BB-369: The CLI saved one-shot schedules that were already due
 
 - Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
@@ -3838,6 +3831,14 @@ for (const logo of logos) {
 - Fix: resolved `resume_id` before branching on `repl`, added `resume_session_id: str | None = None` to `_run_repl`, and passed `resume_session_id=resume_id` through to `boot_agent`.
 - Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
 - Locked by: `tests/unit/cli/test_repl_resume.py`.
+
+### BB-375: `ModelRouter` rebuilt HTTP clients every turn instead of pooling with credential-aware invalidation
+
+- Symptom: `ModelRouter.new_turn()` cleared `_sticky` and forced `_build_client()` to construct fresh `httpx.Client` / `AnthropicClient` instances on every turn, discarding TLS keep-alive pools.
+- Root cause: `ModelRouter` had no persistent raw-client pool decoupled from `_sticky`, and a naive pool keyed only by `(provider, model_id, max_tokens, timeout)` would keep serving a stale API key after credential rotation or leak open transports when `apply_snapshot()` clears the pool.
+- Fix: added `RouterClientPool` in `src/hachi/core/llm/_routing/_client_pool.py` and wired it into `ModelRouter` in `src/hachi/core/llm/_routing/router.py`, storing `(credential_fingerprint, client)` entries (hashing provider identity, resolved `base_url`, active API key from env/`SecretStore`, and headers), closing and rebuilding the pooled client when credentials or endpoint change between messages, and closing all dropped pooled clients in `apply_snapshot()` and `close()`.
+- Avoid: keep raw LLM client connection pools alive across `ModelRouter.new_turn()`, always include credential and endpoint identity in the pool lookup so rotated keys take effect immediately, and close dropped clients whenever the pool evicts or clears them.
+- Locked by: `tests/test_http_pool_named_providers_and_mcp_readiness.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

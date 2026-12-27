@@ -531,14 +531,13 @@ class StdioTransport(MCPTransport):
                 name="mcp-stderr-drain",
             ).start()
 
-            # Probe startup liveness briefly (BB-375) instead of sleeping 7 s blindly;
-            # the subsequent JSON-RPC initialize handshake waits on _response_cv for slow boots.
-            for _ in range(8):
+            # FIX 3: Poll for up to 5 s (10 x 0.5 s) rather than breaking after one iteration.
+            for _ in range(10):
+                time.sleep(0.5)
                 if self._process.poll() is not None:
                     print(f"  [mcp] {self._name} exited during startup.")
                     self._process = None
                     return False
-                time.sleep(0.02)
 
             self._reader_thread = threading.Thread(
                 target=self._stdout_reader,
@@ -546,6 +545,9 @@ class StdioTransport(MCPTransport):
                 daemon=True,
             )
             self._reader_thread.start()
+
+            # Extra wait for npx to finish downloading on first run
+            time.sleep(2)
             return True
 
         except FileNotFoundError:

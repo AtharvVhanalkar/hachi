@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 from pydantic import BaseModel, ConfigDict
 
 from hachi.core.llm._client import BaseLLMClient
+from hachi.core.llm._routing._client_pool import RouterClientPool
 from hachi.core.llm._routing.capability import Capability
 from hachi.core.llm._routing.descriptor import ModelDescriptor
 from hachi.core.llm._routing.policy import RoutingPolicy
@@ -120,8 +121,8 @@ class ModelRouter:
         self._max_tokens = max_tokens
         # Per-turn sticky cache: (Capability, constraints_key) → ResolvedModel
         self._sticky: dict[tuple[Capability, str], ResolvedModel] = {}
-        # Persistent client pool across turns so HTTP/TLS keep-alive sockets are reused (BB-375).
-        self._client_pool: dict[tuple[str, str, int | None, float | None], BaseLLMClient] = {}
+        # Persistent client pool across turns with credential-aware eviction (BB-375, BB-634).
+        self._client_pool = RouterClientPool()
         # Health recorders keyed by provider name.
         self._recorders: dict[str, HealthRecorder] = {}
 
@@ -132,6 +133,10 @@ class ModelRouter:
     def new_turn(self) -> None:
         """Clear the sticky route cache.  Call at the start of each turn."""
         self._sticky.clear()
+
+    def close(self) -> None:
+        """Close and clear every pooled HTTP client held by this router."""
+        self._client_pool.clear()
 
     def apply_snapshot(self, snap: RoutingSnapshot) -> None:
         """Adopt a new routing config at the turn boundary.
@@ -302,17 +307,15 @@ class ModelRouter:
             )
             opts["max_tokens"] = max_tokens_opt
 
+        provider = (
+            self._providers.get_by_name(desc.provider) if self._providers is not None else None
+        )
         pool_key = (desc.provider, desc.id, max_tokens_opt, timeout_opt)
-        cached = self._client_pool.get(pool_key)
-        if cached is not None:
-            return cached
 
-        if self._providers is not None:
-            provider = self._providers.get_by_name(desc.provider)
+        def _create() -> BaseLLMClient:
             if provider is not None:
                 try:
                     client: BaseLLMClient = provider.build_llm_client(desc.id, **opts)
-                    self._client_pool[pool_key] = client
                     return client
                 except Exception:
                     logger.debug(
@@ -322,18 +325,16 @@ class ModelRouter:
                         desc.id,
                         exc_info=True,
                     )
+            from hachi.core.llm._client import create_llm_client
 
-        # Fallback: use create_llm_client directly.
-        from hachi.core.llm._client import create_llm_client
+            fallback_opts = dict(opts)
+            fallback_timeout = fallback_opts.pop("timeout", None)
+            provider_cfg: dict[str, Any] = {"kind": desc.provider, "model": desc.id}
+            if fallback_timeout is not None:
+                provider_cfg["timeout"] = fallback_timeout
+            return create_llm_client(provider_cfg, **fallback_opts)
 
-        fallback_opts = dict(opts)
-        fallback_timeout = fallback_opts.pop("timeout", None)
-        provider_cfg: dict[str, Any] = {"kind": desc.provider, "model": desc.id}
-        if fallback_timeout is not None:
-            provider_cfg["timeout"] = fallback_timeout
-        built = create_llm_client(provider_cfg, **fallback_opts)
-        self._client_pool[pool_key] = built
-        return built
+        return self._client_pool.get_or_build(pool_key, provider, _create)
 
     def _primary_provider_name(self) -> str | None:
         """Return the first configured LLM provider's registry name, if any."""

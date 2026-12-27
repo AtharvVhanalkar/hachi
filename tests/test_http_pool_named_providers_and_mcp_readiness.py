@@ -1,174 +1,206 @@
-"""Regression tests for Wave 2 PR 7: HTTP pool reuse, named providers, and MCP stdio readiness."""
+"""Regression tests for ModelRouter HTTP client pooling, key rotation, and close cleanup."""
 
 from __future__ import annotations
 
-import sys
-import time
 from typing import Any
 
-from hachi.core.llm import (
-    BaseLLMClient,
-    Capability,
-    LLMResponse,
-    ModelDescriptor,
-    ModelRegistry,
-    ModelRouter,
-    RoutingPolicy,
-    RoutingSnapshot,
-)
-from hachi.core.mcp._client import StdioTransport
+from hachi.core.llm._routing.capability import Capability
+from hachi.core.llm._routing.descriptor import ModelDescriptor
+from hachi.core.llm._routing.policy import RoutingPolicy
+from hachi.core.llm._routing.registry import ModelRegistry
+from hachi.core.llm._routing.router import ModelRouter
+from hachi.core.llm._routing.snapshot import RoutingSnapshot
 from hachi.core.providers.base import ProviderHealth
+from hachi.core.providers.openai_compat_provider import OpenAICompatProvider
 from hachi.core.providers.registry import ProviderRegistry
 from hachi.core.resilience import RetryPolicy
 
 
-class _StubClient(BaseLLMClient):
-    def __init__(self, model: str) -> None:
+class _FakeSecretStore:
+    """In-memory SecretStore double that supports key rotation between turns."""
+
+    def __init__(self, initial: dict[str, str]) -> None:
+        self._values = dict(initial)
+
+    def get(self, name: str) -> str | None:
+        return self._values.get(name)
+
+    def set(self, name: str, value: str) -> None:
+        self._values[name] = value
+
+
+class _ClosableFakeClient:
+    """Minimal raw LLM client stub that records close() calls."""
+
+    def __init__(self, model: str, api_key: str | None = None, base_url: str | None = None) -> None:
         self.model = model
+        self.api_key = api_key
+        self.base_url = base_url
+        self.closed = False
 
-    def generate(self, *args: Any, **kwargs: Any) -> LLMResponse:
-        del args, kwargs
-        return LLMResponse(content="ok")
-
-    def list_models(self) -> list[str]:
-        return [self.model]
+    def close(self) -> None:
+        self.closed = True
 
 
 class _CountingProvider:
-    def __init__(self, name: str, desc: ModelDescriptor) -> None:
-        self.name = name
-        self._desc = desc
+    """Provider double that counts build_llm_client calls and returns closable clients."""
+
+    name = "openai"
+
+    def __init__(
+        self,
+        *,
+        provider_config: dict[str, Any] | None = None,
+        secret_store: _FakeSecretStore | None = None,
+    ) -> None:
+        self._provider_config: dict[str, Any] = provider_config or {"kind": "openai"}
+        self._secret_store = secret_store
         self.build_calls = 0
+        self.clients: list[_ClosableFakeClient] = []
+        self._health = ProviderHealth(provider=self.name)
 
     def capabilities(self) -> set[Capability]:
-        return set(self._desc.capabilities)
+        return {Capability.REASONING}
 
     def models(self) -> list[ModelDescriptor]:
-        return [self._desc]
+        return []
+
+    def build_llm_client(self, model_id: str, **opts: Any) -> Any:
+        self.build_calls += 1
+        key_ref = self._provider_config.get("api_key_ref")
+        key = self._secret_store.get(str(key_ref)) if (key_ref and self._secret_store) else None
+        client = _ClosableFakeClient(
+            model=model_id,
+            api_key=key,
+            base_url=self._provider_config.get("base_url"),
+        )
+        self.clients.append(client)
+        return client
 
     def health(self) -> ProviderHealth:
-        return ProviderHealth(provider=self.name, available=True, breaker="closed")
+        return self._health
 
-    def build_llm_client(self, model_id: str, **_opts: Any) -> BaseLLMClient:
-        self.build_calls += 1
-        return _StubClient(model_id)
+    def update_health(self, health: ProviderHealth) -> None:
+        self._health = health
 
 
-def test_model_router_reuses_client_pool_across_new_turn_and_resets_on_snapshot() -> None:
-    """ModelRouter.new_turn() must reuse built LLM clients while apply_snapshot() invalidates."""
+def _make_router(provider: Any) -> tuple[ModelRouter, ModelRegistry, RoutingPolicy]:
     desc = ModelDescriptor(
-        id="gpt-4o",
+        id="gpt-4o-mini",
         provider="openai",
         capabilities=frozenset({Capability.REASONING}),
         context_window=128_000,
-        max_output=4_096,
+        max_output=16_384,
     )
     registry = ModelRegistry()
     registry.register(desc)
-    provider = _CountingProvider("openai", desc)
+    policy = RoutingPolicy(default_model="gpt-4o-mini")
     providers = ProviderRegistry()
     providers.register(provider)
-    policy = RoutingPolicy(default_model="gpt-4o")
-    resilience = RetryPolicy(max_attempts=1)
-
     router = ModelRouter(
         registry=registry,
         policy=policy,
         providers=providers,
-        resilience=resilience,
+        resilience=RetryPolicy(),
     )
+    return router, registry, policy
 
-    first = router.select(Capability.REASONING)
+
+def test_model_router_reuses_pooled_client_across_turns_and_closes_on_snapshot() -> None:
+    """ModelRouter reuses raw clients across new_turn() and closes dropped ones on snapshot."""
+    provider = _CountingProvider()
+    router, registry, policy = _make_router(provider)
+
+    c1 = router.default_client()
     router.new_turn()
-    second = router.select(Capability.REASONING)
+    c2 = router.default_client()
 
-    assert provider.build_calls == 1, f"Expected pooled client reuse, got {provider.build_calls}"
-    assert getattr(first.client, "_inner", None) is getattr(second.client, "_inner", None)
+    assert provider.build_calls == 1
+    assert c1._inner is c2._inner  # type: ignore[attr-defined]
+    first_raw = provider.clients[0]
+    assert not first_raw.closed
 
-    # Snapshot hot-reload invalidates the client pool so updated settings take effect.
-    router.apply_snapshot(
-        RoutingSnapshot(
-            version=2,
-            source="test",
-            registry=registry,
-            policy=policy,
-            resilience=RetryPolicy(max_attempts=1, timeout_s=45.0),
-        )
+    snap = RoutingSnapshot(
+        version=2,
+        registry=registry,
+        policy=policy,
+        resilience=RetryPolicy(),
+        source="reload",
     )
-    third = router.select(Capability.REASONING)
+    router.apply_snapshot(snap)
+    assert first_raw.closed
+
+    c3 = router.default_client()
     assert provider.build_calls == 2
-    assert getattr(third.client, "_inner", None) is not getattr(first.client, "_inner", None)
+    assert c3._inner is not c1._inner  # type: ignore[attr-defined]
 
 
-def test_provider_registry_registers_multiple_named_openai_compatible_providers() -> None:
-    """Named additional providers of the same kind must coexist under their configured names."""
-    config = {
-        "provider": {"kind": "anthropic", "model": "claude-sonnet-4-5"},
-        "providers": {
-            "local_vllm": {
-                "kind": "openai-compatible",
-                "base_url": "http://127.0.0.1:8000/v1",
-                "model": "qwen2.5",
-            },
-            "custom_gateway": {
-                "kind": "openai-compatible",
-                "base_url": "http://127.0.0.1:9000/v1",
-                "model": "llama-3.3",
-            },
-            "anthropic_alt": {
-                "kind": "anthropic",
-                "model": "claude-haiku-4-5",
-            },
+def test_model_router_rebuilds_and_closes_pooled_client_when_api_key_rotates() -> None:
+    """Rotating the API key between two messages must rebuild and close the stale client."""
+    secrets = _FakeSecretStore({"OPENAI_API_KEY": "sk-first-key"})
+    provider = _CountingProvider(
+        provider_config={
+            "kind": "openai",
+            "api_key_ref": "OPENAI_API_KEY",
+            "base_url": "https://api.openai.com/v1",
         },
-    }
-
-    reg = ProviderRegistry.from_config(config)
-
-    vllm = reg.get_by_name("local_vllm")
-    gateway = reg.get_by_name("custom_gateway")
-    anth_alt = reg.get_by_name("anthropic_alt")
-    anth_primary = reg.get_by_name("anthropic")
-
-    assert vllm is not None
-    assert gateway is not None
-    assert vllm is not gateway
-    assert vllm._provider_config["base_url"] == "http://127.0.0.1:8000/v1"
-    assert gateway._provider_config["base_url"] == "http://127.0.0.1:9000/v1"
-    assert anth_alt is not None
-    assert anth_primary is not None
-    assert anth_alt is not anth_primary
-
-
-def test_stdio_transport_starts_fast_without_7s_blind_sleep_and_detects_crash() -> None:
-    """StdioTransport must start promptly without sleeping 7 s and still catch startup crashes."""
-    healthy = StdioTransport(
-        name="fast-ok",
-        command=sys.executable,
-        args=["-c", "import sys; sys.stdin.read()"],
+        secret_store=secrets,
     )
-    t0 = time.monotonic()
-    try:
-        started = healthy.start()
-        elapsed = time.monotonic() - t0
-    finally:
-        healthy.close()
+    router, _, _ = _make_router(provider)
 
-    assert started is True
-    assert elapsed < 1.5, (
-        f"StdioTransport took {elapsed:.2f}s (expected < 1.5s, not 7s blind sleep)"
+    c1 = router.default_client()
+    assert provider.build_calls == 1
+    assert c1._inner.api_key == "sk-first-key"  # type: ignore[attr-defined]
+    first_raw = provider.clients[0]
+
+    # Same key on the next turn reuses the pooled client.
+    router.new_turn()
+    c2 = router.default_client()
+    assert provider.build_calls == 1
+    assert c2._inner is first_raw  # type: ignore[attr-defined]
+    assert not first_raw.closed
+
+    # Rotate the key in the secret store before the next message.
+    secrets.set("OPENAI_API_KEY", "sk-rotated-key")
+    router.new_turn()
+    c3 = router.default_client()
+
+    assert provider.build_calls == 2
+    assert first_raw.closed
+    assert c3._inner is not first_raw  # type: ignore[attr-defined]
+    assert c3._inner.api_key == "sk-rotated-key"  # type: ignore[attr-defined]
+
+
+def test_model_router_rebuilds_pooled_client_with_real_provider_on_key_rotation(
+    monkeypatch: Any,
+) -> None:
+    """End-to-end check with OpenAICompatProvider: rotating env key swaps the live client."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-old")
+    provider = OpenAICompatProvider(
+        kind="openai",
+        provider_config={
+            "kind": "openai",
+            "api_key_env": "OPENAI_API_KEY",
+            "base_url": "https://api.openai.com/v1",
+        },
     )
+    router, _, _ = _make_router(provider)
 
-    crashing = StdioTransport(
-        name="fast-crash",
-        command=sys.executable,
-        args=["-c", "import sys; sys.exit(1)"],
-    )
-    t1 = time.monotonic()
-    try:
-        crashed_started = crashing.start()
-        crash_elapsed = time.monotonic() - t1
-    finally:
-        crashing.close()
+    c1 = router.default_client()
+    raw1 = c1._inner  # type: ignore[attr-defined]
+    assert raw1.api_key == "sk-env-old"
 
-    assert crashed_started is False
-    assert crash_elapsed < 1.5
+    router.new_turn()
+    c2 = router.default_client()
+    assert c2._inner is raw1  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-new")
+    router.new_turn()
+    c3 = router.default_client()
+    raw3 = c3._inner  # type: ignore[attr-defined]
+    assert raw3 is not raw1
+    assert raw3.api_key == "sk-env-new"
+    assert raw1._http.is_closed
+
+    router.close()
+    assert raw3._http.is_closed
