@@ -14,8 +14,11 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from hachi.core.errors import HachiError
+
 if TYPE_CHECKING:
     from hachi.core.events import EventBus
+    from hachi.core.storage import FileMeta
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +85,9 @@ def build_job_context(
             client = get_llm_client(str(payload.get("provider_id", "")))
             if client is not None:
                 purpose = "saving facts to memory"
-                ctx.llm_client = cap_job_client(client, session_id or "", purpose)
+                ctx.llm_client = cap_job_client(
+                    client, session_id or "", purpose, ledger_feature="extraction"
+                )
         except Exception:
             logger.warning("build_job_context: LLM client not available", exc_info=True)
 
@@ -121,6 +126,8 @@ def handle_extract_fact(
     _llm_client_factory: Any = None,
     _memory_writer_factory: Any = None,
     provider_id: str = "",
+    said_on: str = "",
+    message_id: int = 0,
     **_kwargs: Any,
 ) -> str:
     """Durable handler for background fact extraction into the memory files.
@@ -174,14 +181,7 @@ def handle_extract_fact(
     from hachi.core.agent import SpendCapReachedError
 
     try:
-        from hachi.core.memory import extract_facts
-
-        result: str = extract_facts(
-            text,
-            llm_client=ctx.llm_client,
-            memory_writer=ctx.memory_writer,
-            session_id=session_id or "",
-        )
+        result = _extract_unless_forgotten(ctx, text, message_id, said_on)
         logger.debug("handle_extract_fact: completed session=%r result=%r", session_id, result)
         return result
     except SpendCapReachedError:
@@ -201,6 +201,56 @@ def handle_extract_fact(
         close = getattr(ctx.llm_client, "close", None)
         if callable(close):
             close()
+
+
+def _extract_unless_forgotten(ctx: JobContext, text: str, message_id: int, said_on: str) -> str:
+    """Save the facts in a message, but none when the user takes it back before or meanwhile."""
+    from hachi.core.memory import FactSource, extract_facts
+
+    session_id = ctx.session_id or ""
+    source = FactSource(session_id, message_id) if message_id else None
+    if source and _is_taken_back(session_id, message_id):
+        return "skipped:forgotten"
+    ctx.memory_writer.source = source
+    result: str = extract_facts(
+        text,
+        llm_client=ctx.llm_client,
+        memory_writer=ctx.memory_writer,
+        session_id=session_id,
+        said_on=said_on,
+    )
+    if source and _is_taken_back(session_id, message_id):
+        ctx.memory_writer.forget_message(source)
+        return "skipped:forgotten"
+    return result
+
+
+def _is_taken_back(session_id: str, message_id: int) -> bool:
+    """Return whether the user deleted a message or made Hachi forget it."""
+    from hachi.core.sessions import SessionStore
+
+    store = SessionStore()
+    try:
+        turn = store.turns.find(session_id, message_id)
+    finally:
+        store.shutdown()
+    return turn is None or turn.is_forgotten
+
+
+class FactExtractionError(HachiError):
+    """The search for facts in a message failed, and may work later."""
+
+
+def retry_extract_fact(**payload: Any) -> str:
+    """Run :func:`handle_extract_fact`, and raise if it failed, so the worker tries again.
+
+    Raises:
+        FactExtractionError: If the model call or the write failed (BB-1447).
+    """
+    result = handle_extract_fact(**payload)
+    if result.startswith("error:"):
+        raise FactExtractionError(f"no facts were saved from a message ({result[6:]})")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -238,8 +288,11 @@ def handle_generate_title(
 
         # Durable context: no LLM client available; use deterministic fallback.
         title = fallback_title(user_message)
+        store = SessionStore()
+        existing = store.get_session(session_id) if hasattr(store, "get_session") else None
+        if existing and existing.get("title"):
+            return str(existing["title"])
         if title:
-            store = SessionStore()
             store.set_session_title(session_id, title)
             logger.debug("handle_generate_title: set title %r for session %r", title, session_id)
         return title or "no title generated"
@@ -265,9 +318,10 @@ def handle_auto_extract(
 
     Runs the ContentExtractor pipeline on the uploaded file:
       1. Resolve FileMetaStore + LocalStorageProvider from paths.
-      2. Find the first ContentExtractor that supports the file's media_type.
-      3. Extract text, guard_untrusted-wrap it, store as a sidecar (.txt) blob.
-      4. Update FileMeta status → ``extracted`` (or ``stored`` on degradation).
+      2. Extract the text, guard_untrusted-wrap it, store as a sidecar (.txt) blob.
+      3. Update FileMeta status → ``extracted``. A file without readable text stays
+         ``stored``, and a damaged one becomes ``failed``; both get a ``problem``.
+      4. Leave a picture as it is, because the model looks at it with ``view_image``.
       5. Publish ``file.extracted`` on *event_bus*, which ``boot_agent`` binds to the
          session's bus when it registers the handler (BB-158).
 
@@ -297,33 +351,33 @@ def handle_auto_extract(
         from hachi.core.llm import repair_text
         from hachi.core.security import guard_untrusted
         from hachi.core.storage import (
+            DamagedFileError,
             FileMetaStore,
             LocalStorageProvider,
-            _build_extractor_chain,
-            find_extractor,
+            UnreadableFileError,
+            extract_text,
+            is_picture,
         )
 
         paths = get_hachi_paths()
         meta_store = FileMetaStore(paths.files_db)
         storage = LocalStorageProvider(paths.blobs_dir)
-        chain = _build_extractor_chain()
-        extractor = find_extractor(chain, media_type)
+        if is_picture(media_type):
+            return f"skipped: the model looks at a picture itself: {file_id}"
 
-        if extractor is None:
-            logger.info(
-                "handle_auto_extract: no extractor for media_type=%r (file_id=%r) "
-                "; file stays at 'stored'",
-                media_type,
-                file_id,
-            )
+        try:
+            with storage.open(file_id) as blob_stream:
+                raw_text = repair_text(extract_text(blob_stream, media_type))
+        except DamagedFileError:
+            raise
+        except UnreadableFileError as exc:
+            logger.info("handle_auto_extract: no text in file_id=%r: %s", file_id, exc)
+            meta_store.update_status(file_id, "stored", problem=str(exc))
             return f"degraded:no_extractor:{file_id}"
 
-        # Open the blob for extraction.
-        with storage.open(file_id) as blob_stream:
-            raw_text = repair_text(extractor.extract(blob_stream, media_type))
-
         # Wrap extracted text with guard_untrusted before it can reach the model.
-        guarded_text, flagged = guard_untrusted(raw_text, source=f"file:{name or file_id}")
+        source = " ".join(f"file:{name or file_id}".split())
+        guarded_text, flagged = guard_untrusted(raw_text, source=source)
         if flagged:
             logger.warning(
                 "handle_auto_extract: guard_untrusted flagged possible injection in %r",
@@ -354,12 +408,30 @@ def handle_auto_extract(
         # Mark as failed in the meta store (best-effort).
         try:
             from hachi.core.config import get_hachi_paths
-            from hachi.core.storage import FileMetaStore
+            from hachi.core.storage import FileMetaStore, UnreadableFileError
 
-            FileMetaStore(get_hachi_paths().files_db).update_status(file_id, "failed")
+            known = isinstance(exc, UnreadableFileError)
+            problem = str(exc) if known else "Hachi couldn't read this file."
+            store = FileMetaStore(get_hachi_paths().files_db)
+            store.update_status(file_id, "failed", problem=problem)
         except Exception:
             pass
         return f"error:{file_id}:{exc}"
+
+
+def extract_now(meta: FileMeta) -> FileMeta:
+    """Read the text of a stored file at once, and return its updated record.
+
+    Args:
+        meta: The record that storing the file returned.
+    """
+    from hachi.core.config import get_hachi_paths
+    from hachi.core.storage import FileMetaStore
+
+    if meta.status == "quarantined":
+        return meta
+    handle_auto_extract(event_name="file.uploaded", event_payload=meta.model_dump())
+    return FileMetaStore(get_hachi_paths().files_db).get(meta.file_id) or meta
 
 
 def _emit_file_extracted(

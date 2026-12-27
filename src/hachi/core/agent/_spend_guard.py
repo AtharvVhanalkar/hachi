@@ -12,7 +12,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-from hachi.core.llm import SpendScope, UnconfiguredLLMClient, known_pricing
+from hachi.core.llm import (
+    SpendScope,
+    TokenUsage,
+    UnconfiguredLLMClient,
+    has_logged_requests,
+    known_pricing,
+)
 from hachi.core.security import ip_is_public
 
 if TYPE_CHECKING:
@@ -77,6 +83,11 @@ class CallEstimate:
     output_tokens: int
     cost_usd: float | None
 
+    @property
+    def has_tokens(self) -> bool:
+        """Whether token limits apply to the call, which they don't for speech."""
+        return self.input_tokens + self.output_tokens > 0
+
 
 @dataclass(frozen=True, slots=True)
 class Refusal:
@@ -135,7 +146,8 @@ def daily_caps(tracker: CostTracker | None, budget: DailyBudget | None) -> tuple
     """Return the daily cost cap with today's spend across sessions, if one is set."""
     if tracker is None or budget is None:
         return ()
-    spent_usd = budget.spent_usd(tracker.snapshot().estimated_cost_usd)
+    with scope_of(tracker).saving:
+        spent_usd = budget.spent_usd(tracker.snapshot().estimated_cost_usd)
     return (Cap("daily", "cost", budget.limit_usd, spent_usd),)
 
 
@@ -182,6 +194,37 @@ def estimate_input_tokens(
     if tools:
         tool_tokens += _TOOL_USE_TOKENS
     return system_tokens + tool_tokens + sum(_content_tokens(m.content) for m in messages)
+
+
+def record_cut_call(
+    tracker: CostTracker | None, client: BaseLLMClient, request: Mapping[str, Any], arrived: str
+) -> None:
+    """Count a call that a Stop or the time limit ended, for a client that logs no requests.
+
+    ``count_unfinished_calls`` counts the requests in the log, and knows more about them.
+
+    Args:
+        tracker: Counts what the session spends, if anything does.
+        client: The client that made the call.
+        request: The keyword arguments for *client*, or nothing if it wasn't called yet.
+        arrived: The text that had arrived.
+    """
+    if tracker is None or not request or has_logged_requests():
+        return
+    model = getattr(client, "model", "unknown")
+    tracker.record(model, estimate_usage(request, arrived), feature="chat")
+
+
+def estimate_usage(request: Mapping[str, Any], written: str) -> TokenUsage:
+    """Return the most that a call used, from the bytes that it sent and that came back.
+
+    Args:
+        request: The keyword arguments for the client.
+        written: What the model had written.
+    """
+    return TokenUsage(
+        input_tokens=estimate_input_tokens(**request), output_tokens=_text_tokens(written)
+    )
 
 
 def _text_tokens(text: str) -> int:
@@ -245,11 +288,14 @@ def crossed_cap_reason(caps: Iterable[Cap], estimate: CallEstimate) -> str | Non
         if cap.unit == "cost":
             call = estimate.cost_usd
         if call is not None and cap.limit > 0 and cap.spent + call > cap.limit:
+            fix = f"Raise `{cap.setting}`"
+            if estimate.has_tokens:
+                allowed = f"(this call allows {estimate.output_tokens:,})"
+                fix += f" or lower `agent.max_tokens` {allowed}"
             return (
                 f"{cap.period} {cap.unit} cap of {_limit(cap)}: {_amount(cap, cap.spent)} used, "
-                f"and the next call could use up to {_amount(cap, call)}. Raise "
-                f"`{cap.setting}` or lower `agent.max_tokens` (this call allows "
-                f"{estimate.output_tokens:,}), then start a new session."
+                f"and the next call could use up to {_amount(cap, call)}. {fix}, "
+                "then start a new session."
             )
     return None
 
@@ -274,9 +320,15 @@ def unenforced_cap_warning(
     is_capped = any(cap.unit == "cost" and cap.limit > 0 for cap in caps)
     if not is_capped or estimate.cost_usd is not None or is_local_server(base_url):
         return None
-    return (
+    warning = (
         f"Hachi has no price for {model}, so it counts its cost as $0 and your cost cap "
-        "can't stop it. Set `limits.max_session_tokens` or `limits.max_turn_tokens` instead."
+        "can't stop it."
+    )
+    if not estimate.has_tokens:
+        return warning
+    return (
+        f"{warning} Give the model a price under `routing.model_overrides`, or set "
+        "`limits.max_session_tokens` or `limits.max_turn_tokens`."
     )
 
 

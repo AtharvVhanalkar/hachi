@@ -23,7 +23,14 @@ from typing import Any
 
 from hachi.core.config import get_hachi_paths
 from hachi.core.security import redact_secrets
-from hachi.core.sessions import _modality_spend, _open, _turn_search
+from hachi.core.sessions import (
+    _modality_spend,
+    _open,
+    _saved_costs,
+    _session_links,
+    _turn_search,
+)
+from hachi.core.sessions._forgotten import MAX_MESSAGE_CHARS
 from hachi.core.sessions._rewind import TranscriptRewindMixin
 from hachi.core.storage import apply_migrations
 
@@ -113,9 +120,9 @@ class SessionStore(TranscriptRewindMixin):
                 ON messages(session_id, id);
             -- idx_msg_content removed: leading-wildcard LIKE cannot use a B-tree index.
 
-            -- Daily spend ledger: one row per calendar date (ISO, e.g. "2026-06-22").
+            -- Daily spend ledger: one row per UTC date (ISO, e.g. "2026-06-22").
             -- Rows are only created when spend is first recorded for a date, so a
-            -- missing row is equivalent to 0.0.  Rollover is automatic: a new local
+            -- missing row is equivalent to 0.0.  Rollover is automatic: a new UTC
             -- date produces a fresh row without any explicit reset logic.
             CREATE TABLE IF NOT EXISTS daily_spend (
                 date        TEXT PRIMARY KEY,
@@ -163,7 +170,9 @@ class SessionStore(TranscriptRewindMixin):
         self._conn.commit()
         _modality_spend.ensure_modality_spend_table(self._conn)
         self._migrate_schema()
+        _saved_costs.repair_saved_costs(self._conn)
         self.turns = _turn_search.TurnStore(self._conn, self._lock)
+        self.links = _session_links.SessionLinks(self._conn, self._lock)
 
     def _migrate_schema(self) -> None:
         """Apply additive migrations to databases created by older versions.
@@ -298,15 +307,22 @@ class SessionStore(TranscriptRewindMixin):
             ).fetchall()
         return {str(row["id"]): str(row["owner_token_hash"]) for row in rows}
 
-    def end_session(self, session_id: str) -> None:
+    def end_session(self, session_id: str, run: int | None = None) -> bool:
         """Mark a session as ended and record the final turn count.
 
         Flushes any pending message writes first so the turn count is accurate.
+        A session that another agent carries on is still open, so it isn't marked.
 
         Args:
             session_id: The session to close.
+            run: The run of the agent that ends it, as for ``SessionLinks.is_carried_on``.
+
+        Returns:
+            Whether the session has ended.
         """
         self.flush_sync()
+        if self.links.is_carried_on(session_id, run):
+            return False
         now = datetime.datetime.now(datetime.UTC).isoformat()
 
         with self._lock:
@@ -324,6 +340,7 @@ class SessionStore(TranscriptRewindMixin):
             self._conn.commit()
 
         logger.debug("Session ended: %s (%d turns)", session_id, turns)
+        return True
 
     def set_session_title(self, session_id: str, title: str) -> None:
         """Set (or overwrite) the human-readable title for a session.
@@ -377,9 +394,8 @@ class SessionStore(TranscriptRewindMixin):
         concurrent writers never lose a write.
 
         Args:
-            date_str: ISO date string, e.g. ``"2026-06-22"`` (from
-                ``datetime.date.today().isoformat()``).
-            delta_usd: The per-turn cost increment (positive float, USD).  Zero or
+            date_str: The UTC date as an ISO string, e.g. ``"2026-06-22"``.
+            delta_usd: The cost to add (positive float, USD).  Zero or
                 negative values are silently ignored to guard against accounting glitches.
         """
         if delta_usd <= 0:
@@ -403,7 +419,7 @@ class SessionStore(TranscriptRewindMixin):
         """Return the accumulated spend in USD for *date_str*, or 0.0 if no row exists.
 
         Args:
-            date_str: ISO date string, e.g. ``"2026-06-22"``.
+            date_str: The UTC date as an ISO string, e.g. ``"2026-06-22"``.
 
         Returns:
             Cumulative spend for the requested date in US dollars.
@@ -501,12 +517,13 @@ class SessionStore(TranscriptRewindMixin):
         This is the core record of the eval loop: a durable, queryable record of what the
         user asked, what Hachi answered, which tools/memories it used, the model, and the
         per-turn cost, so turns can be rated, mined for failures, audited, and used as a regression
-        baseline. ``tool_calls`` and ``memory_hits`` are stored as JSON arrays.
+        baseline. ``tool_calls`` and ``memory_hits`` are stored as JSON arrays. The texts are cut
+        as in :meth:`log_message`, because a digest looks a turn's message up by its text.
         """
         row_id = str(uuid.uuid4())
         ts = datetime.datetime.now(datetime.UTC).isoformat()
-        safe_user = redact_secrets(user_input)[0] if user_input else ""
-        safe_agent = redact_secrets(agent_output)[0] if agent_output else ""
+        safe_user = redact_secrets(user_input)[0][:MAX_MESSAGE_CHARS] if user_input else ""
+        safe_agent = redact_secrets(agent_output)[0][:MAX_MESSAGE_CHARS] if agent_output else ""
         safe_notes = redact_secrets(notes)[0] if notes is not None else None
         with self._lock:
             self._conn.execute(
@@ -692,7 +709,7 @@ class SessionStore(TranscriptRewindMixin):
         """
         now = datetime.datetime.now(datetime.UTC).isoformat()
         # Redact secrets before truncating so a secret cannot cross the 50K boundary (BB-367).
-        content = redact_secrets(content)[0][:50_000] if content else ""
+        content = redact_secrets(content)[0][:MAX_MESSAGE_CHARS] if content else ""
 
         with self._lock:
             # Synchronous INSERT: an unknown session_id raises immediately (foreign-key
@@ -703,6 +720,7 @@ class SessionStore(TranscriptRewindMixin):
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (session_id, role, content, tool_name, now, model),
             )
+            self.turns.add_message(cursor.lastrowid, role, content)
             self._uncommitted += 1
             self._schedule_flush()
             if self._uncommitted >= self._BATCH_SIZE:
@@ -878,12 +896,13 @@ class SessionStore(TranscriptRewindMixin):
         return dict(row) if row else None
 
     def get_latest_session_id(self) -> str | None:
-        """Return the id of the most recently started session, or None if empty."""
+        """Return the id of the session with the newest message, or None if there is none."""
+        self.flush_sync()
         with self._lock:
             row = self._conn.execute(
-                "SELECT id FROM sessions ORDER BY started_at DESC LIMIT 1"
+                "SELECT session_id FROM messages ORDER BY id DESC LIMIT 1"
             ).fetchone()
-        return str(row["id"]) if row else None
+        return str(row["session_id"]) if row else None
 
     def get_session_messages(self, session_id: str, limit: int = 200) -> list[dict[str, Any]]:
         """Return the chronological message transcript for a single session.
@@ -900,18 +919,19 @@ class SessionStore(TranscriptRewindMixin):
                 chronological order). Bounds context bloat on very long sessions.
 
         Returns:
-            List of dicts with role, content, tool_name, timestamp, model; oldest first.
+            List of dicts with role, content, tool_name, timestamp, model, turn_id, and tools, the
+            names of the tools that an answer used; oldest first.
         """
         self.flush_sync()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT role, content, tool_name, timestamp, model FROM messages "
-                "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                "SELECT role, content, tool_name, timestamp, model, turn_id FROM messages "
+                "LEFT JOIN message_turns USING (id) WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                 (session_id, limit),
             ).fetchall()
 
         # Fetched newest-first to honor the limit, then reversed to chronological.
-        return [dict(row) for row in reversed(rows)]
+        return self.turns.names.with_tools(session_id, reversed(rows))
 
     def delete_session(self, session_id: str) -> bool:
         """Permanently delete a session and all its messages from the store.
@@ -926,13 +946,12 @@ class SessionStore(TranscriptRewindMixin):
             True if a session with that ID existed and was deleted; False otherwise.
         """
         with self._lock:
-            cur = self._conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,))
-            if cur.fetchone() is None:
-                return False
+            # A turn that ends after its session was deleted is logged all the same (BB-471).
+            self._conn.execute("DELETE FROM interaction_log WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            deleted = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._conn.commit()
-        return True
+        return deleted.rowcount > 0
 
     def count_sessions_before(self, cutoff_iso: str) -> int:
         """Count all sessions eligible for cleanup, including empty sessions."""

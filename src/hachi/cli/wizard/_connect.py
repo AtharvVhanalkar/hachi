@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from difflib import get_close_matches
 
+from rich.markup import escape
 from rich.padding import Padding
 from rich.prompt import Confirm, Prompt
 
@@ -25,6 +27,10 @@ from hachi.core.config import (
     forget_provider_api_key,
     persist_provider_api_key_with_fallback,
 )
+
+_KEY_REJECTED = (401, 403)
+# How many names to show when a provider doesn't have the model.
+_SHOWN_MODELS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +69,7 @@ class _ConnectionAttempt:
         self._inputs = inputs
         self._screen = screen
         self._kind = choice.kind
-        self._is_custom = choice.custom_base_url is not None
+        self._is_custom = choice.custom_base_url is not None and choice.kind != "ollama"
         self._base_url = choice.custom_base_url
         self._key_storage = "none"
         self._verified = False
@@ -73,14 +79,16 @@ class _ConnectionAttempt:
         self._force_key_prompt = False
         if choice.kept is not None:
             self._base_url = getattr(choice.kept, "base_url", None)
-            self._model = str(choice.kept.model)
+            self._model = (inputs.model or "").strip() or str(choice.kept.model)
         elif self._is_custom:
             # Deliberately no provider default here: "gpt-4o-mini" is api.openai.com's
             # model, not whatever a local server serves. Leaving it blank lets the probe
             # fill it in from /v1/models.
-            self._model = (inputs.model or "").strip() or choice.custom_model or ""
+            self._model = (inputs.model or "").strip() or choice.model or ""
         else:
-            self._model = (inputs.model or "").strip() or default_model_for(self._kind)
+            self._model = (
+                (inputs.model or "").strip() or choice.model or default_model_for(self._kind)
+            )
 
     def result(self) -> _Connection:
         """Return what step 2 settled."""
@@ -139,7 +147,7 @@ class _ConnectionAttempt:
                 probe = inputs.probe_fn(
                     kind=self._kind,
                     api_key=self._raw_key,
-                    api_key_env=env_name or None,
+                    api_key_env=None if self._is_custom else env_name or None,
                     base_url=self._base_url,
                 )
 
@@ -148,12 +156,17 @@ class _ConnectionAttempt:
                 inputs.console.print(f"  [green]✓[/green] {probe.message}")
                 self._persist_key(env_name)
                 self._choose_server_model(probe.models)
+                if not probe.lists_model(self._model):
+                    self._replace_missing_model(probe.models)
                 return
 
             reason = probe.message.replace(f" {self._kind} ", f" {label} ")
             message = f"[red]✗[/red] {reason}"
             inputs.console.print(Padding(message, (0, 2, 1, 2)), highlight=False)
             if not self._recover(env_name):
+                # Only the provider can say that a key is wrong, so one it never saw is kept.
+                if probe.status_code not in _KEY_REJECTED:
+                    self._persist_key(env_name)
                 return
 
     def ensure_custom_model(self) -> None:
@@ -279,7 +292,7 @@ class _ConnectionAttempt:
         )
 
     def _persist_key(self, env_name: str) -> None:
-        """Store the key the provider accepted, and report where it went."""
+        """Store the key unless the provider rejected it, and report where it went."""
         key = self._raw_key
         if not key:
             return
@@ -314,6 +327,15 @@ class _ConnectionAttempt:
                 description="installed locally",
                 confirmation="Using local model",
             )
+
+    def _replace_missing_model(self, models: Sequence[str]) -> None:
+        """Ask for another model, because the provider no longer has this one (BB-478)."""
+        similar = get_close_matches(self._model, models, n=_SHOWN_MODELS, cutoff=0.0)
+        self._inputs.console.print(
+            f"  [yellow]⚠[/yellow] The provider doesn't offer [bold]{escape(self._model)}[/bold]. "
+            f"Some that it has: {escape(', '.join(similar))}"
+        )
+        self._model = Prompt.ask("  Model id", default=similar[0], console=self._inputs.console)
 
     def _pick_model(
         self, models: Sequence[str], *, title: str, description: str, confirmation: str

@@ -7,8 +7,21 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from hachi.core.events._taxonomy import RuntimeEvent
+from hachi.core.events._taxonomy import (
+    SESSION_CHAT_COMPLETED,
+    SESSION_CHAT_FAILED,
+    SESSION_CHAT_STARTED,
+    RuntimeEvent,
+)
 from hachi.core.security import redact_secrets
+
+#: How many event numbers each run of a session has to itself. No run gets near it.
+EVENTS_PER_RUN = 10_000_000
+
+# How many events a session keeps. A client can come back for the whole turn that runs, and
+# a long answer has thousands of small pieces, so that turn may take more.
+_EVENTS_KEPT = 2_000
+_EVENTS_KEPT_WITH_TURN = 20_000
 
 
 def _looks_like_error(text: str) -> bool:
@@ -60,6 +73,8 @@ class PermissionAuditSnapshot:
     target: str
     decision: str
     reason: str
+    timestamp: str
+    request_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,10 +144,21 @@ class SkillSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeEventSnapshot:
+    """One event of a session.
+
+    Attributes:
+        name: What happened, such as ``tool.call.started``.
+        payload: What the event says.
+        timestamp: When it happened, in ISO 8601.
+        sequence: Its number in the session.
+        turn_id: The turn that ran when it happened, or None between turns.
+    """
+
     name: str
     payload: dict[str, Any]
     timestamp: str
     sequence: int = 0
+    turn_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,7 +219,12 @@ def advance_activity(
         )
     if event_name == "job.started":
         return replace(prev, label=f"Running job: {payload.get('label', 'job')}", state="running")
-    if event_name in ("session.chat.completed", "job.completed", "job.failed"):
+    if event_name in (
+        SESSION_CHAT_COMPLETED,
+        SESSION_CHAT_FAILED,
+        "job.completed",
+        "job.failed",
+    ):
         # A finished background job (success OR failure) returns activity to idle.
         # A failed job is already surfaced via the warn counter and the jobs snapshot;
         # it must NOT flip the main activity status to "Failed", or a successful chat
@@ -235,20 +266,52 @@ class RuntimeReadModelStore:
         # Monotonic per-store event counter; the sole source of event sequence
         # numbers that paging clients poll against.
         self._sequence = 0
+        self._turn_id: str | None = None
+        self._turn_started = 0  # The sequence of the event that started the turn.
         self._activity = _IDLE_ACTIVITY
+        self._log: RuntimeReadModelStore | None = None  # Where the events go instead.
+
+    def continue_in(self, log: RuntimeReadModelStore) -> None:
+        """Record every event in *log* from now on, and the ones so far too.
+
+        Args:
+            log: The events of the agent that this store's agent replaces in a session.
+        """
+        with self._lock:
+            for event in self._events:
+                log.append_event(RuntimeEvent(event.name, event.payload, event.timestamp))
+            self._log = log
+
+    def start_run(self, run: int) -> None:
+        """Number this run's events above those of every earlier run of the session.
+
+        A client pages through events with the last number it saw, also after a restart
+        (BB-1439). The events recorded so far are renumbered, so call this before a client
+        can read them.
+
+        Args:
+            run: Which run of the session this is, starting at 1.
+        """
+        first = run * EVENTS_PER_RUN
+        with self._lock:
+            self._events = [replace(e, sequence=first + e.sequence) for e in self._events]
+            self._sequence += first
 
     def append_event(self, event: RuntimeEvent) -> None:
         with self._lock:
+            if self._log is not None:
+                self._log.append_event(event)
+                return
             self._sequence += 1
+            turn_id = self._follow_turn(event)
             self._events.append(
                 RuntimeEventSnapshot(
-                    event.name, dict(event.payload), event.timestamp, self._sequence
+                    event.name, dict(event.payload), event.timestamp, self._sequence, turn_id
                 )
             )
             # This log is the single source for sequence-based polling (the gateway
             # events endpoint), so keep a generous tail for slow-polling clients.
-            if len(self._events) > 2000:
-                self._events = self._events[-2000:]
+            del self._events[: self._count_expired()]
 
             self._activity = advance_activity(self._activity, event.name, event.payload)
 
@@ -366,6 +429,8 @@ class RuntimeReadModelStore:
                         target=str(event.payload.get("target", "")),
                         decision="requested",
                         reason="Pending decision",
+                        timestamp=event.timestamp,
+                        request_id=str(event.payload.get("request_id", "")),
                     )
                 )
 
@@ -377,6 +442,8 @@ class RuntimeReadModelStore:
                         target=str(event.payload.get("target", "")),
                         decision=str(event.payload.get("decision", "unknown")),
                         reason=str(event.payload.get("reason", "")),
+                        timestamp=event.timestamp,
+                        request_id=str(event.payload.get("request_id", "")),
                     )
                 )
 
@@ -398,6 +465,24 @@ class RuntimeReadModelStore:
                 self._permission_audit = self._permission_audit[-500:]
             if len(self._subagent_reports) > 300:
                 self._subagent_reports = self._subagent_reports[-300:]
+
+    def _count_expired(self) -> int:
+        """Return how many of the oldest events to drop, but none of the turn that runs."""
+        expired = len(self._events) - _EVENTS_KEPT
+        if expired <= 0 or self._turn_id is None:
+            return max(expired, 0)
+        before_turn = max(self._turn_started - self._events[0].sequence, 0)
+        return max(min(expired, before_turn), len(self._events) - _EVENTS_KEPT_WITH_TURN)
+
+    def _follow_turn(self, event: RuntimeEvent) -> str | None:
+        """Return the turn that an event belongs to, which may start or end with it."""
+        if event.name == SESSION_CHAT_STARTED:
+            self._turn_id = event.payload.get("turn_id")
+            self._turn_started = self._sequence
+        turn_id = self._turn_id
+        if event.name in {SESSION_CHAT_COMPLETED, SESSION_CHAT_FAILED}:
+            self._turn_id = None
+        return turn_id
 
     def boot_ready(self) -> bool:
         with self._lock:

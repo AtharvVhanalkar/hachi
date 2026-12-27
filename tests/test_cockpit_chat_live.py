@@ -181,7 +181,9 @@ class TestChatViewOffline:
         release_send = threading.Event()
         send_done = threading.Event()
 
-        def _slow_send(_sid: str, _text: str, timeout: float | None = None) -> dict[str, object]:
+        def _slow_send(
+            _sid: str, _text: str, timeout: float | None = None, request_id: str | None = None
+        ) -> dict[str, object]:
             send_started.set()
             release_send.wait(timeout=5)
             send_done.set()

@@ -303,6 +303,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sessions/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search Conversations
+         * @description Find the caller's saved conversations that mention a text.
+         */
+        get: operations["search_conversations_sessions_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sessions": {
         parameters: {
             query?: never;
@@ -332,7 +352,13 @@ export interface paths {
         get: operations["get_session_sessions__session_id__get"];
         put?: never;
         post?: never;
-        /** Delete Session */
+        /**
+         * Delete Session
+         * @description Close a session. Its saved id also deletes its history and what was made from it.
+         *
+         *     Facts that Hachi learned from it stay, unless ``with_facts`` is true. Those that
+         *     another conversation taught too always stay.
+         */
         delete: operations["delete_session_sessions__session_id__delete"];
         options?: never;
         head?: never;
@@ -371,6 +397,26 @@ export interface paths {
         put?: never;
         /** Post Message */
         post: operations["post_message_sessions__session_id__messages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/facts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Taught Facts
+         * @description Return the facts that only this conversation taught Hachi, by its saved id.
+         */
+        get: operations["get_taught_facts_sessions__session_id__facts_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -484,6 +530,11 @@ export interface paths {
         /**
          * Stream Session Events
          * @description Server-Sent Events stream of runtime events, used instead of client polling.
+         *
+         *     Each event names its turn. The first event of a turn, ``session.chat.started``, has
+         *     the whole message in ``user_input`` and the sender's ``Idempotency-Key`` in
+         *     ``request_id``. Every turn ends with one ``session.chat.completed`` or
+         *     ``session.chat.failed``. A turn goes on when its readers leave.
          *
          *     Pushes events as they arrive, then closes after ``max_idle_cycles`` idle
          *     polls. An EventSource reconnects on its own, so closing idle streams is cheap.
@@ -982,7 +1033,7 @@ export interface paths {
         put?: never;
         /**
          * Post Provider
-         * @description Add a new named provider.
+         * @description Add a new named provider. Answers 409 if the name is taken.
          */
         post: operations["post_provider_config_providers_post"];
         delete?: never;
@@ -1447,11 +1498,67 @@ export interface paths {
         post?: never;
         /**
          * Delete Memory Fact
-         * @description Delete a fact from long-term memory by its id.
+         * @description Forget a fact, and stop using the messages that taught it.
          *
-         *     Returns: ``{"ok": true}``
+         *     Args:
+         *         fact_id: The fact's id.
+         *         request: The request, for the caller's token.
+         *         erase_messages: Also erase the text of those messages and of their answers. All
+         *             of them must be in conversations that the caller may use.
+         *
+         *     Returns: ``{"ok": true, "kept_messages": 1}``, where the second is how many of those
+         *     messages still have their text.
          */
         delete: operations["delete_memory_fact_memory_facts__fact_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/memory/facts/{fact_id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Fact Sources
+         * @description Return the messages that taught Hachi a fact, oldest first.
+         *
+         *     The list is empty when that isn't known, as for a fact that a person added here. The
+         *     text of a message in another caller's conversation is null.
+         */
+        get: operations["get_fact_sources_memory_facts__fact_id__sources_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/memory/forgotten": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Forgotten Messages
+         * @description Return the messages that Hachi no longer uses but whose text is still there.
+         */
+        get: operations["get_forgotten_messages_memory_forgotten_get"];
+        put?: never;
+        post?: never;
+        /**
+         * Erase Forgotten Messages
+         * @description Erase the text of those messages and of the answers to them, for good.
+         *
+         *     Messages in another caller's conversations stay.
+         */
+        delete: operations["erase_forgotten_messages_memory_forgotten_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1641,7 +1748,7 @@ export interface paths {
         };
         /**
          * Get Spend Daily
-         * @description Return today's accumulated spend from the daily ledger plus configured caps.
+         * @description Return today's accumulated spend from the daily ledger plus the caps in force.
          */
         get: operations["get_spend_daily_spend_daily_get"];
         put?: never;
@@ -1741,11 +1848,11 @@ export interface paths {
         put?: never;
         /**
          * Upload a file attachment
-         * @description Ingest a multipart file upload into the managed attachment store.
+         * @description Store an uploaded file and read its text.
          *
-         *     Validates type and size BEFORE storage.  Returns :class:`FileMeta` JSON.
-         *     A ``file.uploaded`` event is emitted after storage so the reactive
-         *     extract-and-index pipeline fires asynchronously via the JobRegistry.
+         *     Its name decides its type. The ``media_type`` parameter and the type of the form
+         *     field count only when the name doesn't tell. If Hachi can't read the file's text,
+         *     ``problem`` says why and what to do about it.
          */
         post: operations["upload_file_files_post"];
         delete?: never;
@@ -1934,12 +2041,38 @@ export interface components {
             command: string;
         };
         /**
+         * AllowedCommandResponse
+         * @description The command that was added or removed, and what is granted after that.
+         */
+        AllowedCommandResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Command */
+            command: string;
+            /** Modified */
+            modified: boolean;
+            granted?: components["schemas"]["GrantedAccessResponse"] | null;
+        };
+        /**
          * AllowedFolderRequest
          * @description Body for POST /config/permissions/folders (G1-T3).
          */
         AllowedFolderRequest: {
             /** Path */
             path: string;
+        };
+        /**
+         * AllowedFolderResponse
+         * @description The folder that was added or removed, and what is granted after that.
+         */
+        AllowedFolderResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Path */
+            path: string;
+            /** Modified */
+            modified: boolean;
+            granted?: components["schemas"]["GrantedAccessResponse"] | null;
         };
         /**
          * AlwaysAllowRequest
@@ -1980,6 +2113,16 @@ export interface components {
             /** Content */
             content: string;
         };
+        /**
+         * AvailableVoicesResponse
+         * @description What the Voice page offers to choose from.
+         */
+        AvailableVoicesResponse: {
+            /** Tts Providers */
+            tts_providers: ("openai" | "elevenlabs")[];
+            /** Voices */
+            voices: string[];
+        };
         /** Body_route_voice_transcribe_voice_transcribe_post */
         Body_route_voice_transcribe_voice_transcribe_post: {
             /** Audio */
@@ -2012,6 +2155,143 @@ export interface components {
              * @default
              */
             sender_name: string;
+            /**
+             * Message Id
+             * @description The service's own id for the message, such as Slack's event_id. Hachi runs a message with the same id only once.
+             * @default
+             */
+            message_id: string;
+        };
+        /**
+         * ChannelInboundResponse
+         * @description The answer to an inbound message.
+         */
+        ChannelInboundResponse: {
+            /** Channel */
+            channel: string;
+            /** Recipient Id */
+            recipient_id: string;
+            /**
+             * Reply
+             * @description What to send to the sender. Send nothing if it is empty.
+             */
+            reply: string;
+            /**
+             * Duplicate
+             * @description Whether Hachi had already accepted a message with this id.
+             * @default false
+             */
+            duplicate: boolean;
+        };
+        /**
+         * ConversationMatch
+         * @description A saved conversation, with a part of a message in it that matches a search.
+         */
+        ConversationMatch: {
+            /** Session Id */
+            session_id: string;
+            /** Title */
+            title?: string | null;
+            /** Excerpt */
+            excerpt: string;
+            /**
+             * Said At
+             * Format: date-time
+             */
+            said_at: string;
+        };
+        /**
+         * ConversationSearchResponse
+         * @description The conversations that a search found.
+         */
+        ConversationSearchResponse: {
+            /** Results */
+            results: components["schemas"]["ConversationMatch"][];
+        };
+        /**
+         * DailySpendResponse
+         * @description Today's spending and the caps in force for new conversations.
+         *
+         *     Attributes:
+         *         spent_usd: What Hachi spent today, by the UTC date.
+         *         daily_cap_usd: The cap for one day, or None without one.
+         *         task_cap_usd: The cap for one task, or None without one.
+         *         date: Today's UTC date in ISO format.
+         *         caps: Every cap in force, by its name in ``[limits]``.
+         *         cap_variables: The environment variable behind each cap that the settings don't have.
+         *         caps_notice: Why a variable can't be used, or None.
+         */
+        DailySpendResponse: {
+            /** Spent Usd */
+            spent_usd: number;
+            /** Daily Cap Usd */
+            daily_cap_usd: number | null;
+            /** Task Cap Usd */
+            task_cap_usd: number | null;
+            /** Date */
+            date: string;
+            caps: components["schemas"]["LimitsSettings"];
+            /** Cap Variables */
+            cap_variables: {
+                [key: string]: string;
+            };
+            /** Caps Notice */
+            caps_notice: string | null;
+        };
+        /**
+         * ErasedMessages
+         * @description Body of DELETE /memory/forgotten.
+         */
+        ErasedMessages: {
+            /** Erased */
+            erased: number;
+        };
+        /**
+         * FileMeta
+         * @description Metadata record for a managed file attachment.
+         *
+         *     ``file_id`` is the SHA-256 hex-digest of the raw file bytes, so identical
+         *     content deduplicates automatically.
+         */
+        FileMeta: {
+            /**
+             * File Id
+             * @description SHA-256 hex-digest of the raw bytes.
+             */
+            file_id: string;
+            /**
+             * Name
+             * @description Original filename supplied by the caller.
+             */
+            name: string;
+            /**
+             * Media Type
+             * @description MIME type (e.g. 'text/plain', 'application/pdf').
+             */
+            media_type: string;
+            /**
+             * Size
+             * @description File size in bytes.
+             */
+            size: number;
+            /**
+             * Status
+             * @default received
+             * @enum {string}
+             */
+            status: "received" | "validated" | "stored" | "extracted" | "indexed" | "quarantined" | "failed";
+            /** Created At */
+            created_at?: string;
+            /**
+             * Extracted Text Ref
+             * @description Path to the extracted-text sidecar, relative to blobs_dir.
+             */
+            extracted_text_ref?: string | null;
+            /**
+             * Problem
+             * @description Why Hachi can't read the file's text, and what to do about it.
+             */
+            problem?: string | null;
         };
         /**
          * GatewayEventPayload
@@ -2028,6 +2308,31 @@ export interface components {
             };
             /** Time */
             time: string;
+            /** Turn Id */
+            turn_id?: string | null;
+        };
+        /**
+         * GrantedAccessResponse
+         * @description What Hachi may use without asking, at the safety level in force.
+         *
+         *     Attributes:
+         *         folders: The allowed folders. Empty when *all_folders* is true.
+         *         commands: The allowed commands. Empty when *all_commands* is true.
+         *         all_folders: Whether every folder is allowed that isn't blocked.
+         *         all_commands: Whether every command is allowed that isn't blocked.
+         *         runs_commands: Whether Hachi may run commands at all.
+         */
+        GrantedAccessResponse: {
+            /** Folders */
+            folders: string[];
+            /** Commands */
+            commands: string[];
+            /** All Folders */
+            all_folders: boolean;
+            /** All Commands */
+            all_commands: boolean;
+            /** Runs Commands */
+            runs_commands: boolean;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -2104,6 +2409,35 @@ export interface components {
             daily_cap_usd?: number | null;
         };
         /**
+         * LimitsSettings
+         * @description Per-session / per-turn / per-day safety caps (None = unlimited).
+         *
+         *     Mirrors the optional ``[limits]`` TOML section that the gateway orchestrator
+         *     reads and the execution loop enforces, so a cap set via
+         *     ``hachi config-set session_cost_cap_usd`` is actually honored at runtime
+         *     (rather than written to a key nothing reads).
+         *
+         *     Field semantics:
+         *         max_daily_cost_usd:   Total spend cap for one calendar day (UTC).
+         *                               Exposed to the frontend as ``daily_cap_usd``.
+         *         max_session_cost_usd: Per-individual-session cumulative cap.
+         *         max_turn_cost_usd:    Per-turn cap (frontend: ``per_task_cap_usd``).
+         *         max_session_tokens:   Per-session token limit.
+         *         max_turn_tokens:      Per-turn token limit.
+         */
+        LimitsSettings: {
+            /** Max Daily Cost Usd */
+            max_daily_cost_usd?: number | null;
+            /** Max Session Cost Usd */
+            max_session_cost_usd?: number | null;
+            /** Max Session Tokens */
+            max_session_tokens?: number | null;
+            /** Max Turn Cost Usd */
+            max_turn_cost_usd?: number | null;
+            /** Max Turn Tokens */
+            max_turn_tokens?: number | null;
+        };
+        /**
          * McpRegisterRequest
          * @description Body for POST /runtime/mcp/register (G1-T5 / CONTRACT-MCP).
          *
@@ -2178,6 +2512,7 @@ export interface components {
              * @default false
              */
             stream: boolean;
+            stream_options?: components["schemas"]["OpenAIStreamOptions"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -2190,6 +2525,52 @@ export interface components {
             role: string;
             /** Content */
             content?: unknown;
+            /** Tool Calls */
+            tool_calls?: components["schemas"]["OpenAIToolCall"][] | null;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OpenAIStreamOptions
+         * @description What a stream contains besides the answer.
+         */
+        OpenAIStreamOptions: {
+            /**
+             * Include Usage
+             * @default false
+             */
+            include_usage: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OpenAIToolCall
+         * @description A call of one of the client's own tools, in an earlier reply.
+         */
+        OpenAIToolCall: {
+            /**
+             * Id
+             * @default
+             */
+            id: string;
+            function?: components["schemas"]["OpenAIToolFunction"];
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OpenAIToolFunction
+         * @description The function that an earlier reply called.
+         */
+        OpenAIToolFunction: {
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /** Arguments */
+            arguments?: unknown;
         } & {
             [key: string]: unknown;
         };
@@ -2424,6 +2805,29 @@ export interface components {
             kennel_id: string;
         };
         /**
+         * SourceMessageItem
+         * @description A message that taught Hachi a fact, or that Hachi no longer uses.
+         */
+        SourceMessageItem: {
+            /** Session Id */
+            session_id: string;
+            /**
+             * Said At
+             * Format: date-time
+             */
+            said_at: string;
+            /** Text */
+            text: string | null;
+        };
+        /**
+         * SourceMessageList
+         * @description Body of GET /memory/facts/{fact_id}/sources and of GET /memory/forgotten.
+         */
+        SourceMessageList: {
+            /** Items */
+            items: components["schemas"]["SourceMessageItem"][];
+        };
+        /**
          * StatusResponse
          * @description Service descriptor returned by ``GET /status``.
          */
@@ -2440,11 +2844,29 @@ export interface components {
             docs: string;
         };
         /**
+         * TaughtFactItem
+         * @description A fact that only one conversation taught.
+         */
+        TaughtFactItem: {
+            /** Id */
+            id: string;
+            /** Text */
+            text: string;
+        };
+        /**
+         * TaughtFactList
+         * @description Body of GET /sessions/{session_id}/facts.
+         */
+        TaughtFactList: {
+            /** Items */
+            items: components["schemas"]["TaughtFactItem"][];
+        };
+        /**
          * TurnOutcome
          * @description How a turn ended.
          * @enum {string}
          */
-        TurnOutcome: "finished" | "empty" | "spending_limit" | "step_limit" | "time_limit" | "cancelled" | "suspended" | "cut_off" | "broken_off";
+        TurnOutcome: "finished" | "empty" | "declined" | "spending_limit" | "step_limit" | "time_limit" | "cancelled" | "suspended" | "cut_off" | "window_full" | "broken_off";
         /** ValidationError */
         ValidationError: {
             /** Location */
@@ -2457,6 +2879,82 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /**
+         * VoiceConfigBody
+         * @description Body for PUT /voice/config.
+         *
+         *     Only the fields that are sent change. Null or an empty text clears one.
+         */
+        VoiceConfigBody: {
+            /** Stt Provider */
+            stt_provider?: "openai" | null;
+            /** Stt Model */
+            stt_model?: string | null;
+            /** Stt Base Url */
+            stt_base_url?: string | null;
+            /** Stt Api Key Env */
+            stt_api_key_env?: string | null;
+            /** Tts Provider */
+            tts_provider?: ("openai" | "elevenlabs") | null;
+            /** Tts Model */
+            tts_model?: string | null;
+            /** Tts Base Url */
+            tts_base_url?: string | null;
+            /** Tts Api Key Env */
+            tts_api_key_env?: string | null;
+            /** Tts Voice */
+            tts_voice?: string | null;
+            /** Elevenlabs Api Key Env */
+            elevenlabs_api_key_env?: string | null;
+            /** Elevenlabs Voice Id */
+            elevenlabs_voice_id?: string | null;
+        };
+        /**
+         * VoiceConfigResponse
+         * @description The voice settings, with the names of the variables for keys and never a key.
+         *
+         *     A name that is really a key shows as ``***``.
+         *
+         *     Attributes:
+         *         tts_voice: The voice in force, saved or not.
+         *         stt_server: The address that recordings go to, or None when speech input is off.
+         *         tts_server: The address that text for speech goes to, or None when there is none.
+         *         configured: Whether speech works in at least one direction.
+         */
+        VoiceConfigResponse: {
+            /** Stt Provider */
+            stt_provider: string;
+            /** Stt Model */
+            stt_model: string | null;
+            /** Stt Base Url */
+            stt_base_url: string | null;
+            /** Stt Api Key Env */
+            stt_api_key_env: string | null;
+            /** Stt Server */
+            stt_server: string | null;
+            /**
+             * Tts Provider
+             * @enum {string}
+             */
+            tts_provider: "openai" | "elevenlabs";
+            /** Tts Model */
+            tts_model: string | null;
+            /** Tts Base Url */
+            tts_base_url: string | null;
+            /** Tts Api Key Env */
+            tts_api_key_env: string | null;
+            /** Tts Server */
+            tts_server: string | null;
+            /** Tts Voice */
+            tts_voice: string;
+            /** Elevenlabs Api Key Env */
+            elevenlabs_api_key_env: string | null;
+            /** Elevenlabs Voice Id */
+            elevenlabs_voice_id: string | null;
+            available: components["schemas"]["AvailableVoicesResponse"];
+            /** Configured */
+            configured: boolean;
         };
         /**
          * VoiceSpeakBody
@@ -2953,6 +3451,45 @@ export interface operations {
             };
         };
     };
+    search_conversations_sessions_search_get: {
+        parameters: {
+            query: {
+                query: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationSearchResponse"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_sessions_sessions_get: {
         parameters: {
             query?: {
@@ -3071,7 +3608,9 @@ export interface operations {
     };
     delete_session_sessions__session_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                with_facts?: boolean;
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -3169,6 +3708,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SessionMessageResponse"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_taught_facts_sessions__session_id__facts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaughtFactList"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -4237,7 +4814,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AllowedFolderResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -4277,7 +4854,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AllowedFolderResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -4317,7 +4894,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AllowedCommandResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -4357,7 +4934,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AllowedCommandResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -4957,7 +5534,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ChannelInboundResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -5249,7 +5826,9 @@ export interface operations {
     };
     delete_memory_fact_memory_facts__fact_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                erase_messages?: boolean;
+            };
             header?: never;
             path: {
                 fact_id: string;
@@ -5282,6 +5861,98 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    get_fact_sources_memory_facts__fact_id__sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceMessageList"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_forgotten_messages_memory_forgotten_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceMessageList"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    erase_forgotten_messages_memory_forgotten_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErasedMessages"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -5590,7 +6261,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DailySpendResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -5775,7 +6446,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["FileMeta"][];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -5808,7 +6479,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["FileMeta"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -5846,7 +6517,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["FileMeta"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -6000,7 +6671,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["VoiceConfigResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -6021,9 +6692,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
+                "application/json": components["schemas"]["VoiceConfigBody"];
             };
         };
         responses: {
@@ -6033,7 +6702,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["VoiceConfigResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */

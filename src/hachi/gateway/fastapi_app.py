@@ -413,7 +413,7 @@ def create_gateway_app(
     system = build_system_router(
         control_plane, frontend_dist, _require_auth, protected_dependencies
     )
-    runtime_ops = build_runtime_router(control_plane, protected_dependencies)
+    runtime_ops = build_runtime_router(control_plane, _require_auth, protected_dependencies)
     config = build_config_router(control_plane, protected_dependencies)
     setup = build_setup_router(control_plane, protected_dependencies)
 
@@ -475,7 +475,9 @@ def create_gateway_app(
     # ==========================================
 
     skills_router = build_skills_router(control_plane, protected_dependencies)
-    memory_router = build_memory_router(control_plane, protected_dependencies)
+    memory_router = build_memory_router(
+        control_plane, _require_auth, protected_dependencies, _check_session_ownership
+    )
     og_router = build_og_router(control_plane, protected_dependencies)
     authoring_router = build_authoring_router(control_plane, protected_dependencies)
     spend_router = build_spend_router(control_plane, protected_dependencies)

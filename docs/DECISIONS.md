@@ -315,7 +315,7 @@ Cross-lane contract alignment, each one verified:
 
 ## Tracked follow-ups (`TODO`)
 
-- `TODO(issue1)`: full server-side session re-boot-on-resume (current fix makes `session_state` SQLite-tolerant + returns a typed `session_expired`; the frontend then resumes/creates cleanly).
+- Issue 1's full server-side resume is done: see "Carry on a saved conversation after a restart" (2026-12-23).
 - `TODO(issue9)`: modality-tagged daily ledger for a true per-session voice/text/image cost split.
 - `TODO(issue10)`: cosine write-time dedup for paraphrases; bound/TTL `delegation_log`.
   (LRU eviction for `core_memory` is done: recall stamps `last_accessed`, `prune_core_memory` evicts least recently used first.)
@@ -2614,6 +2614,34 @@ The rule is the same wherever text comes in, and the message goes through.
 Why.
 A route could reject the request, but nobody can resend a tool result, a file, or a model reply, so rejecting would need a second rule for those.
 The character carries no meaning on its own, so replacing it loses nothing the sender could have meant.
+
+## Carry on a saved conversation after a restart (2026-12-23)
+
+Found.
+A session has two ids: the UUID that `POST /sessions` returns, and the id of its row in `sessions.db`.
+Issue 1 kept both and left the full resume for later, so after a restart neither id could take a message (BB-1439).
+
+Decided.
+Both ids stay, and the row now holds the UUID.
+A message for either one starts an agent that carries on in the same row, and nothing else starts one: not a gateway start, and not a read.
+
+- Only the saved owner can resume a session.
+  To everyone else a UUID looks unknown on every route, and so does a saved id when a message is sent to it.
+  With authentication on, a session without a saved owner stays readable, as before, but nobody can resume it.
+- Permissions are the ones in force now.
+  Approvals and grants live in memory and end with the process.
+- `DELETE` with the UUID closes a session for good and keeps its history.
+  `DELETE` with the saved id removes both.
+- An agent that replaces a live one, for example after a provider change, carries on in the same row too (BB-1441).
+- Channel senders and OpenAI-style clients have no session id to come back with, so after a restart they start a new conversation, as before.
+- Each run of a session numbers its events from its run number times 10,000,000, so an old cursor is always below the new events.
+- The session's surface is saved too.
+  If it is missing it counts as `api`, so memory never recalls an app's text as the user's words.
+
+Why.
+One id for both would change the ids in every existing database or in every client.
+A new row for each restart, which is what a waiting run got, splits the history and starts the spending caps again at zero.
+A counter in the row gives event numbers that never go back, also when the clock does.
 ## Send the user's text only to a provider that the settings name (2026-12-23)
 
 Found.
@@ -2660,6 +2688,216 @@ A `settings.toml` without a tier has no say, and a missing or unreadable source 
 Why.
 Both files are meant to be edited by hand, and nothing records which edit came last, so Hachi can't know which tier the user meant.
 The stricter one can cost the user a refused action and a notice, and the looser one can cost them files.
+
+## Enforce the ask-before switches in every tier, and let unknown tools count as sending (2026-12-23)
+
+Found.
+The web UI saved `permissions.ask_before`, and nothing read it (BB-1438).
+
+Decided.
+`network_egress` and `delete_files` make Hachi ask in the `guided` and the `unrestricted` tier, and Hachi refuses the action when nobody can answer.
+A switch that is off adds nothing, so it can't loosen the tier.
+`AskBefore` (`src/hachi/core/security/_ask_before.py`) lists the tools that work only on this machine, and every other tool that isn't known to only read counts as sending.
+A missing or unreadable setting counts as on.
+
+Why.
+A person who turns a switch on expects Hachi to ask, whatever the tier is called.
+With a list of sending tools, a new integration would send without asking until somebody noticed.
+With a list of local tools, it asks once too often until somebody adds it.
+
+## Forget a fact with its messages, and keep the facts of a deleted conversation (2026-12-23)
+
+Found.
+A forgotten fact came back, because recall also searches the message that taught it (BB-403).
+Deleted text stayed in digests, jobs, indexes, and write-ahead logs (BB-402).
+
+Decided.
+Forgetting a fact also takes the messages that taught it, and those that repeat it, out of every search, and leaves them readable in their conversation.
+Erasing their text is a step of its own, which only a person can take.
+A rule finds the messages that repeat a fact, and a rule can be wrong, so Hachi lists those before it erases them.
+Deleting a conversation removes what was made from it, but keeps the facts it taught unless the person asks for those too.
+A maintainer can still change that last default.
+Hachi keeps no list of what was forgotten, so telling it again teaches it again.
+
+Why.
+A person who asks Hachi to forget something expects it not to know it, but may still want to read the old conversation.
+The agent can misread a request, so it can hide a message, which loses nothing, but can't erase one.
+People delete conversations to tidy up, and would lose what Hachi knows about them without a warning.
+A list of forgotten things, even as hashes, would keep a trace of what they wanted gone.
+## Keep vectors first for facts, and keywords alone for past messages (2026-12-23)
+
+Found.
+Two changes to memory search were measured with a prototype, which isn't in the code, on the `dev` half of the [long-term memory benchmark](reference/long-term-memory-benchmark.md) and on the [memory recall benchmark](reference/memory-benchmark.md).
+Both add two scores with a weight: the cosine similarity, and BM25 divided by the score of a perfect match.
+The rules for adopting them were fixed before the results, and the weight for each half of the questions was chosen on the other half.
+
+| Search | Measure | Before | After | Difference | 95% interval |
+|:--|:--|--:|--:|--:|:--|
+| Facts | Memory recall benchmark, MRR, 45 queries | 0.932 | 0.905 | -0.027 | -0.068 to -0.001 |
+| Facts | Whole exchanges stored as facts, found in the first 5, 236 questions | 0.864 | 0.919 | +0.055 | +0.021 to +0.093 |
+| Facts | Extracted facts, found in the first 5, 48 questions | 0.812 | 0.833 | +0.021 | 0.000 to +0.062 |
+| Past messages | All evidence in the prompt, 236 questions | 0.890 | 0.911 | +0.021 | -0.004 to +0.051 |
+
+Decided.
+The `sqlite` backend keeps listing vector results before keyword results, as decided on 2026-12-05.
+Past messages are still searched by keywords alone.
+
+Why.
+For facts, the rule allowed no loss on the memory recall benchmark, and the chosen weights (0.4 and 0.6 for the vectors) ranked the right fact lower for 4 of its reworded questions.
+For past messages, the interval includes 0, and the benchmark finds a gain of this size less than four times out of five.
+Vectors for them would also need another table, background work, and code that deletes them with the message.
+
+Revisit both if a fixed weight wins on the `heldout` half, which wasn't scored.
+On `dev`, a vector weight of 0.6 for facts lost nothing in the first place of the memory recall benchmark and gained 0.047 on whole exchanges, and 0.3 for past messages gained 0.042.
+Those two weights were picked after seeing these same results, so the gains may be too high.
+
+## Run a chat message at most once, in threads that the channel owns (2026-12-23)
+
+Found.
+A message that a chat service delivered twice ran twice, and so did one that a restart interrupted (BB-426, BB-428).
+
+Decided.
+Hachi records a message before its turn starts, and never runs it again.
+A sender whose request was interrupted hears about it at the next start, and decides whether to send it again.
+`channels.db` keeps the id of a message, its state, and the sender while it is unfinished, but not the text.
+The turns run in `ChannelTurns`, which owns four threads and waits for them when the channel stops, and not on the job queue.
+
+Why.
+A turn can send, pay, or delete, and Hachi can't know how far it got.
+A stored text would be one more copy that deleting a conversation has to find (BB-402).
+The job queue runs one job at a time, runs a job again after a restart or an error, and keeps its payload, which is the opposite of what a chat message needs.
+
+## Let the gateway run the schedules, and never repeat a run that has started (2026-12-23)
+
+Found.
+The first chat's session ran the schedules, in that chat, so they needed an open chat and stopped with it (BB-406, BB-407).
+A crash repeated a run with everything it had sent (BB-409).
+
+Decided.
+`ScheduleService` (`src/hachi/gateway/schedule_service.py`) belongs to the gateway, and the `--repl` session has one too.
+Each run gets a new agent, and the runs of a schedule share one saved conversation that the agent doesn't read.
+The caps for one session count for each run, and the daily cap counts all of them.
+A run is claimed in the file before it starts, and its process holds an operating system lock until it ends.
+A run that a crash or a stop ended is recorded as interrupted and isn't repeated, even if it had done nothing yet.
+Deleting a schedule stops its run.
+"Run now" does the same, with or without an open chat.
+
+Why.
+A person who schedules a task expects it to run without them.
+With a conversation per run, a job that runs every five minutes would bury the chats.
+An earlier run in the context costs tokens and can mislead the next one.
+Hachi can't know what a run did before a crash, and a message sent twice is worse than one that a person has to send again.
+A lock in the operating system needs no timeout, so a long run isn't taken for a dead one.
+
+## Give each request of the OpenAI-compatible API its own agent, and keep nothing of it (2026-12-23)
+
+Found.
+`/v1/chat/completions` kept conversations on the server, which OpenAI's protocol doesn't do.
+Requests that weren't streamed shared one conversation, and each streamed request left a session behind (BB-412, BB-413).
+No earlier entry decided this.
+"Issue 12" above only counts these sessions among the ones that leave empty rows.
+
+Decided.
+A request is a session of its own: it starts from the messages that the client sent, runs one turn, and is closed and shut down.
+Hachi saves none of its messages, no title, no digest, no facts from its text, and no entry in the interaction log, and it doesn't appear in the conversation list.
+Its cost stays in the daily spending, and what the agent does on purpose stays too, such as a fact it saves with a memory tool.
+The session caps apply to each request, and the daily cap to all of them.
+Every message is the client's own text: an app's system message is a labeled message of the user, never a part of Hachi's system prompt, and a request still has nobody who can approve an action.
+Hachi doesn't summarize a long conversation.
+If it is too long for the model, the provider's error reaches the client.
+Channels keep one conversation per sender, because a chat app sends only the new message.
+
+Why.
+The client has the conversation, shows it, and sends it again, so a copy in Hachi would be a second one that nobody asked for, with one entry per request.
+A program's requests would also fill the memory with facts and digests of other people's text.
+Booting an agent takes about 25 ms and a whole request about 45 ms besides the model, so a pool of agents isn't worth its state.
+Local MCP servers start with each agent, which adds the time that they need to answer.
+If that becomes a problem, share the servers and not the agents.
+## The history takes 60,000 tokens when the model accepts them (2026-12-23)
+
+Found.
+The history of a conversation was shortened at 24,000 tokens or 30 messages, for every model.
+A long task reached that after 14 steps (BB-466), although most models accept 128,000 tokens or more.
+Old tool results were already removed at 12,000 tokens.
+
+Decided.
+This replaces the numbers of "Token-based window management".
+The history may take half of the model's context window, and at most 60,000 tokens.
+The model registry knows the window.
+For Ollama, Hachi asks the server how much it gives the model (BB-476).
+Other models that the registry doesn't know keep 24,000 tokens.
+`HACHI_MAX_ACTIVE_TOKENS` still sets another budget.
+The thresholds that remove old tool results grow with the budget: to 30,000 and 40,000 tokens.
+In the middle of a task, the model first gets the chance to take notes from these results (BB-470).
+The number of messages is limited to 200 instead of 30.
+A turn may take 50 steps instead of 15, and 100 tool calls instead of 50.
+
+Why.
+With 60,000 tokens the history holds about 30 full tool results, and the whole prompt stays under 100,000 tokens, where Claude Haiku 5.5 costs more.
+A larger history costs more for each step, but the provider reads most of it from its cache at a tenth of the price or half of it.
+A chat without tools seldom gets that long.
+The other limits still end a turn that goes wrong: the caps for cost and tokens, 10 minutes, 100 tool calls, and 3 identical calls in a row.
+
+## Default models, without reasoning on OpenAI and DeepSeek (2026-12-23)
+
+Found.
+Most of Hachi's default models were shut down or had a date for it (BB-478).
+OpenAI's newer models take tools in chat completions only when their reasoning is off.
+DeepSeek's models think by default, and a task with tools then has to send the thoughts back.
+
+Decided.
+Each provider's default is its low-cost model that supports tools, has a published price, and has no date for its end: Claude Haiku 5.5, GPT-6 Luna, Gemini 3.5 Flash-Lite, `openai/gpt-oss-120b` on Groq, Muse Glimmer 30B on Together, and DeepSeek Flash.
+Settings that name a model keep it for the chat.
+Titles, summaries, facts, and sub-agents use Claude Haiku 5.5 for people who chat with a Claude model, unless their `allowed_models` leaves it out.
+On api.openai.com and api.deepseek.com, Hachi turns reasoning off.
+Other addresses of OpenAI-compatible servers get only the fields that all of them know.
+
+Why.
+ADR-0006 keeps other providers on the chat completions interface.
+OpenAI's other interface, Responses, would allow tools together with reasoning, and needs its own client.
+DeepSeek without thinking works as `deepseek-chat` did.
+
+## A settings file that can't be read stops every model call (2026-12-24)
+
+Found.
+Issue 7 decided that Hachi warns about a malformed `settings.toml` and goes on with the defaults.
+The defaults name Anthropic and no spending caps.
+A typo in any section therefore sent the next chat to another company if its key was in the environment, and without the caps (BB-605).
+
+Decided.
+The decision of Issue 7 stays for commands that only show or check something.
+While the file can't be read, Hachi starts no chat in a terminal, no new session in the gateway or for a channel, and no schedule.
+It also sends nothing to a model for a background job, a title, a skill change, or speech.
+The error or the log says which file and line is wrong.
+A schedule that was due stays due.
+The gateway reports that it isn't ready.
+A session that is already open keeps the settings it started with, so its chat goes on.
+Code that calls a model or spends money reads its settings with `load_usable_config`, and `load_effective_config` stays for the rest.
+
+Why.
+Hachi can't know which provider the person chose, or what they allow it to spend, while the file can't be read.
+Not answering costs a minute, and a private text sent to the wrong company can't be taken back.
+A value of the wrong kind stopped these calls before this decision (BB-373), so both kinds of mistakes now act the same.
+
+## The daily ledger gets each call when it ends (2026-12-24)
+
+Found.
+A session wrote its cost to the daily ledger at the end of a turn, and the daily cap added only the session's own open turn.
+Four chats that ran at once spent $15.42 under a cap of $5, and three `hachi run` processes $11.44 (BB-670).
+
+Decided.
+The session's cost tracker saves the total after each call, in the session's row and in the ledger.
+The end of the turn saves the same total again, which adds nothing.
+A call now counts on the UTC day on which it ends, so a turn that goes on past midnight counts on both days.
+Before, all of it counted on the day the turn ended.
+The database keeps its tables, so an older Hachi can still open it.
+
+A call that is still running isn't counted.
+Each chat, and each sub-agent, that works at the same time can pass a cap by one call.
+
+Why.
+A reservation of the worst case before each call would close that gap.
+It would refuse calls that fit, because the estimate for a call with 8,192 tokens of output is many times its usual cost, and a crash would leave reservations behind that something has to remove.
 ## Let a send rewind the conversation to just before an earlier turn (2026-12-23)
 
 Found.

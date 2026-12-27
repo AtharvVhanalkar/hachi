@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
+from hachi.cli.commands._provider_key_names import (
+    is_named_by_a_provider,
+    print_other_keys,
+)
 from hachi.core.config import read_env
 from hachi.core.security import CredentialVault
 
@@ -56,6 +61,16 @@ def _get_vault() -> CredentialVault:
     return CredentialVault()
 
 
+def _is_stored(vault: CredentialVault, key: str) -> bool:
+    """Return whether the vault has a value for *key*, or a record of one that is gone."""
+    if any(entry["name"] == key for entry in vault.list_token_metadata()):
+        return True
+    try:
+        return vault.get_token(key) is not None
+    except ValueError:  # The vault raises it for a key that it doesn't have.
+        return False
+
+
 # -- hachi set KEY=value [KEY2=value2 ...] ------------------------------------
 
 
@@ -77,9 +92,10 @@ def cred_set(
     """
     from rich.table import Table
 
-    vault = _get_vault()
     table = Table(show_header=False, box=None, padding=(0, 1))
+    saved: list[str] = []
 
+    given: list[tuple[str, str]] = []
     for pair in pairs:
         if "=" not in pair:
             console.print(
@@ -95,14 +111,25 @@ def cred_set(
         if not key:
             console.print("[red]Error:[/red] Empty key in argument. Provide KEY=value.")
             raise typer.Exit(1)
+        if not value:
+            console.print(
+                f"[red]Error:[/red] No value for {escape(key)}, so nothing was saved. "
+                f"To remove it, run hachi unset {escape(key)}."
+            )
+            raise typer.Exit(1)
+        given.append((key, value))
 
-        if key not in KNOWN_CREDENTIAL_KEYS:
+    vault = _get_vault()
+    for key, value in given:
+        if key not in KNOWN_CREDENTIAL_KEYS and not is_named_by_a_provider(key):
             console.print(f"[yellow]Warning:[/yellow] unknown key {key!r}. Storing it anyway.")
-
         vault.set_token(key, value)
         table.add_row("[green]Saved:[/green]", f"[cyan]{key}[/cyan]")
+        saved.append(key)
 
     console.print(table)
+    for key in saved:
+        print_other_keys(console, key)
 
 
 # -- hachi get KEY ------------------------------------------------------------
@@ -192,9 +219,16 @@ def cred_unset(
     shadow any future vault writes until the shell is restarted.
     """
     vault = _get_vault()
+    is_stored = True
     try:
-        vault.delete_token(key)
-        console.print(f"[green]Removed:[/green] [cyan]{key}[/cyan]")
+        is_stored = _is_stored(vault, key)
+        if is_stored:
+            vault.delete_token(key)
+            console.print(f"[green]Removed:[/green] [cyan]{key}[/cyan]")
+        else:
+            console.print(
+                f"[yellow]Not found:[/yellow] {key!r}. `hachi list-keys` shows what is stored."
+            )
     except Exception as exc:
         console.print(f"[yellow]Warning:[/yellow] could not remove {key!r} from vault: {exc}")
 
@@ -204,6 +238,8 @@ def cred_unset(
             "in the current shell session and will continue to shadow the vault entry "
             "until you restart your shell or unset it manually."
         )
+    if not is_stored:
+        raise typer.Exit(1)
 
 
 # -- keys sub-app aliases (hachi keys set/get/list/unset) ---------------------

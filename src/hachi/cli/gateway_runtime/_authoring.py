@@ -2,16 +2,72 @@
 
 from __future__ import annotations
 
+import stat
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hachi.cli.gateway_runtime._base import _RuntimeBase
 from hachi.core.config import (
+    SettingsFileError,
     get_hachi_paths,
-    load_effective_config,
+    load_usable_config,
+    lock_settings,
 )
-from hachi.core.security import create_default_secret_store
-from hachi.gateway.control_plane import GatewayProtocolError
+from hachi.core.security import (
+    GrantError,
+    create_default_secret_store,
+    lock_permissions,
+    write_permissions,
+)
+from hachi.core.storage import atomic_write_text
+from hachi.gateway.control_plane import GatewayProtocolError, GatewayUnavailableError
+
+if TYPE_CHECKING:
+    from hachi.core.llm import LLMResponse
+
+
+def _read_whole_file(response: LLMResponse) -> str:
+    """Return the new text of a file, which takes the place of the old one.
+
+    Raises:
+        GatewayUnavailableError: The model wrote nothing, or stopped before the end.
+    """
+    from hachi.core.llm import is_whole
+
+    if not is_whole(response):
+        raise GatewayUnavailableError(
+            f"The model didn't write the whole file (reason: {response.stop_reason}). "
+            "Ask for a smaller change, raise agent.max_tokens, or choose another model."
+        )
+    written = response.content.strip()
+    if not written:
+        raise GatewayUnavailableError("LLM returned an empty response; cannot produce a diff.")
+    return written
+
+
+def _replace_source(file_path: Path, text: str) -> str:
+    """Replace a target's text, and return the text that it had.
+
+    The permissions and the settings change under their locks, so that this can't undo a
+    change that another program is making (BB-664).
+
+    Raises:
+        GatewayProtocolError: If the file can't be changed.
+    """
+    paths = get_hachi_paths()
+    try:
+        if file_path == paths.permissions_file:
+            with lock_permissions(file_path):
+                prior = file_path.read_text(encoding="utf-8")
+                write_permissions(file_path, text)
+            return prior
+        with lock_settings(paths) if file_path == paths.global_config_toml else nullcontext():
+            prior = file_path.read_text(encoding="utf-8")
+            atomic_write_text(file_path, text, mode=stat.S_IMODE(file_path.stat().st_mode))
+        return prior
+    except (GrantError, SettingsFileError) as exc:
+        raise GatewayProtocolError(exc.detail) from exc
 
 
 class _AuthoringMixin(_RuntimeBase):
@@ -123,28 +179,29 @@ class _AuthoringMixin(_RuntimeBase):
 
         Raises:
             GatewayProtocolError: If the target cannot be resolved.
-            GatewayUnavailableError: If no API key / LLM is available.
+            GatewayUnavailableError: If no API key / LLM is available, or the call could
+                cross the daily spending cap.
         """
         import difflib
 
+        from hachi.core.agent import SpendCapReachedError, cap_job_client
         from hachi.core.llm import Message, create_llm_client
-        from hachi.gateway.control_plane import GatewayUnavailableError
 
         file_path = self._resolve_authoring_target_path(name)
         original = file_path.read_text(encoding="utf-8")
 
         # Build provider config from current effective config.
-        config = load_effective_config()
-        provider_config = {
-            "kind": str(config.provider.kind),
-            "model": str(config.provider.model),
-            "api_key_ref": getattr(config.provider, "api_key_ref", None),
-            "api_key_env": getattr(config.provider, "api_key_env", None),
-            "base_url": getattr(config.provider, "base_url", None),
-        }
+        config = load_usable_config()
+        provider_config = config.provider.model_dump()
 
         try:
-            client = create_llm_client(provider_config, secret_store=create_default_secret_store())
+            store = create_default_secret_store()
+            client = cap_job_client(
+                create_llm_client(provider_config, secret_store=store),
+                None,
+                "a skill change",
+                ledger_feature="authoring",
+            )
         except ValueError as exc:
             raise GatewayUnavailableError(
                 f"Cannot generate patch: LLM client unavailable ({exc}). "
@@ -172,18 +229,16 @@ class _AuthoringMixin(_RuntimeBase):
                 messages=[Message(role="user", content=user_msg)],
                 system_prompt=system,
             )
+        except SpendCapReachedError as exc:
+            raise GatewayUnavailableError(f"Cannot generate patch: {exc}") from exc
         except Exception as exc:
             raise GatewayUnavailableError(
                 f"LLM generate call failed: {exc}. Check your API key and model configuration."
             ) from exc
         finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+            client.close()
 
-        proposed = response.content.strip()
-        if not proposed:
-            raise GatewayUnavailableError("LLM returned an empty response; cannot produce a diff.")
+        proposed = _read_whole_file(response)
 
         # Store pending proposal so apply() can write it.
         with self._authoring_lock:
@@ -236,16 +291,7 @@ class _AuthoringMixin(_RuntimeBase):
             raise GatewayProtocolError(f"No pending proposal for '{name}'. Call /generate first.")
 
         file_path = self._resolve_authoring_target_path(name)
-        prior = file_path.read_text(encoding="utf-8")
-
-        # Atomic write: write to a sibling temp file then replace.
-        tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-        try:
-            tmp_path.write_text(proposed, encoding="utf-8")
-            tmp_path.replace(file_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        prior = _replace_source(file_path, proposed)
 
         # Store revert snapshot AFTER successful write.
         with self._authoring_lock:
@@ -321,14 +367,7 @@ class _AuthoringMixin(_RuntimeBase):
                     except Exception:
                         pass
 
-        # Atomic write: write to sibling temp file then replace.
-        tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-        try:
-            tmp_path.write_text(content, encoding="utf-8")
-            tmp_path.replace(file_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        _replace_source(file_path, content)
 
         # Trigger skill-engine re-index for .og files.
         if name.endswith(".og"):
@@ -369,13 +408,7 @@ class _AuthoringMixin(_RuntimeBase):
             )
 
         file_path = self._resolve_authoring_target_path(name)
-        tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-        try:
-            tmp_path.write_text(snapshot, encoding="utf-8")
-            tmp_path.replace(file_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        _replace_source(file_path, snapshot)
 
         with self._authoring_lock:
             self._revert_snapshots.pop(name, None)

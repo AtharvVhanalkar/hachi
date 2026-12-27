@@ -10,6 +10,7 @@ Shared across all sessions (one per process):
   - MCPManager: manages MCP subprocess servers; sessions share the pool.
   - The memory provider over the memory/*.og files, with its embedding model.
   - MemoryIndex: FTS5 index over memory/*.og files.
+  - RoutingConfigStore: the newest saved routing, the same one for every config.
 
 Per-session only:
   - ExecutionLoop, MemoryManager, ConversationMemory, CostTracker, session state.
@@ -37,8 +38,9 @@ import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+
+from hachi.gateway.routing_store import RoutingConfigStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -126,6 +128,8 @@ class ProcessSharedServices:
     graph_index: Any  # MemoryIndex | None
     memory_writer: Any  # MemoryWriter | None
     brain_dir: str
+    # What each shared MCP server started from, so a new chat restarts a changed one.
+    mcp_definitions: dict[str, str] = field(default_factory=dict, repr=False)
     # The provider over the memory files, which every session shares; None for
     # in_memory, which they don't.
     memory_provider: Any = field(default=None)  # FTS5MemoryProvider | None
@@ -147,14 +151,13 @@ class ProcessSharedServices:
 
     # Process-level WaitConditionRegistry (None when durable_handlers off).
     wait_registry: Any = field(default=None)  # WaitConditionRegistry | None
-    # Hot-reload routing store (None until first session boots with routing).
-    routing_store: Any = field(default=None)  # RoutingConfigStore | None
+    # Set by get_or_create. Every instance has the same one, so a save reaches each session.
+    routing_store: RoutingConfigStore | None = field(default=None)
     # ProviderRegistry published at boot and on live search reload, so the
     # search-fallback status reflects the active registry (BB-233).
     provider_registry: Any = field(default=None)  # ProviderRegistry | None
-    # One Scheduler per process. A per-session Scheduler+ScheduleRunner pair over
-    # the same schedules_file double-fires schedules and clobbers writes when two
-    # sessions share a process.
+    # The sessions' tools share one Scheduler. ScheduleService has its own over the same
+    # file, and is the only one that runs what is due.
     scheduler: Any = field(default=None)  # Scheduler | None
     scheduler_runner_started: bool = field(default=False)
     _schedule_runner_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -204,11 +207,10 @@ class ProcessSharedServices:
     _queue_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def ensure_mcp_configured(self, configure_fn: Callable[[MCPManager], None]) -> MCPManager:
-        """Configure the shared ``MCPManager`` once per process singleton (BB-363)."""
+        """Bring the shared ``MCPManager`` up to date with the settings (BB-363)."""
         with self._mcp_lock:
-            if not self._mcp_configured:
-                configure_fn(self.mcp_manager)
-                self._mcp_configured = True
+            configure_fn(self.mcp_manager)
+            self._mcp_configured = True
         mgr: MCPManager = self.mcp_manager
         return mgr
 
@@ -246,6 +248,13 @@ class ProcessSharedServices:
             # Return the most recently created instance (last insertion in dict order,
             # Python 3.7+ guaranteed).
             return next(reversed(_INSTANCES.values()))
+
+    @classmethod
+    def routing_version(cls) -> int:
+        """Return the version of the newest routing that a save published, or 0."""
+        shared = cls.instance()
+        store = getattr(shared, "routing_store", None)
+        return store.version if store is not None else 0
 
     @classmethod
     def get_or_create(
@@ -306,6 +315,8 @@ class ProcessSharedServices:
                     )
 
             new_instance = cls._init(config, brain_dir, fingerprint=fp)
+            former = next(reversed(_INSTANCES.values()), None)
+            new_instance.routing_store = former.routing_store if former else RoutingConfigStore()
             _INSTANCES[fp] = new_instance
 
         return new_instance
@@ -387,22 +398,12 @@ class ProcessSharedServices:
         from hachi.core.config import MemorySettings, get_hachi_paths
         from hachi.core.mcp import MCPManager
         from hachi.core.memory import resolve_provider
-        from hachi.og_engine.engine import SkillEngine
+        from hachi.gateway.skill_library import load_skill_library
 
         paths = get_hachi_paths()
 
         # --- SkillEngine (shared read-mostly index) ---
-        skill_engine = SkillEngine(agent_role="orchestrator")
-        default_skills_dir = Path(__file__).parent.parent / "default_skills"
-        try:
-            skill_engine.load_directory(paths.skills_dir)
-        except OSError:
-            logger.warning("ProcessSharedServices: workspace skill indexing failed", exc_info=True)
-        try:
-            if default_skills_dir.exists():
-                skill_engine.load_defaults(default_skills_dir, overrides_dir=paths.skills_dir)
-        except OSError:
-            logger.warning("ProcessSharedServices: default-skills indexing failed", exc_info=True)
+        skill_engine = load_skill_library(paths.skills_dir)
 
         # --- MCPManager (shared MCP subprocess pool) ---
         mcp_manager = MCPManager()
@@ -517,13 +518,18 @@ def open_run_state_store() -> AbstractContextManager[RunStateStore]:
 
 def shutdown_session_resources(
     session: object, *, emit_mcp_shutdown: Callable[[int], None]
-) -> None:
-    """Close session-owned SessionStore, JobQueue, and MCPManager (skipping shared ones)."""
+) -> bool:
+    """Close session-owned SessionStore, JobQueue, and MCPManager (skipping shared ones).
+
+    Returns:
+        Whether the conversation has ended, and no other agent carries it on.
+    """
+    has_ended = True
     session_store = getattr(session, "_session_store", None)
     session_id = getattr(session, "_session_id", None)
     if session_store is not None and session_id:
         try:
-            session_store.end_session(session_id)
+            has_ended = session_store.end_session(session_id, getattr(session, "_run", None))
             if getattr(session, "_owns_session_store", True):
                 session_store.shutdown()
         except (sqlite3.Error, OSError, RuntimeError):
@@ -539,8 +545,10 @@ def shutdown_session_resources(
     if getattr(session, "_owns_mcp_manager", True):
         mcp = getattr(session, "mcp_manager", None)
         if mcp is not None:
-            emit_mcp_shutdown(int(getattr(mcp, "server_count", 0)))
+            if has_ended:
+                emit_mcp_shutdown(int(getattr(mcp, "server_count", 0)))
             mcp.shutdown()
+    return has_ended
 
 
 def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:
@@ -559,6 +567,9 @@ def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:
         _close_optional(getattr(inst, "mcp_manager", None), "shutdown", "mcp_manager")
         if hasattr(inst, "_mcp_configured"):
             inst._mcp_configured = False
+        definitions = getattr(inst, "mcp_definitions", None)
+        if isinstance(definitions, dict):
+            definitions.clear()
 
 
 def resolve_wake_job_queue(control_plane: GatewayControlPlane | None = None) -> JobQueue | None:

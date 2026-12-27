@@ -1,8 +1,8 @@
-"""Lets Stop end a model call that waits for its server.
+"""Lets a Stop, or the end of the turn's time, end a model call that waits for its server.
 
 A read from the network can wait for minutes, and closing its connection from another
 thread isn't safe: httpcore takes no lock when it closes one. So the thread that reads
-waits in short steps, and looks for a Stop between them (BB-375).
+waits in short steps, and looks for a Stop and at the clock between them (BB-375, BB-546).
 
 Connecting isn't covered. It has its own limit of 10 seconds.
 """
@@ -28,29 +28,46 @@ if TYPE_CHECKING:
 _STEP_SECONDS = 0.25
 
 _stops: ContextVar[tuple[threading.Event, ...]] = ContextVar("hachi.model_call_stops", default=())
+_ends_at: ContextVar[float] = ContextVar("hachi.model_calls_end_at", default=math.inf)
 
 
 class ModelCallStoppedError(ProviderReplyError, anthropic.AnthropicError):
-    """A person stopped the turn during a model call.
+    """A person stopped the turn during a model call, or its time was up.
 
     It is an ``AnthropicError`` so that the Anthropic SDK passes it on without a retry.
     """
 
-    def __init__(self) -> None:
-        super().__init__("The model call was stopped.")
+    def __init__(self, detail: str = "The model call was stopped.") -> None:
+        super().__init__(detail)
 
 
 @contextmanager
-def stoppable_by(stop: threading.Event | None) -> Iterator[None]:
-    """End the model calls made inside this block once *stop* is set.
+def stoppable_by(*stops: threading.Event | None, ends_at: float | None = None) -> Iterator[None]:
+    """End the model calls made inside this block once one of *stops* is set, or at *ends_at*.
 
-    A block inside another one, such as a sub-agent's turn, ends for either event.
+    A block inside another one, such as a sub-agent's turn, ends for either reason.
+
+    Args:
+        stops: Each one is set when a person stops the turn, or ends its session.
+        ends_at: When the turn's time is up, on the monotonic clock.
     """
-    token = _stops.set((*_stops.get(), stop) if stop is not None else _stops.get())
+    token = _stops.set((*_stops.get(), *(stop for stop in stops if stop is not None)))
+    time_token = _ends_at.set(min(_ends_at.get(), math.inf if ends_at is None else ends_at))
     try:
         yield
     finally:
+        _ends_at.reset(time_token)
         _stops.reset(token)
+
+
+def current_stops() -> tuple[threading.Event, ...]:
+    """Return what can stop the turn that this thread works for, to pass it to another thread."""
+    return _stops.get()
+
+
+def stop_requested() -> bool:
+    """Return whether a person stopped the turn that this thread works for."""
+    return any(stop.is_set() for stop in _stops.get())
 
 
 def pause(seconds: float) -> None:
@@ -80,7 +97,7 @@ def make_stoppable(client: httpx.Client) -> None:
 
 
 def _raise_if_stopped() -> None:
-    if any(stop.is_set() for stop in _stops.get()):
+    if stop_requested() or time.monotonic() >= _ends_at.get():
         raise ModelCallStoppedError
 
 
@@ -128,10 +145,14 @@ class StoppableStream:
     def write(self, buffer: bytes, timeout: float | None = None) -> None:
         """Write *buffer*, unless a Stop came first.
 
+        httpcore ends a request with an empty write. The request is out by then, so a Stop
+        no longer holds that one back, and the call counts as sent (BB-556).
+
         Raises:
             ModelCallStoppedError: A Stop came first.
         """
-        _raise_if_stopped()
+        if buffer:
+            _raise_if_stopped()
         self._stream.write(buffer, timeout)
 
     def start_tls(self, *args: object, **kwargs: object) -> StoppableStream:
