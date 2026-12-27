@@ -21,7 +21,6 @@ class InboundMessage:
     sender_id: str  # stable per-user/chat id within the channel
     text: str
     sender_name: str = ""
-    message_id: str = ""
 
 
 @dataclass(slots=True)

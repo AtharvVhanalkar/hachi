@@ -132,11 +132,17 @@ def backup(
         show_default=False,
     ),
 ) -> None:
-    """Create a timestamped backup of session history and long-term memory.
+    """Create a timestamped backup of session history, durable stores, memory, and config.
 
-    Backs up (1) the sessions SQLite database via an online hot-backup, (2) the
-    memory files and the memory records, and (3) the config-dir files
-    ``settings.toml`` and ``device-permissions.og`` (non-secret config only).
+    Backs up (1) ``sessions.db`` plus ``runs.db``, ``jobs.db``, and ``files.db``
+    via SQLite's online hot-backup API, (2) the memory files and memory records,
+    (3) ``blobs/``, ``skills/``, ``schedules.json``, and ``brain.og``, and
+    (4) non-secret config files (``settings.toml`` and ``device-permissions.og``).
+
+    Each SQLite database is snapshotted consistently on its own, and ``blobs/``
+    and ``skills/`` are copied live afterward. Stop the gateway before running
+    ``hachi backup`` if you need a single cross-store consistent snapshot across
+    databases and file folders.
 
     Secrets (.env files) are intentionally excluded because they contain credentials
     that should be managed through your secret manager, not copied into backup dirs.

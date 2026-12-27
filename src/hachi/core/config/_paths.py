@@ -112,10 +112,33 @@ class HachiPaths:
         """SQLite database for durable run state."""
         return self.data_dir / "runs.db"
 
-    @property
-    def telegram_offset_file(self) -> Path:
-        """Persisted Telegram getUpdates offset file."""
-        return self.state_dir / "telegram_offset.txt"
+    def legacy_jobs_db_candidates(self) -> tuple[Path, ...]:
+        """Return pre-unification ``jobs.db`` locations that differ from ``jobs_db``.
+
+        Before ``jobs.db`` moved onto ``HachiPaths.jobs_db``, ``SQLiteJobQueue``
+        resolved it via ``PlatformDirs("hachi", "opengigantic").user_data_dir``.
+        The global ``PlatformDirs`` candidate is included only when ``state_dir``
+        matches the real OS default, so tests using temporary directories never
+        touch the host user's files.
+        """
+        candidates: list[Path] = []
+        data_candidate = self.data_dir / "jobs.db"
+        if data_candidate != self.jobs_db:
+            candidates.append(data_candidate)
+
+        default_state = Path(
+            PlatformDirs(appname=APP_NAME, appauthor=False, ensure_exists=False).user_state_path
+        )
+        if self.state_dir == default_state:
+            legacy_dirs = PlatformDirs(
+                appname=APP_NAME,
+                appauthor="opengigantic",
+                ensure_exists=False,
+            )
+            legacy_candidate = Path(legacy_dirs.user_data_path) / "jobs.db"
+            if legacy_candidate != self.jobs_db and legacy_candidate not in candidates:
+                candidates.append(legacy_candidate)
+        return tuple(candidates)
 
     def journal_shard_path(self, device_id: str | None = None) -> Path:
         """Per-device journal file path for conflict-free git sync.

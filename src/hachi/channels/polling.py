@@ -53,9 +53,6 @@ def run_polling(
                     adapter.send(router.dispatch(inbound))
                 except Exception as err:  # noqa: BLE001 - one failed reply must not stop the bot
                     on_error("dispatch", err)
-            commit = getattr(adapter, "commit_offset", None)
-            if callable(commit):
-                commit()
         except Exception as err:  # noqa: BLE001 - a failed poll is retried after the interval
             on_error("poll", err)
         sleep(interval)

@@ -42,13 +42,8 @@ class ChannelSpec:
 
 def _telegram(token: str) -> ChannelAdapter:
     from hachi.channels.telegram import TelegramAdapter
-    from hachi.core.config import get_hachi_paths
 
-    return TelegramAdapter(
-        token,
-        offset_path=get_hachi_paths().telegram_offset_file,
-        defer_commit=True,
-    )
+    return TelegramAdapter(token)
 
 
 def _whatsapp() -> ChannelAdapter:

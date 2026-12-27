@@ -3806,13 +3806,6 @@ for (const logo of logos) {
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
 
-### BB-372: Channels dropped or duplicated messages and blocked concurrent boots, while backup and SQLite stores lacked WAL and full coverage
-
-- Symptom: `WhatsAppWebhookServer` ran synchronous LLM turns inside a single-threaded `HTTPServer` without message-ID deduplication (inviting Meta/Twilio 5 s retry replays), `TelegramAdapter` kept `_offset` in memory only and advanced it before dispatch, `GatewaySessionRunner` held its global lock across `boot_agent()` while failing to serialize concurrent turns per sender, `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), `memory_index.db` and `memory_records.db` omitted WAL and `busy_timeout`, and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Root cause: `WhatsAppWebhookServer` subclassed `http.server.HTTPServer` with inline dispatch and no ID cache, `TelegramAdapter` had no offset persistence or post-dispatch commit hook, `GatewaySessionRunner` used one coarse lock around `_boot()`, `jobs/queue/_sqlite.py` and `cli/commands/jobs.py` bypassed `get_hachi_paths()`, `MemoryIndex`/`MemoryRecords` omitted WAL pragmas, and `cli/commands/backup.py` backed up only sessions, memory, and two config files.
-- Fix: added `InboundMessage.message_id` in `src/hachi/channels/base.py`; upgraded `WhatsAppWebhookServer` in `src/hachi/channels/whatsapp.py` to `ThreadingHTTPServer` with `_MessageDeduplicator` and opt-in `async_dispatch` (enabled in `src/hachi/cli/commands/channel.py`); added atomic offset persistence and `commit_offset()` in `src/hachi/channels/telegram.py`, `src/hachi/channels/polling.py`, and `src/hachi/channels/registry.py`; switched `GatewaySessionRunner` in `src/hachi/channels/runner.py` to per-session locks booted outside the global map lock; added `jobs_db`, `runs_db`, and `telegram_offset_file` to `HachiPaths` in `src/hachi/core/config/_paths.py` and unified `jobs.db` resolution in `src/hachi/jobs/queue/_sqlite.py` and `src/hachi/cli/commands/jobs.py`; enabled WAL and `busy_timeout=5000` in `src/hachi/core/memory/_index.py` and `src/hachi/core/memory/_records.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Avoid: never run slow channel turns on a single-threaded webhook handler without message-ID deduplication, never hold a global map lock across `boot_agent()`, always persist Telegram offsets after dispatch, resolve every SQLite DB path via `get_hachi_paths()`, configure WAL plus `busy_timeout` on every SQLite store, and keep `hachi backup`/`restore` aligned with all durable stores.
-- Locked by: `tests/test_channels_reliability_and_sqlite_backup.py`.
 ### BB-369: The CLI saved one-shot schedules that were already due
 
 - Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
@@ -3838,6 +3831,14 @@ for (const logo of logos) {
 - Fix: resolved `resume_id` before branching on `repl`, added `resume_session_id: str | None = None` to `_run_repl`, and passed `resume_session_id=resume_id` through to `boot_agent`.
 - Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
 - Locked by: `tests/unit/cli/test_repl_resume.py`.
+
+### BB-372: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
+
+- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Root cause: `src/hachi/jobs/queue/_sqlite.py` and `src/hachi/cli/commands/jobs.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
+- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py` and `src/hachi/cli/commands/jobs.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
+- Locked by: `tests/test_channels_reliability_and_sqlite_backup.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
