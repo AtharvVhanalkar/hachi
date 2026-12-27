@@ -4746,7 +4746,7 @@ The agent pays far more attention to a comment beside the function than to a doc
   Check the shape of everything that a model returns, item by item.
 - Locked by: `tests/integration/test_failed_fact_jobs.py` and `tests/unit/core/test_memory_fact_extraction.py`.
 
-### BB-1449: Skill packs could not be installed from a GitHub repository
+### BB-1451: Skill packs could not be installed from a GitHub repository
 
 - Symptom: `hachi skill pack install user/repo` failed with a 302 error, and so did a github.com link to an archive.
   A tag such as `user/repo@v1.2.0` was also looked up as a branch.

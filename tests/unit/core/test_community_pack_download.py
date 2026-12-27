@@ -72,7 +72,7 @@ def _network(monkeypatch: pytest.MonkeyPatch) -> None:
     ],
 )
 def test_a_github_pack_installs(tmp_path: Path, spec: str) -> None:
-    """BB-1449: the download follows no redirect, so it has to ask the host that serves the file."""
+    """BB-1451: the download follows no redirect, so it has to ask the host that serves the file."""
     pack = install_pack(spec, tmp_path)
 
     assert pack.file_count == 1
