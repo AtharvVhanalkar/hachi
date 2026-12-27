@@ -4597,6 +4597,15 @@ for (const logo of logos) {
   Try several wordings on recorded requests and count the outcomes, because one good run proves little.
 - Locked by: `tests/unit/core/memory/test_history_window.py`, `tests/unit/core/agent/test_long_turns.py`.
 
+### BB-1448: Search returned duplicate skill names that peek and load rejected
+
+- Symptom: Two files defined the same skill name and both search hits led to a missing skill error.
+- Root cause: Search dropped the file stem that the resolver needs to distinguish the two skills.
+- Fix: Search returns `stem:name` for ambiguous hits, and peek and load suggest only visible matches.
+- Avoid: Return qualified IDs for ambiguous names and suggest only visible skills.
+- Locked by: `tests/unit/og_engine/test_engine_passes.py::test_duplicate_skill_names_round_trip`.
+
+<!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
 -->
