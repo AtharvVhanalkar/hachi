@@ -17,11 +17,12 @@ Design notes for this repo:
   (see .claude/hooks/auto_format.py).
 - `mypy` runs the scoped strict gate (mypy-strict-gate.ini), not the full tree.
   The full tree has known existing errors and is advisory in CI.
-- pytest runs the full suite (the contract, CLAUDE.md Rule 2) with the coverage floor,
-  sequentially and deliberately without `-n auto`. Parallel workers starve the
-  wall-clock timing tests
-  (e.g. `test_two_sessions_run_concurrently`, the notifier non-blocking test) and make the
-  gate flaky, so tests run one at a time.
+- pytest runs the full suite (the contract, CLAUDE.md Rule 2) with the coverage floor
+  and bounded xdist parallelism (`-n auto --maxprocesses=6`, paired with
+  `--dist=loadfile` in `pyproject.toml`). Unbounded `-n auto` oversubscribes
+  hyperthreaded or many-core hosts and starves subprocess/timing tests; capping at 6
+  workers cuts full-suite runtime ~3.7x while preserving headroom and staying 1:1 on
+  4-vCPU CI runners (BB-368).
 """
 
 from __future__ import annotations
@@ -138,6 +139,10 @@ STEPS: list[Step] = [
         blocking=False,
     ),
     Step("prose (style guide)", [["uv", "run", "python", "scripts/check_prose.py", "--stats"]]),
+    # One entry per number. `.gitattributes` merges docs/bug-bank.md with `merge=union`, so two
+    # pull requests that add an entry at the same time both survive without a conflict, and a
+    # union merge can drop a line from an entry without a word (issue #991). This names both.
+    Step("bug bank (docs)", [["uv", "run", "python", "scripts/check_bug_bank.py"]]),
     Step("eval regression", [["uv", "run", "hachi", "eval", "run"]]),
     # CI parity. CI had a blocking `benchmark` job (removed on 2026-11-23; see the note
     # in .github/workflows/ci.yml) that was missing from this gate, so `preflight.py`
@@ -196,9 +201,13 @@ STEPS: list[Step] = [
         needs_frontend=True,
     ),
     # Slow steps, skipped by --quick.
-    # Blocking, with the coverage floor, to match the CI `test` job (BB-99: this gate
-    # and CI move together).
-    Step("pytest (full suite)", [["uv", "run", "pytest", "-q", "--cov"]], in_quick=False),
+    # Blocking, with the coverage floor and bounded xdist workers, to match the CI
+    # `test` job (BB-99: this gate and CI move together; BB-368).
+    Step(
+        "pytest (full suite)",
+        [["uv", "run", "pytest", "-q", "-n", "auto", "--maxprocesses=6", "--cov"]],
+        in_quick=False,
+    ),
     Step(
         "frontend build",
         [["npm", "run", "--prefix", "frontend", "build"]],

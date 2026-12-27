@@ -95,7 +95,7 @@ def _write_rules(tier: str, **values: str) -> str:
 
 
 class TestTheUsersRulesSurvive:
-    """BB-371: choosing a tier replaced the whole file."""
+    """BB-1412: choosing a tier replaced the whole file."""
 
     @every_way
     @pytest.mark.parametrize(

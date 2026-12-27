@@ -35,6 +35,7 @@ import httpx
 
 from hachi.core.config import read_env
 from hachi.core.llm import Message
+from hachi.core.memory._rewind import HistoryRewindMixin
 
 if TYPE_CHECKING:
     from hachi.core.memory._conversation import IterationState
@@ -207,6 +208,11 @@ def extract_facts(
         ``"extracted_typed:2"`` or ``"skipped:no_writer"``.
     """
     from hachi.core.llm import Message as _LLMMessage
+    from hachi.core.llm import UnconfiguredLLMClient as _UnconfiguredLLMClient
+
+    if llm_client is None or isinstance(llm_client, _UnconfiguredLLMClient):
+        logger.debug("extract_facts: no configured llm_client; skipping")
+        return "skipped:no_api_key"
 
     if not text or len(text.strip()) < 10:
         return "skipped:too_short"
@@ -398,7 +404,7 @@ class TaskRecord:
         return f"[{self.skill_name}] {self.user_query} → {self.summary}"
 
 
-class MemoryManager:
+class MemoryManager(HistoryRewindMixin):
     """Production-grade session memory for the Hachi agent.
 
     Responsibilities:
@@ -459,7 +465,7 @@ class MemoryManager:
         self.job_queue = job_queue
         self.strict_errors: bool = True
         self._memory_writer: Any = None  # MemoryWriter; set by orchestrator for M1 write path
-        # The provider this conversation uses, so its text goes to no other one (BB-350).
+        # The provider this conversation uses, so its text goes to no other one (BB-1420).
         self.provider_id: str = ""
         # Optional shared LLM client.  When set, _resolve_llm_client() returns it
         # instead of constructing a new instance via get_llm_client().

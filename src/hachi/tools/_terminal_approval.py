@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from hachi.core.security import InteractivePermissionGate, PermissionResult
-from hachi.tools._terminal_path_guard import check_terminal_paths
+from hachi.tools._terminal_path_guard import check_shell_script, check_terminal_paths
 from hachi.tools._terminal_workspace_guard import (
     WorkspaceGate,
     check_workspace,
@@ -108,5 +108,7 @@ def shell_script_denial(gate: TerminalGate, shell: str, script: str, cwd: str) -
         cwd: The folder the script runs in.
     """
     if not isinstance(gate, InteractivePermissionGate):
-        return _denial(gate.check_command(shell))
-    return _denial(gate.check_command(f"{shell}\n{script}", cwd))
+        return _denial(gate.check_command(shell)) or check_shell_script(gate, script, cwd)
+    return _denial(
+        gate.check_command(f"{shell}\n{script}", cwd)
+    ) or check_shell_script(gate, script, cwd)

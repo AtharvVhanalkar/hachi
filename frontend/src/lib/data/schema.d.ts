@@ -1735,7 +1735,7 @@ export interface paths {
         };
         /**
          * List all file attachments
-         * @description Return all stored file metadata records, newest first.
+         * @description Return stored file metadata records accessible to the caller, newest first.
          */
         get: operations["list_files_files_get"];
         put?: never;
@@ -2090,6 +2090,8 @@ export interface components {
             rating?: string | null;
             /** Notes */
             notes?: string | null;
+            /** Rewound At */
+            rewound_at?: string | null;
         };
         /**
          * LimitsRequest
@@ -2385,6 +2387,8 @@ export interface components {
             attachment_ids: string[];
             /** Idempotency Key */
             idempotency_key?: string | null;
+            /** Rewind To Turn Id */
+            rewind_to_turn_id?: string | null;
         };
         /**
          * SessionMessageResponse
@@ -2395,6 +2399,8 @@ export interface components {
             response: string;
             /** Session Id */
             session_id?: string | null;
+            /** Turn Id */
+            turn_id?: string | null;
         };
         /**
          * SetupApplyRequest
@@ -2413,6 +2419,22 @@ export interface components {
         SkillAddRequest: {
             /** Kennel Id */
             kennel_id: string;
+        };
+        /**
+         * StatusResponse
+         * @description Service descriptor returned by ``GET /status``.
+         */
+        StatusResponse: {
+            /** Service */
+            service: string;
+            /** Version */
+            version: string;
+            /** Health */
+            health: string;
+            /** Readiness */
+            readiness: string;
+            /** Docs */
+            docs: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -2733,7 +2755,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["StatusResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
