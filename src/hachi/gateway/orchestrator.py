@@ -45,6 +45,7 @@ from hachi.core.config import (
     get_hachi_paths,
     permissions_in_force,
     resolve_enforced_caps,
+    write_missing_permissions,
 )
 from hachi.core.events import (
     BOOT_COMPLETE,
@@ -1297,9 +1298,7 @@ class AgentSession(TurnRewindMixin):
     # Chat Entry Point
     # ==========================================
 
-    def chat(
-        self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None
-    ) -> str:
+    def chat(self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None) -> str:
         """Send a message to the agent and trigger the autonomous loop.
 
         Architecture:
@@ -2500,8 +2499,6 @@ def boot_agent(
     # 0. Inspect pre-boot settings.toml / device-permissions.og before ensure_workspace()
     # writes default settings.toml so an existing .og file is never silently escalated.
     permissions_file = get_workspace_dir() / "device-permissions.og"
-    from hachi.core.config._permission_tier import write_missing_permissions
-
     write_missing_permissions(permissions_file)
     permissions = permissions_in_force(permissions_file)
     gate = permissions.gate
