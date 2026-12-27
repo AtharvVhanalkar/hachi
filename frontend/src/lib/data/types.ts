@@ -362,6 +362,8 @@ export interface RunPackMember {
 // ----- in-context leash -----
 export interface InContextLeash {
   msgId: number;
+  /** The approval to answer. Absent in mock mode. */
+  approvalId?: number;
   request: string;
   action: string;
   why: string;

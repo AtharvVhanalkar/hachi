@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         SecretStoreTimeoutError,
         set_secret_with_timeout,
     )
+    from hachi.core.security._command_policy import refuse_command, refuse_launch, split_command
     from hachi.core.security._credential_vault import CredentialVault
     from hachi.core.security._dotenv_store import remove_dotenv_value, write_dotenv_value
     from hachi.core.security._memory_guard import scan
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
         PermissionDecision,
         PermissionGate,
         PermissionRequest,
+        PermissionResult,
         generate_permissions_og,
         permissions_hint,
     )
@@ -70,6 +72,14 @@ if TYPE_CHECKING:
         create_default_secret_store,
         read_secret_store_backend,
     )
+    from hachi.core.security._turn_approvals import (
+        APPROVAL_TIMEOUT_SECONDS,
+        TurnApprovals,
+        build_session_permissions,
+        person_attached,
+        tool_approvals,
+        turn_approvals,
+    )
     from hachi.core.security._untrusted_content import guard_untrusted
 
 _EXPORTS = {
@@ -83,6 +93,9 @@ _EXPORTS = {
     "SECRET_STORE_TIMEOUT_S": "_bounded_store",
     "SecretStoreTimeoutError": "_bounded_store",
     "set_secret_with_timeout": "_bounded_store",
+    "refuse_command": "_command_policy",
+    "refuse_launch": "_command_policy",
+    "split_command": "_command_policy",
     "CredentialVault": "_credential_vault",
     "remove_dotenv_value": "_dotenv_store",
     "write_dotenv_value": "_dotenv_store",
@@ -97,6 +110,7 @@ _EXPORTS = {
     "PermissionDecision": "_permissions",
     "PermissionGate": "_permissions",
     "PermissionRequest": "_permissions",
+    "PermissionResult": "_permissions",
     "generate_permissions_og": "_permissions",
     "permissions_hint": "_permissions",
     "AskBeforePolicy": "_policy_wiring",
@@ -125,11 +139,18 @@ _EXPORTS = {
     "SecretStore": "_secret_store",
     "create_default_secret_store": "_secret_store",
     "read_secret_store_backend": "_secret_store",
+    "APPROVAL_TIMEOUT_SECONDS": "_turn_approvals",
+    "TurnApprovals": "_turn_approvals",
+    "build_session_permissions": "_turn_approvals",
+    "person_attached": "_turn_approvals",
+    "tool_approvals": "_turn_approvals",
+    "turn_approvals": "_turn_approvals",
     "guard_untrusted": "_untrusted_content",
 }
 
 __all__ = [
     "ALLOWLIST_FILENAME",
+    "APPROVAL_TIMEOUT_SECONDS",
     "SECRET_STORE_TIMEOUT_S",
     "ActionApprover",
     "ArchiveSecurityError",
@@ -141,6 +162,7 @@ __all__ = [
     "PermissionDecision",
     "PermissionGate",
     "PermissionRequest",
+    "PermissionResult",
     "PolicyApprover",
     "RateLimiter",
     "RegistryApprover",
@@ -148,8 +170,10 @@ __all__ = [
     "SecretStore",
     "SecretStoreTimeoutError",
     "TreeScanError",
+    "TurnApprovals",
     "ValidationResult",
     "build_action_approver",
+    "build_session_permissions",
     "check_tool_ask_before",
     "confirm_spend_over_threshold",
     "container_backend_available",
@@ -163,6 +187,7 @@ __all__ = [
     "load_allowlist",
     "outbound_redaction_disabled",
     "permissions_hint",
+    "person_attached",
     "pin_url_candidates",
     "pin_url_to_resolved_ip",
     "read_explicit_settings_tier",
@@ -171,6 +196,8 @@ __all__ = [
     "redact_outbound",
     "redact_secrets",
     "redact_structure",
+    "refuse_command",
+    "refuse_launch",
     "remove_dotenv_value",
     "run_contained",
     "safe_extract",
@@ -179,7 +206,10 @@ __all__ = [
     "scan_tree",
     "secret_fingerprint",
     "set_secret_with_timeout",
+    "split_command",
     "sync_permissions_og_tier",
+    "tool_approvals",
+    "turn_approvals",
     "validate_outbound_url",
     "write_dotenv_value",
 ]

@@ -11,7 +11,9 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, params
 from fastapi.responses import StreamingResponse
 
+from hachi.core.security import person_attached
 from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
+from hachi.gateway._startup import resolve_thread_limiter
 from hachi.gateway.control_plane import GatewayControlPlane
 from hachi.gateway.schemas.sessions import (
     AlwaysAllowRequest,
@@ -187,13 +189,25 @@ def _add_message_routes(
 ) -> None:
     """Add the route that sends a message, or answers a slash command, in a session."""
     inflight_gate = InFlightIdempotencyGate()
+    # A turn holds its thread while it waits for a person to answer an approval request.
+    # Turns get threads of their own, so the routes that deliver the answer keep theirs.
+    turn_threads = anyio.CapacityLimiter(resolve_thread_limiter())
 
     @sessions.post(
         "/{session_id}/messages",
         response_model=SessionMessageResponse,
         response_model_exclude_none=True,
     )
-    def post_message(session_id: str, payload: SessionMessageRequest, request: Request) -> Any:
+    async def post_message(
+        session_id: str, payload: SessionMessageRequest, request: Request
+    ) -> Any:
+        return await anyio.to_thread.run_sync(
+            _run_turn, session_id, payload, request, limiter=turn_threads
+        )
+
+    def _run_turn(
+        session_id: str, payload: SessionMessageRequest, request: Request
+    ) -> dict[str, Any]:
         caller_hash = _require_auth(request)
         _check_session_ownership(session_id, caller_hash)
         idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
@@ -209,7 +223,10 @@ def _add_message_routes(
                 caller_hash=caller_hash,
             )
             turn = TurnRequest(turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id)
-            result = control_plane.send_message(session_id=session_id, prompt=augmented, turn=turn)
+            with person_attached():
+                result = control_plane.send_message(
+                    session_id=session_id, prompt=augmented, turn=turn
+                )
             result["turn_id"] = turn.turn_id
             return result
 

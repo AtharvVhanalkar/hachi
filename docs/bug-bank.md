@@ -3565,7 +3565,6 @@ for (const logo of logos) {
 - Fix: `EmbeddingModelNotDownloadedError` is caught separately and logs one concise warning with the opt-in command, without a traceback, then uses keyword search for the provider's lifetime.
 - Avoid: Do not log a traceback for an expected state the user can resolve.
 - Locked by: `tests/unit/core/test_memory_provider.py::test_a_missing_model_warns_once_without_a_traceback`.
-
 ### BB-340: Built-in provider kinds ignored their conventional API key env var when `api_key_env` was unset
 
 - Symptom: Setting `[provider] kind = "openrouter"` (or `groq`, `together`, `deepseek`) without `api_key_env` or `api_key_ref` built the LLM client with `api_key=None` even when `OPENROUTER_API_KEY` was exported or saved in the keyring, causing 401 errors while Settings "Test connection" reported OK.
@@ -3888,6 +3887,33 @@ for (const logo of logos) {
 - Avoid: Never give a setting that protects the user a made-up default for display.
   Keep "not set" and "not loaded" apart, and send only the fields the user edited.
 - Locked by: `spend-caps.test.tsx` in `frontend/tests`, `tests/unit/tui/cockpit/test_spend_cap_display.py`.
+### BB-1404: The guided tier ran arbitrary code through allowlisted commands
+
+- Symptom: In the default `guided` tier, an agent wrote a `package.json` in an allowed folder, ran `npm run <script>`, and read a file in `~/.ssh`.
+  `npx`, `pip download`, `git grep -O<program>`, and `find -delete` got around the rules the same way, and `git status` ran whatever program the repository's own config named.
+- Root cause: `PermissionGate.check_command` allowed a command by its executable name.
+  It blocked a few known-bad arguments, so every other sub-command, option, prefix of an option, and config file that runs a program was allowed.
+- Fix: `_command_policy.py` allows only the sub-commands and options known to be safe, and refuses a program given by a path that isn't the installed one.
+  `_terminal_workspace_guard.py` checks the repository's config, location, and submodules, and the project's `.npmrc`, before the command runs, and runs Git with hooks, `core.fsmonitor`, and remotes turned off.
+  The gate refuses writes inside `.git`.
+  The checks don't depend on the allowlist, because each user's `device-permissions.og` has its own copy of it.
+- Avoid: Never allow a program by name alone when it can run other programs.
+  List the forms that are safe, and assume the agent wrote every config file the program reads.
+- Locked by: `tests/unit/tools/test_guided_command_execution.py`, `tests/unit/core/security/test_command_policy.py`.
+
+### BB-1405: A guided session refused instead of asking for approval
+
+- Symptom: In the guided tier, the web UI and the terminal UI never showed an approval request.
+  `GET /approvals` was always empty, and every command or path outside the rules was refused.
+- Root cause: `boot_agent` built the asking gate only when it got `on_permission_request`, and the gateway never passed one.
+  The asking gate also asked about every denial and let an approval override it, so turning it on as it was would have opened `~/.ssh` with one click.
+  The terminal UI sent decisions the gateway rejects, and the web chat answered the first waiting request instead of the one it showed.
+- Fix: `build_session_permissions` gives a guided gateway session a gate and an approver that park requests in `PendingApprovalRegistry`.
+  `PermissionResult.final` marks the denials no approval can lift, and `src/hachi/core/security/_blocked_folders.py` finds a blocked folder inside a command that would otherwise ask.
+  Only a turn posted to `/sessions/{id}/messages` can ask, and ending the turn denies what still waits.
+  Those turns run on threads of their own, so the gateway can still take the answer.
+- Avoid: Mark a denial that must hold with `PermissionResult.refused`, and make a turn prove that a person is there before it waits for one.
+- Locked by: `tests/integration/test_gateway_approvals.py`, `tests/unit/core/security/test_permission_approvals.py`, `tests/unit/tools/test_terminal_approvals.py`, `tests/unit/gateway/test_session_stream.py`, `frontend/src/lib/data/domains/chat_approvals.test.ts`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

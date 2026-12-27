@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from hachi.cli.gateway_runtime._ownership import run_with_session_store
 from hachi.core.config import get_hachi_paths
+from hachi.core.security import get_approval_registry
 from hachi.core.sessions import SessionStore
 from hachi.gateway.control_plane import ConnectRequest, GatewayEvent, GatewayProtocolError
 from hachi.gateway.orchestrator import AgentSession, boot_agent
@@ -269,6 +270,7 @@ class _RuntimeBase:
 
         try:
             agent.loop.cancel()
+            get_approval_registry().deny_session(session_id, "the session was closed")
         except Exception:  # Retirement must still be scheduled.
             _logger.warning(
                 "Failed to signal cancellation while closing session %r",
@@ -437,6 +439,7 @@ class _RuntimeBase:
             return {"interrupted": False}
         try:
             agent.loop.cancel()
+            get_approval_registry().deny_session(session_id, "the turn was interrupted")
             return {"interrupted": True}
         except Exception:  # Cancellation failures are reported as a false result.
             _logger.warning(
