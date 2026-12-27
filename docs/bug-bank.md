@@ -11438,6 +11438,15 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Parse an address header before you validate it or send to it, and test with a header that has a name in it.
 - Locked by: `tests/unit/integrations/test_gmail_reply_recipient.py`.
 
+### BB-1450: `github_list_issues` found no issues in a repository that has them
+
+- Symptom: The tool answered "No issues found." or listed fewer issues than asked for, when pull requests were updated more recently.
+- Root cause: GitHub's issue endpoint returns pull requests too.
+  `list_issues` asked for one page of `limit` entries and then removed the pull requests from it.
+- Fix: It reads pages of 100 until it has `limit` issues, up to 1,000 entries, and says so when it stops there.
+- Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
+- Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
