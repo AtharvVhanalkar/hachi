@@ -3,7 +3,7 @@
 Closes debt D6 (600s Anthropic default; no retry/breaker). Design doc 13 §5.
 
 ``ResilientClient`` decorates any ``BaseLLMClient`` with:
-  - per-call timeout (default 60s, down from 600s)
+  - a limit on the wait for a server to start answering (default 60s)
   - bounded exponential-backoff retry for transient errors (429, 5xx, timeout)
   - circuit-breaker with half-open hysteresis so a flapping provider can't
     oscillate the model mid-task (amendment A12)
@@ -25,7 +25,14 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
-from hachi.core.llm import BaseLLMClient, LLMResponse, Message
+from hachi.core.llm import (
+    BaseLLMClient,
+    LLMResponse,
+    Message,
+    ModelCallStoppedError,
+    limit_first_answer,
+    pause,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +87,8 @@ class RetryPolicy(BaseModel):
     Args:
         max_attempts: Total number of attempts (1 = no retry).
         backoff_base_s: Base wait in seconds before the first retry; doubles each attempt.
-        timeout_s: Per-call timeout in seconds.  Default 60s (down from the 600s SDK default).
+        timeout_s: How long to wait for a model's server to start answering, in seconds.
+            Default 60s.
         breaker_threshold: Consecutive failures before the breaker opens.
         breaker_cooldown_s: Seconds the breaker stays open before entering half-open.
     """
@@ -127,7 +135,8 @@ class ProviderHealth:
         recent_error_rate: Fraction of recent calls that failed (0.0–1.0).
         p50_latency_ms: Median latency of successful calls in milliseconds.
         consecutive_failures: Number of failures without a success in between.
-        breaker: Current breaker state.
+        breaker: Breaker state when the snapshot was taken.
+        retry_at: When an open breaker lets a call through again, on the monotonic clock.
     """
 
     provider: str
@@ -136,10 +145,16 @@ class ProviderHealth:
     p50_latency_ms: float = 0.0
     consecutive_failures: int = 0
     breaker: Literal["closed", "open", "half_open"] = "closed"
+    retry_at: float = math.inf
 
     def is_usable(self) -> bool:
-        """Return ``True`` when the provider may be tried."""
-        return self.available and self.breaker != "open"
+        """Return ``True`` when the provider may be tried.
+
+        The router keeps a snapshot until the next call, and no call goes to a provider whose
+        breaker is open. So the snapshot itself knows when the cooldown is over (BB-593).
+        """
+        is_open = self.breaker == "open" and time.monotonic() < self.retry_at
+        return self.available and not is_open
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +212,7 @@ class HealthRecorder:
     def record_failure(self) -> None:
         """Record a failed call and potentially open the circuit breaker."""
         with self._lock:
+            self._end_cooldown()
             self._outcomes.append(False)
             if len(self._outcomes) > self._WINDOW:
                 self._outcomes.pop(0)
@@ -228,14 +244,7 @@ class HealthRecorder:
     def snapshot(self) -> ProviderHealth:
         """Return the current health snapshot (thread-safe)."""
         with self._lock:
-            # Transition open → half-open after cooldown.
-            if (
-                self._breaker == "open"
-                and time.monotonic() - self._breaker_opened_at >= self._policy.breaker_cooldown_s
-            ):
-                self._breaker = "half_open"
-                logger.info("HealthRecorder[%s]: circuit breaker → HALF-OPEN", self._provider)
-
+            self._end_cooldown()
             n = len(self._outcomes)
             error_rate = sum(1 for ok in self._outcomes if not ok) / n if n > 0 else 0.0
             lats = sorted(self._latencies_ms)
@@ -251,7 +260,15 @@ class HealthRecorder:
                 p50_latency_ms=p50,
                 consecutive_failures=self._consecutive_failures,
                 breaker=self._breaker,
+                retry_at=self._breaker_opened_at + self._policy.breaker_cooldown_s,
             )
+
+    def _end_cooldown(self) -> None:
+        """Let one call through again when the breaker has been open for its cooldown."""
+        waited = time.monotonic() - self._breaker_opened_at
+        if self._breaker == "open" and waited >= self._policy.breaker_cooldown_s:
+            self._breaker = "half_open"
+            logger.info("HealthRecorder[%s]: circuit breaker → HALF-OPEN", self._provider)
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +311,8 @@ def resilient_call(
             latency_ms = (time.monotonic() - t0) * 1000
             recorder.record_success(latency_ms)
             return result
+        except ModelCallStoppedError:
+            raise  # A Stop says nothing about the provider's health.
         except Exception as exc:
             last_exc = exc
             recorder.record_failure()
@@ -310,7 +329,7 @@ def resilient_call(
             )
             if on_failover is not None:
                 on_failover(attempt, exc)
-            time.sleep(wait)
+            pause(wait)
 
     if last_exc is not None:
         raise last_exc
@@ -350,6 +369,8 @@ class ResilientClient(BaseLLMClient):
         self._policy = policy
         self._recorder = recorder
         self._fallbacks: list[tuple[BaseLLMClient, HealthRecorder]] = fallbacks or []
+        for client in (inner, *(fallback for fallback, _recorder in self._fallbacks)):
+            limit_first_answer(client, policy.timeout_s)
         # Expose `model` attribute from inner for cost tracking / introspection.
         self.model: str = getattr(inner, "model", "unknown")
         self._active_client: BaseLLMClient = inner
@@ -386,9 +407,12 @@ class ResilientClient(BaseLLMClient):
             fn = fn_builder(client)
             try:
                 response = resilient_call(fn, self._policy, recorder)
+                response.model = str(getattr(client, "model", ""))
                 self._active_client = client
                 self.model = getattr(client, "model", self.model)
                 return response
+            except ModelCallStoppedError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 logger.error(
@@ -507,6 +531,8 @@ class ResilientClient(BaseLLMClient):
             self._active_client = self._inner
             self.model = getattr(self._inner, "model", self.model)
             return response
+        except ModelCallStoppedError:
+            raise
         except Exception as exc:
             self._recorder.record_failure()
             if emitted or not self._fallbacks:
@@ -524,6 +550,13 @@ class ResilientClient(BaseLLMClient):
                 )
             )
 
+    def close(self) -> None:
+        """Close the connections of each client in the chain that holds any."""
+        for client in (self._inner, *(client for client, _recorder in self._fallbacks)):
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
     def list_models(self) -> list[str]:
         """Delegate to the inner client (no retry needed for model listing)."""
         try:
@@ -539,6 +572,20 @@ class ResilientClient(BaseLLMClient):
         need not unwrap the resilience layer and failover updates the answer.
         """
         return bool(getattr(self._active_client, "supports_vision", False))
+
+    @property
+    def max_tokens(self) -> int:
+        """Return the most output tokens one call can use, on the primary or a fallback.
+
+        It is 0 when no client in the chain says how many it may generate.
+        """
+        clients = [self._inner, *(client for client, _recorder in self._fallbacks)]
+        return max(int(getattr(client, "max_tokens", 0) or 0) for client in clients)
+
+    @property
+    def base_url(self) -> str:
+        """Return the primary client's server address, or an empty string if it has none."""
+        return str(getattr(self._inner, "base_url", ""))
 
     @property
     def _health(self) -> ProviderHealth:

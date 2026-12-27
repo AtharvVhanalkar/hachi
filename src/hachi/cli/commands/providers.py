@@ -8,12 +8,15 @@ from typing import TYPE_CHECKING
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
+from hachi.cli.commands._provider_key_names import print_other_keys
 from hachi.core.config import load_effective_config, read_env
 from hachi.core.security import create_default_secret_store
 
 if TYPE_CHECKING:
     from hachi.core.config import ProviderSettings
+    from hachi.core.security import SecretStore
 
 console = Console()
 
@@ -113,13 +116,7 @@ def models(
     current = provider.model
     allowed = list(getattr(provider, "allowed_models", []) or [])
 
-    provider_config = {
-        "kind": provider.kind,
-        "model": provider.model,
-        "api_key_ref": getattr(provider, "api_key_ref", None),
-        "api_key_env": getattr(provider, "api_key_env", None),
-        "base_url": getattr(provider, "base_url", None),
-    }
+    provider_config = provider.model_dump()
     # A missing provider credential makes create_llm_client raise
     # (AnthropicClient.__init__ -> "ANTHROPIC_API_KEY must be provided…").
     # "No API key yet" is the expected first-run state, not an error, so degrade
@@ -203,6 +200,23 @@ def models(
         )
 
 
+def _delete_secret(store: SecretStore, name: str) -> None:
+    """Delete a secret, or say that there is none with this name and exit."""
+    is_recorded = any(row.get("name") == name for row in store.list_metadata())
+    if not is_recorded and store.get(name) is None:
+        console.print(f"[yellow]Not found:[/yellow] {name!r}")
+        raise typer.Exit(1)
+    store.delete(name)
+    console.print(f"Deleted secret metadata and value for: [cyan]{name}[/cyan]")
+
+
+def _refuse_several_actions(*options: object) -> None:
+    """End the command if more than one of its actions was asked for."""
+    if sum(map(bool, options)) > 1:
+        console.print("[red]Use only one of --set, --delete, --list, and --check.[/red]")
+        raise typer.Exit(2)
+
+
 def secrets(
     list_only: bool = typer.Option(False, "--list", help="List stored secret metadata."),
     delete: str | None = typer.Option(None, "--delete", help="Delete a secret by logical name."),
@@ -214,18 +228,18 @@ def secrets(
         help="Store a secret. NAME=VALUE works without a terminal; NAME prompts for the value.",
     ),
 ) -> None:
-    """Inspect or manage secure secrets."""
+    """Inspect or manage secure secrets, with one of the options at a time."""
+    _refuse_several_actions(list_only, delete, check, set_key)
     store = create_default_secret_store()
 
     if check:
         console.print(
-            Panel(json.dumps(store.healthcheck(), indent=2), title="Secret backend health")
+            Panel(Text(json.dumps(store.healthcheck(), indent=2)), title="Secret backend health")
         )
         return
 
     if delete:
-        store.delete(delete)
-        console.print(f"Deleted secret metadata and value for: [cyan]{delete}[/cyan]")
+        _delete_secret(store, delete)
         return
 
     if set_key:
@@ -247,24 +261,21 @@ def secrets(
                 raise typer.Exit(1)
         else:
             if not sys.stdin.isatty():
-                console.print(
-                    "[red]--set needs NAME=VALUE when stdin is not a terminal.[/red]"
-                )
+                console.print("[red]--set needs NAME=VALUE when stdin is not a terminal.[/red]")
                 console.print(f"Run: hachi secrets --set {name}=<your-key>")
                 raise typer.Exit(1)
-            value = typer.prompt(
-                f"Value for '{name}'", hide_input=True, confirmation_prompt=True
-            )
+            value = typer.prompt(f"Value for '{name}'", hide_input=True, confirmation_prompt=True)
             if not value:
                 console.print("[red]No value provided. The secret was not saved.[/red]")
                 raise typer.Exit(1)
         store.set(name, value, metadata={"name": name, "labels": {"source": "cli"}})
         console.print(f"[green]Saved[/green] secret: [cyan]{name}[/cyan]")
+        print_other_keys(console, name)
         return
 
     if list_only:
         rows = store.list_metadata()
-        console.print(Panel(json.dumps(rows, indent=2), title="Secret Metadata"))
+        console.print(Panel(Text(json.dumps(rows, indent=2)), title="Secret Metadata"))
         return
 
     console.print("Use --list, --delete <name>, --set <key>, or --check")

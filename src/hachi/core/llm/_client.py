@@ -7,36 +7,33 @@ model-agnostic, allowing swapping between Anthropic, OpenAI, or local execution
 """
 
 import abc
-import json
 import logging
-import uuid
 from collections.abc import Generator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import anthropic
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
-from hachi.core.config import default_api_key_env_for, read_env
+from hachi.core.config import (
+    DEFAULT_MODEL,
+    default_api_key_env_for,
+    read_env,
+    sendable_key_variable,
+)
 from hachi.core.llm import _message_adapt as _msg_adapt
+from hachi.core.llm import _provider_reply
 from hachi.core.llm import _tool_call_metadata as _tc_meta
+from hachi.core.llm._answer_end import OUT_OF_ROOM
+from hachi.core.llm._answer_wait import CONNECT_SECONDS, AnthropicHttpClient, ModelHttpClient
+from hachi.core.llm._anthropic_access import KeyNames, require_own_key, resolve_anthropic_access
+from hachi.core.llm._provider_rules import choose_model, follow_provider_rules
 from hachi.core.llm._saved_key import read_saved_key
+from hachi.core.llm._tool_call_ids import new_tool_call_id, with_own_ids
 from hachi.core.security import SecretStore
 
 logger = logging.getLogger(__name__)
-
-
-def _synthesize_tool_call_id() -> str:
-    """Generate a unique tool_use id for providers that stream an empty/constant one.
-
-    BB-54: some OpenAI-compatible providers omit the ``id`` field on a
-    tool-call delta (or reuse a constant placeholder). Pairing tool calls by
-    id downstream (``ExecutionLoop``) would then collide: the second call's
-    future/result silently overwrites the first's. A random uuid4-based id
-    guarantees uniqueness within a response.
-    """
-    return f"call_{uuid.uuid4().hex}"
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -121,7 +118,7 @@ class LLMResponse(BaseModel):
     """Standardized response returned by any underlying LLM provider."""
 
     content: str = Field(default="", description="The textual response from the model.")
-    tool_calls: list[ToolCall] = Field(
+    tool_calls: Annotated[list[ToolCall], AfterValidator(with_own_ids)] = Field(
         default_factory=list, description="Any tool calls requested by the model."
     )
     usage: TokenUsage = Field(
@@ -136,6 +133,9 @@ class LLMResponse(BaseModel):
             "clean completion apart from a max_tokens cutoff mid-tool-call (BB-54)."
         ),
     )
+    interruption: str = Field(default="", description="Why the reply broke off, if it did.")
+    refusal: str = Field(default="", description="Why the model declined, if the provider says.")
+    model: str = Field(default="", description="The fallback model that answered, if one did.")
 
 
 class BaseLLMClient(abc.ABC):
@@ -166,6 +166,10 @@ class BaseLLMClient(abc.ABC):
             An LLMResponse containing the text output and any requested tool calls.
         """
         pass
+
+    def context_window(self) -> int | None:
+        """Ask the server how many tokens the model accepts. None when it doesn't say."""
+        return None
 
     def generate_stream(
         self,
@@ -270,14 +274,8 @@ class UnconfiguredLLMClient(BaseLLMClient):
         raise LLMNotConfiguredError(self._message())
 
     def _message(self) -> str:
-        return (
-            "No LLM provider is configured, so Hachi cannot generate a reply.\n"
-            "Fix it with one of:\n"
-            "  hachi quickstart                 # guided setup (writes the config)\n"
-            "  export ANTHROPIC_API_KEY=sk-ant-...   # or the key for your provider\n"
-            "Then restart the session.\n"
-            + (f"Underlying error: {self.reason}" if self.reason else "")
-        )
+        reason = f": {self.reason.rstrip('.')}." if self.reason else "."
+        return f"Hachi can't use a model yet{reason} Run hachi quickstart to set one up."
 
     def list_models(self) -> list[str]:
         """Discovery is impossible without a credential; never raise (base contract)."""
@@ -306,9 +304,10 @@ class AnthropicClient(BaseLLMClient):
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "claude-haiku-4-5",
+        model: str = DEFAULT_MODEL,
         max_tokens: int = 4096,
         timeout: float | None = 60.0,
+        base_url: str | None = None,
     ):
         """Initialize the Anthropic client.
 
@@ -317,13 +316,22 @@ class AnthropicClient(BaseLLMClient):
                 environment variable.
             model: The target Claude model identifier.
             max_tokens: The maximum number of tokens to generate.
-            timeout: Per-request timeout in seconds. Defaults to 60.0 seconds.
+            timeout: Per-request timeout in seconds. None waits 600s, or 60s for a stream to open.
+            base_url: A server other than Anthropic's, which needs its own *api_key*.
         """
+        require_own_key(base_url, api_key)
+        self.base_url = base_url
         self.api_key = api_key or read_env("ANTHROPIC_API_KEY")
         if not self.api_key:
             raise ValueError("ANTHROPIC_API_KEY must be provided or set in the environment.")
 
-        self.client = anthropic.Anthropic(api_key=self.api_key, timeout=timeout)
+        self._http = http = AnthropicHttpClient(timeout)
+        self.client = anthropic.Anthropic(
+            api_key=self.api_key,
+            base_url=base_url,
+            timeout=timeout or http.timeout,
+            http_client=http,
+        )
         self.model = model
         self.max_tokens = max_tokens
 
@@ -417,11 +425,11 @@ class AnthropicClient(BaseLLMClient):
         # BB-113: the SDK parses streamed tool input with jiter partial_mode, so a
         # tool_use cut off by max_tokens looks like a valid (but incomplete) dict.
         # Only the LAST block can be the truncated one; earlier ones are complete.
-        if getattr(msg, "stop_reason", None) == "max_tokens" and tool_calls:
+        if getattr(msg, "stop_reason", None) in OUT_OF_ROOM and tool_calls:
             last_block = msg.content[-1]
             if last_block.type == "tool_use":
                 tool_calls[-1].parse_error = (  # BB-113
-                    "truncated: the response hit the max_tokens output limit before this "
+                    "truncated: the response hit max_tokens or the context limit before this "
                     "tool call's arguments were complete, so it was NOT executed. Retry "
                     "with smaller arguments (e.g. split a large write into several calls)."
                 )
@@ -441,6 +449,7 @@ class AnthropicClient(BaseLLMClient):
             tool_calls=tool_calls,
             usage=usage,
             stop_reason=stop_reason,
+            refusal=_provider_reply.explain_refusal(msg),
         )
 
     def generate(
@@ -472,7 +481,7 @@ class AnthropicClient(BaseLLMClient):
         final_msg: Any = None
         with self.client.messages.stream(**kwargs) as stream:
             yield from stream.text_stream
-            final_msg = stream.get_final_message()
+            final_msg = _provider_reply.read_whole_message(stream, self.client.base_url)
         return self._parse_message(final_msg)
 
     def list_models(self) -> list[str]:
@@ -510,7 +519,7 @@ class OpenAICompatibleClient(BaseLLMClient):
         # return HTTP 400 on unknown request fields; that keeps chat working at the cost of
         # losing usage metrics for that provider.
         self._stream_usage: bool = stream_usage
-        self._http = httpx.Client(timeout=timeout)
+        self._http = ModelHttpClient(httpx.Timeout(timeout, connect=CONNECT_SECONDS), timeout)
 
     def close(self) -> None:
         """Close the underlying HTTP client and release its connections."""
@@ -626,10 +635,10 @@ class OpenAICompatibleClient(BaseLLMClient):
         if adapted_tools:
             payload["tools"] = adapted_tools
             payload["tool_choice"] = "auto"
-        return headers, payload
+        return headers, follow_provider_rules(payload, self.base_url)
 
     @staticmethod
-    def _parse_tool_calls(raw_calls: list[Any]) -> list[ToolCall]:
+    def _parse_tool_calls(raw_calls: list[Any], stop_reason: str | None = None) -> list[ToolCall]:
         """Parse OpenAI-format tool_calls into ``ToolCall`` objects.
 
         BB-54: malformed/truncated argument JSON (e.g. a max_tokens cutoff
@@ -644,22 +653,9 @@ class OpenAICompatibleClient(BaseLLMClient):
         tool_calls: list[ToolCall] = []
         for raw_call in raw_calls or []:
             fn = raw_call.get("function", {})
-            args_str = fn.get("arguments", "{}")
             name = str(fn.get("name", "unknown_tool"))
-            parse_error: str | None = None
-            try:
-                args: dict[str, Any] = json.loads(args_str)
-            except Exception as exc:
-                logger.warning(
-                    "OpenAICompatibleClient: malformed tool-call argument JSON for "
-                    "tool %r (raw=%r): %s",
-                    name,
-                    args_str,
-                    exc,
-                )
-                args = {}
-                parse_error = f"malformed tool-call argument JSON: {exc}"
-            call_id = str(raw_call.get("id") or "") or _synthesize_tool_call_id()
+            args, parse_error = _tc_meta.read_arguments(name, fn.get("arguments"), stop_reason)
+            call_id = str(raw_call.get("id") or "") or new_tool_call_id()
             tool_calls.append(
                 ToolCall(
                     id=call_id,
@@ -704,23 +700,23 @@ class OpenAICompatibleClient(BaseLLMClient):
         response = self._http.post(
             f"{self.base_url}/chat/completions", headers=headers, json=payload
         )
-        response.raise_for_status()
+        if blocked := _provider_reply.read_filter_reason(response):
+            return LLMResponse(stop_reason="content_filter", refusal=blocked)
         data = response.json()
 
         choices = data.get("choices", [])
         if not choices:
+            _provider_reply.raise_reported_failure(data, self.base_url)
             return LLMResponse(content="", tool_calls=[])
 
         message = choices[0].get("message", {})
         content = message.get("content") or ""
-        tool_calls = self._parse_tool_calls(message.get("tool_calls", []))
-        raw_usage = data.get("usage", {}) or {}
-        usage = self._usage_from_openai(raw_usage)
         stop_reason = choices[0].get("finish_reason")
+        tool_calls = self._parse_tool_calls(message.get("tool_calls", []), stop_reason)
         return LLMResponse(
             content=str(content).strip(),
             tool_calls=tool_calls,
-            usage=usage,
+            usage=self._usage_from_openai(data.get("usage", {}) or {}),
             stop_reason=stop_reason,
         )
 
@@ -751,23 +747,14 @@ class OpenAICompatibleClient(BaseLLMClient):
         tc_acc: dict[int, dict[str, Any]] = {}
         final_usage: TokenUsage = TokenUsage()
         final_stop_reason: str | None = None
+        reply = _provider_reply.StreamedReply(self.base_url)
 
         with self._http.stream(
             "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
         ) as resp:
-            resp.read() if resp.is_error else None
-            resp.raise_for_status()
-            for line in resp.iter_lines():
-                if not line or not line.startswith("data: "):
-                    continue
-                data_str = line[6:]
-                if data_str.strip() == "[DONE]":
-                    break
-                try:
-                    data: dict[str, Any] = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-
+            if blocked := _provider_reply.read_filter_reason(resp):
+                return LLMResponse(stop_reason="content_filter", refusal=blocked)
+            for data in reply.read_parts(resp.iter_lines()):
                 # Token usage sometimes arrives in the final chunk
                 if "usage" in data and data["usage"]:
                     final_usage = self._usage_from_openai(data["usage"])
@@ -778,7 +765,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 finish_reason = choices[0].get("finish_reason")
                 if finish_reason:
                     final_stop_reason = finish_reason
-                delta = choices[0].get("delta", {})
+                delta = choices[0].get("delta") or {}
 
                 # Text delta
                 text = delta.get("content")
@@ -799,21 +786,10 @@ class OpenAICompatibleClient(BaseLLMClient):
         tool_calls: list[ToolCall] = []
         for idx in sorted(tc_acc):
             acc = tc_acc[idx]
-            args_str = "".join(acc["args"])
-            parse_error: str | None = None
-            try:
-                args = json.loads(args_str)
-            except json.JSONDecodeError as exc:
-                logger.warning(
-                    "OpenAICompatibleClient: malformed/truncated tool-call argument "
-                    "JSON for tool %r (raw=%r): %s",
-                    acc["name"],
-                    args_str,
-                    exc,
-                )
-                args = {}
-                parse_error = f"malformed/truncated tool-call argument JSON: {exc}"
-            call_id = str(acc["id"] or "") or _synthesize_tool_call_id()
+            args, parse_error = _tc_meta.read_arguments(
+                acc["name"], "".join(acc["args"]), final_stop_reason
+            )
+            call_id = str(acc["id"] or "") or new_tool_call_id()
             tool_calls.append(
                 ToolCall(
                     id=call_id,
@@ -922,7 +898,7 @@ def create_llm_client(
 ) -> BaseLLMClient:
     """Build an LLM client from provider config plus secret references."""
     kind = str(provider_config.get("kind", "anthropic")).lower()
-    model = str(provider_config.get("model", "claude-haiku-4-5"))
+    model = choose_model(kind, provider_config.get("model"))
     api_key_ref = provider_config.get("api_key_ref")
     api_key_env = provider_config.get("api_key_env")
     base_url = provider_config.get("base_url")
@@ -930,8 +906,12 @@ def create_llm_client(
     # local servers that reject unknown fields can set it False in provider config.
     stream_usage: bool = bool(provider_config.get("stream_usage", True))
     extra_headers = provider_config.get("headers")
-    raw_timeout = provider_config.get("timeout")
-    timeout_s: float = float(raw_timeout) if raw_timeout is not None else 60.0
+    timeout_s: float = float(provider_config["timeout"]) if "timeout" in provider_config else 60.0
+
+    if kind == "anthropic":
+        names = KeyNames(api_key_ref, api_key_env)
+        key, server = resolve_anthropic_access(names, base_url, secret_store, _resolve_api_key)
+        return AnthropicClient(key, model, max_tokens, timeout_s, server)
 
     api_key: str | None = None
     if api_key_ref and secret_store is not None:
@@ -944,25 +924,20 @@ def create_llm_client(
         )
         same_server = not effective_base or str(effective_base).rstrip("/") == own_url.rstrip("/")
         # BB-340: built-in kinds fall back to their default env var when unset.
-        effective_env = api_key_env or (
-            default_api_key_env_for(owner) if not api_key_ref and same_server else None
+        effective_env = sendable_key_variable(
+            default_api_key_env_for(owner), api_key_env, api_key_ref, is_own_address=same_server
         )
         api_key = _resolve_api_key(effective_env) or read_saved_key(
             kind, effective_env, secret_store, base_url=effective_base, default_base_url=own_url
         )
-
-    if kind == "anthropic":
-        # Always prefer ANTHROPIC_API_KEY for this kind so a misconfigured
-        # api_key_ref (e.g. the legacy default "OPENAI_API_KEY") doesn't shadow it.
-        env_name = "ANTHROPIC_API_KEY"
-        kind_key = _resolve_api_key(env_name) or read_saved_key(kind, env_name, secret_store)
-        return AnthropicClient(
-            api_key=kind_key or api_key, model=model, max_tokens=max_tokens, timeout=timeout_s
-        )
+        if kind == "gemini" and same_server and not api_key:  # BB-590: only for Google itself.
+            api_key = _resolve_api_key("GEMINI_API_KEY") or _resolve_api_key("GOOGLE_AI_API_KEY")
 
     if kind == "ollama":
+        from hachi.core.llm._ollama import OllamaClient
+
         resolved_base = str(base_url or read_env("OLLAMA_HOST") or "http://127.0.0.1:11434/v1")
-        return _openai_client(
+        return OllamaClient(
             extra_headers,
             base_url=resolved_base,
             model=model,
@@ -974,16 +949,9 @@ def create_llm_client(
 
     if kind == "gemini":
         # Google Gemini: official OpenAI-compatible endpoint (free tier).
-        # Falls back to GEMINI_API_KEY then GOOGLE_AI_API_KEY env vars.
-        if not api_key:
-            api_key = _resolve_api_key("GEMINI_API_KEY") or _resolve_api_key("GOOGLE_AI_API_KEY")
-        resolved_base = str(base_url or _OPENAI_COMPAT_PRESETS["gemini"])
-        # Default model if caller left the generic "claude-haiku-4-5" unchanged.
-        if model == "claude-haiku-4-5":
-            model = "gemini-2.0-flash"
         return _openai_client(
             extra_headers,
-            base_url=resolved_base,
+            base_url=str(base_url or _OPENAI_COMPAT_PRESETS["gemini"]),
             model=model,
             api_key=api_key,
             max_tokens=max_tokens,
@@ -1014,7 +982,7 @@ def create_llm_client(
         )
         return ChatGPTWebClient(  # type: ignore[no-any-return]
             session_token=session_token,
-            model=model if model != "claude-haiku-4-5" else "gpt-4o",
+            model=model,
             max_tokens=max_tokens,
         )
 

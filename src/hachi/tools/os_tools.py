@@ -9,22 +9,67 @@ every call is checked against the user's device-permissions.og before execution.
 If no gate is provided, tools run unrestricted (used only during internal boot operations).
 """
 
+import contextlib
 import os
-import shlex
 import shutil
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from hachi.core.agent import ToolRegistry
-from hachi.core.security import run_contained
+from hachi.core.agent import ToolRegistry, take_time
+from hachi.core.errors import HachiError
+from hachi.core.llm import repair_text
+from hachi.core.security import command_words, run_contained
 from hachi.tools import _terminal_path_guard as _tpg
+from hachi.tools._file_labels import label_terminal_output
+from hachi.tools._file_reading import (
+    READ_FILE_SCHEMA,
+    is_utf_8,
+    read_labeled_file,
+    read_text,
+    take_part,
+)
+from hachi.tools._folder_commands import format_listing, run_native
+from hachi.tools._native_commands import (
+    NativeCommandError,
+    find_mistake,
+    is_native,
+    program_name,
+    resolve_operand,
+)
 
 _HOME_ALIAS_NAMES = {"desktop", "downloads", "documents"}
+_SHOWN_NAME_CHARS = 80
+
+
+class UnusableNameError(HachiError):
+    """No file or folder can have the name that a tool call gives."""
+
+    def __init__(self, name: str, reason: object) -> None:
+        shown = name if len(name) <= _SHOWN_NAME_CHARS else f"{name[:_SHOWN_NAME_CHARS]}..."
+        super().__init__(
+            f"{shown!r} can't be used as a name: {reason}", code="tools.name", http_status=422
+        )
 
 
 def _normalize_user_path(raw_path: str) -> Path:
-    """Resolve paths with friendly aliases like 'Desktop' to user home folders."""
+    """Resolve paths with friendly aliases like 'Desktop' to user home folders.
+
+    Raises:
+        UnusableNameError: If the operating system can't use the path.
+    """
+    try:
+        target = _find_place(raw_path)
+        # Those three are for the caller to find out, after its permission check.
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError, PermissionError):
+            os.lstat(target)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise UnusableNameError(raw_path, exc) from exc
+    return target
+
+
+def _find_place(raw_path: str) -> Path:
     raw = raw_path.strip()
     if not raw:
         return Path(raw_path).resolve()
@@ -46,29 +91,6 @@ def _normalize_user_path(raw_path: str) -> Path:
     return candidate.resolve()
 
 
-def _format_directory_listing(target: Path, max_entries: int = 200) -> str:
-    """Render a small, deterministic directory listing for plain-text tool results."""
-    try:
-        entries = sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
-    except Exception as e:
-        return f"Error listing directory '{target}': {str(e)}"
-
-    lines = [f"Directory listing for '{target}':"]
-    if not entries:
-        lines.append("(empty)")
-        return "\n".join(lines)
-
-    for item in entries[:max_entries]:
-        suffix = "/" if item.is_dir() else ""
-        lines.append(f"- {item.name}{suffix}")
-
-    remaining = len(entries) - max_entries
-    if remaining > 0:
-        lines.append(f"... and {remaining} more entries")
-
-    return "\n".join(lines)
-
-
 # ==========================================
 # Raw Tool Implementations (Ungated)
 # ==========================================
@@ -77,19 +99,18 @@ def _format_directory_listing(target: Path, max_entries: int = 200) -> str:
 # unrestricted access (e.g., reading config files during startup).
 
 
-def _raw_read_file(path: str) -> str:
+def _raw_read_file(path: str, offset: int | None = None, limit: int | None = None) -> str:
     """Read the contents of a local file."""
     try:
         target = _normalize_user_path(path)
         if not target.exists():
             return f"Error: File '{target}' does not exist."
         if target.is_dir():
-            return _format_directory_listing(target)
+            return format_listing(target)
         if not target.is_file():
             return f"Error: '{target}' is not a regular file."
 
-        with open(target, encoding="utf-8") as f:
-            return f.read()
+        return take_part(read_text(target), offset, limit)
     except Exception as e:
         return f"Error reading file: {str(e)}"
 
@@ -98,191 +119,60 @@ def _raw_write_file(path: str, content: str) -> str:
     """Write string content to a local file, creating parent directories if necessary."""
     try:
         target = _normalize_user_path(path)
+        if target.exists() and not target.is_file():
+            return f"Error: '{target}' is not a regular file."
         target.parent.mkdir(parents=True, exist_ok=True)
+        is_converted = target.is_file() and not is_utf_8(target)
 
         with open(target, "w", encoding="utf-8") as f:
             f.write(content)
-        return f"Successfully wrote {len(content)} characters to '{target}'."
+        note = " It had another encoding before, and is saved as UTF-8 now." if is_converted else ""
+        return f"Successfully wrote {len(content)} characters to '{target}'.{note}"
     except Exception as e:
         return f"Error writing file: {str(e)}"
 
 
-def _raw_run_terminal_command(command: str, cwd: str = ".", timeout: int = 120) -> str:
+def _raw_run_terminal_command(
+    command: str, cwd: str = ".", timeout: float = 120, env: Mapping[str, str] | None = None
+) -> str:
     """Execute a single command (argv-style) and return its stdout and stderr."""
     try:
         target_cwd = Path(cwd).resolve()
         if not target_cwd.exists() or not target_cwd.is_dir():
             return f"Error: Working directory '{target_cwd}' is invalid."
 
-        raw = command.strip()
-        if not raw:
-            return "Error: Empty command is not allowed."
-
-        # Hard-block shell chaining/redirection operators since commands run without a shell.
-        # Also block ^ (cmd.exe escape/continuation) and % (variable expansion
-        # in cmd.exe / PowerShell environment-variable injection e.g. %COMSPEC%).
-        blocked_fragments = ("&&", "||", "|", ";", "`", "$(", ">", "<", "^", "%")
-        for fragment in blocked_fragments:
-            if fragment in raw:
-                return (
-                    "Error: Shell operators are not allowed in run_terminal_command. "
-                    "Provide a single executable with arguments only."
-                )
-
-        argv = shlex.split(raw, posix=(os.name != "nt"))
-        if not argv:
-            return "Error: Command parsing produced no executable."
-        if os.name == "nt":
-            argv = [
-                (
-                    token[1:-1]
-                    if len(token) >= 2 and token.startswith('"') and token.endswith('"')
-                    else token
-                )
-                for token in argv
-            ]
-
-        executable = Path(argv[0]).name.lower()
-        # Strip .exe suffix so "mkdir.exe" and "mkdir" both match.
-        executable = executable.removesuffix(".exe")
+        mistake = find_mistake(command)
+        if mistake is not None:
+            return f"Error: {mistake}"
+        argv = command_words(command)
+        executable = program_name(argv[0])
+        if is_native(executable):
+            return run_native(executable, argv[1:], target_cwd)
 
         if executable in {"pwd", "cd"}:
+            if executable == "cd" and resolve_operand("/".join(argv[1:]), target_cwd) != target_cwd:
+                return (
+                    "Error: cd changes nothing, because each command starts in its own folder. "
+                    f"Give the folder as cwd instead: {argv[1]}"
+                )
             return f"--- STDOUT ---\n{target_cwd}\n\nExit Code: 0"
-
-        if executable in {"ls", "dir"}:
-            list_target = target_cwd
-            if len(argv) > 1 and argv[1] not in {".", "./"}:
-                raw_target = Path(argv[1]).expanduser()
-                list_target = (
-                    raw_target if raw_target.is_absolute() else target_cwd / raw_target
-                ).resolve()
-            if not list_target.exists():
-                return f"Error: Path '{list_target}' does not exist."
-            if list_target.is_file():
-                return f"--- STDOUT ---\n{list_target.name}\n\nExit Code: 0"
-            return f"--- STDOUT ---\n{_format_directory_listing(list_target)}\n\nExit Code: 0"
-
-        # --- Shell built-ins that have no standalone executable on Windows ---
-        # Implement them natively so the agent doesn't need run_shell_script for basics.
-
-        if executable in {"mkdir", "md"}:
-            # mkdir [-p] <dir> [<dir> ...]
-            dirs = [a for a in argv[1:] if not a.startswith("-")]
-            if not dirs:
-                return "Error: mkdir requires at least one directory argument."
-            created = []
-            for d in dirs:
-                raw_dir = Path(d).expanduser()
-                target = (raw_dir if raw_dir.is_absolute() else target_cwd / raw_dir).resolve()
-                target.mkdir(parents=True, exist_ok=True)
-                created.append(str(target))
-            return f"--- STDOUT ---\nCreated: {', '.join(created)}\n\nExit Code: 0"
-
-        if executable in {"rmdir", "rd"}:
-            if len(argv) < 2:
-                return "Error: rmdir requires a directory argument."
-            target = Path(argv[-1])
-            if not target.is_absolute():
-                target = target_cwd / target
-            target = target.resolve()
-            if not target.exists():
-                return f"Error: '{target}' does not exist."
-            if not target.is_dir():
-                return f"Error: '{target}' is not a directory."
-            recursive = any(a in {"-r", "-rf", "/s", "/q"} for a in argv[1:])
-            if recursive:
-                shutil.rmtree(target)
-            else:
-                target.rmdir()
-            return f"--- STDOUT ---\nRemoved: {target}\n\nExit Code: 0"
-
-        if executable in {"rm", "del", "erase"}:
-            if len(argv) < 2:
-                return "Error: rm requires at least one argument."
-            recursive = any(a in {"-r", "-rf", "-f"} for a in argv[1:])
-            targets = [a for a in argv[1:] if not a.startswith("-")]
-            removed = []
-            for t in targets:
-                p = Path(t) if Path(t).is_absolute() else target_cwd / t
-                p = p.resolve()
-                if p.is_dir() and recursive:
-                    shutil.rmtree(p)
-                    removed.append(str(p))
-                elif p.is_file():
-                    p.unlink()
-                    removed.append(str(p))
-                else:
-                    return f"Error: '{p}' does not exist or is a directory (use -r to remove dirs)."
-            return f"--- STDOUT ---\nRemoved: {', '.join(removed)}\n\nExit Code: 0"
-
-        if executable in {"cp", "copy"}:
-            if len(argv) < 3:
-                return "Error: cp requires source and destination arguments."
-            src = Path(argv[-2])
-            dst = Path(argv[-1])
-            if not src.is_absolute():
-                src = (target_cwd / src).resolve()
-            if not dst.is_absolute():
-                dst = (target_cwd / dst).resolve()
-            if not src.exists():
-                return f"Error: Source '{src}' does not exist."
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_dir():
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                shutil.copy2(src, dst)
-            return f"--- STDOUT ---\nCopied '{src}' → '{dst}'\n\nExit Code: 0"
-
-        if executable in {"mv", "move"}:
-            if len(argv) < 3:
-                return "Error: mv requires source and destination arguments."
-            src = Path(argv[-2])
-            dst = Path(argv[-1])
-            if not src.is_absolute():
-                src = (target_cwd / src).resolve()
-            if not dst.is_absolute():
-                dst = (target_cwd / dst).resolve()
-            if not src.exists():
-                return f"Error: Source '{src}' does not exist."
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
-            return f"--- STDOUT ---\nMoved '{src}' → '{dst}'\n\nExit Code: 0"
 
         if executable == "echo":
             text = " ".join(argv[1:])
             return f"--- STDOUT ---\n{text}\n\nExit Code: 0"
 
-        if executable in {"touch"}:
-            if len(argv) < 2:
-                return "Error: touch requires a filename."
-            for name in argv[1:]:
-                p = Path(name) if Path(name).is_absolute() else target_cwd / name
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.touch()
-            return f"--- STDOUT ---\nTouched: {', '.join(argv[1:])}\n\nExit Code: 0"
-
-        if executable in {"cat", "type"}:
-            if len(argv) < 2:
-                return "Error: cat/type requires a filename."
-            parts = []
-            for name in argv[1:]:
-                p = Path(name) if Path(name).is_absolute() else target_cwd / name
-                if not p.exists():
-                    return f"Error: '{p}' does not exist."
-                parts.append(p.read_text(encoding="utf-8", errors="replace"))
-            return f"--- STDOUT ---\n{''.join(parts)}\n\nExit Code: 0"
-
         if executable in {"which", "where"}:
             if len(argv) < 2:
                 return "Error: which/where requires a command name."
-            found = shutil.which(argv[1])
-            if found:
-                return f"--- STDOUT ---\n{found}\n\nExit Code: 0"
-            return f"--- STDERR ---\n{argv[1]}: not found\n\nExit Code: 1"
+            found = [shutil.which(name) or f"{name}: not found" for name in argv[1:]]
+            is_there = all(shutil.which(name) for name in argv[1:])
+            return f"--- STDOUT ---\n{chr(10).join(found)}\n\nExit Code: {0 if is_there else 1}"
 
-        result = run_contained(argv, cwd=target_cwd, timeout=timeout, env=_tpg.build_terminal_env())
+        result = run_contained(
+            argv, cwd=target_cwd, timeout=timeout, env=env or _tpg.build_terminal_env()
+        )
         if result.timed_out:
-            return f"Error: Command timed out after {timeout} seconds."
+            return f"Error: Command timed out after {timeout:.0f} seconds."
 
         output = []
         if result.stdout:
@@ -296,11 +186,13 @@ def _raw_run_terminal_command(command: str, cwd: str = ".", timeout: int = 120) 
         output.append(f"\nExit Code: {result.returncode}")
         return "\n".join(output)
 
+    except NativeCommandError as e:
+        return f"Error: {e}"
     except Exception as e:
         return f"Error executing command: {str(e)}"
 
 
-def _raw_run_shell_script(script: str, cwd: str = ".", timeout: int = 120) -> str:
+def _raw_run_shell_script(script: str, cwd: str = ".", timeout: float = 120) -> str:
     """Execute a multi-line shell script via PowerShell (Windows) or bash (Linux/Mac)."""
     try:
         target_cwd = Path(cwd).resolve()
@@ -334,7 +226,7 @@ def _raw_run_shell_script(script: str, cwd: str = ".", timeout: int = 120) -> st
                 argv, cwd=target_cwd, timeout=timeout, env=_tpg.build_terminal_env()
             )
             if result.timed_out:
-                return f"Error: Script timed out after {timeout} seconds."
+                return f"Error: Script timed out after {timeout:.0f} seconds."
 
             output = []
             if result.stdout:
@@ -360,11 +252,14 @@ def _raw_run_shell_script(script: str, cwd: str = ".", timeout: int = 120) -> st
 # the raw function is never called.
 
 
-def _make_guarded_read_file(gate: Any):
+def _make_guarded_read_file(gate: Any) -> Callable[..., str]:
     """Create a permission-gated read_file tool."""
 
-    def guarded_read_file(path: str) -> str:
-        normalized = _normalize_user_path(path)
+    def guarded_read_file(path: str, offset: int | None = None, limit: int | None = None) -> str:
+        try:
+            normalized = _normalize_user_path(path)
+        except UnusableNameError as exc:
+            return f"Error: {exc}"
         result = gate.check_path(str(normalized), "read")
         if not result.allowed:
             return f"Permission Denied: {result.reason}"
@@ -392,16 +287,22 @@ def _make_guarded_read_file(gate: Any):
                 "Read refused to avoid loading an unverified file."
             )
 
+        if target.is_file():
+            return read_labeled_file(target, offset, limit)
         return _raw_read_file(str(normalized))
 
     return guarded_read_file
 
 
-def _make_guarded_write_file(gate: Any, checkpoints: Any = None):
+def _make_guarded_write_file(gate: Any, checkpoints: Any = None) -> Callable[..., str]:
     """Create a permission-gated write_file tool (snapshots before overwriting)."""
 
     def guarded_write_file(path: str, content: str) -> str:
-        normalized = _normalize_user_path(path)
+        try:
+            normalized = _normalize_user_path(path)
+        except UnusableNameError as exc:
+            return f"Error: {exc}"
+        content = repair_text(content)
         result = gate.check_path(str(normalized), "write")
         if not result.allowed:
             return f"Permission Denied: {result.reason}"
@@ -411,6 +312,8 @@ def _make_guarded_write_file(gate: Any, checkpoints: Any = None):
                 "Permission Denied: Content exceeds configured max_file_size_mb. "
                 "Split the file or increase the limit in device-permissions.og."
             )
+        if normalized.exists() and not normalized.is_file():
+            return f"Error: '{normalized}' is not a regular file."
         # Snapshot the pre-write state so the user can rollback this change.
         # A failed checkpoint must NOT be silently ignored. If we cannot
         # take a snapshot, we refuse the destructive write so that rollback remains
@@ -429,11 +332,14 @@ def _make_guarded_write_file(gate: Any, checkpoints: Any = None):
     return guarded_write_file
 
 
-def _make_rollback_changes(checkpoints: Any):
+def _make_rollback_changes(checkpoints: Any) -> Callable[..., str]:
     """Create the rollback tool that undoes the most recent file change."""
 
     def rollback_changes(path: str = "") -> str:
-        target = _normalize_user_path(path) if path.strip() else None
+        try:
+            target = _normalize_user_path(path) if path.strip() else None
+        except UnusableNameError as exc:
+            return f"Error: {exc}"
         result = checkpoints.rollback(target)
         status = result.get("status")
         if status == "restored":
@@ -464,37 +370,69 @@ ROLLBACK_CHANGES_SCHEMA = {
 }
 
 
-def _make_guarded_run_terminal(gate: Any):
+def _command_folder(gate: Any, cwd: str) -> str:
+    """Return the folder that a call names, or the gate's folder for commands if it names none.
+
+    The result has no links and no ``..`` in it. So the checks, the request for approval, and
+    the command all mean the same folder (BB-500).
+
+    Raises:
+        UnusableNameError: If the operating system can't use the name.
+    """
+    if cwd.strip().startswith(("\\\\", "//")):
+        return cwd.strip()  # The gate refuses a network folder before anything contacts it.
+    default = gate.command_folder()
+    try:
+        # A name can end in a space. A space that belongs to no name is a slip.
+        named = [Path(name).expanduser() for name in dict.fromkeys((cwd, cwd.strip()))]
+        places = [place for name in named for place in (default / name, name)]
+        return str(next((place for place in places if place.is_dir()), named[-1]).resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise UnusableNameError(cwd, exc) from exc
+
+
+def _make_guarded_run_terminal(gate: Any) -> Callable[..., str]:
     """Create a permission-gated run_terminal_command tool."""
+    from hachi.tools._terminal_approval import review_terminal_command
 
     def guarded_run_terminal(command: str, cwd: str = ".") -> str:
-        cmd_result = gate.check_command(command)
-        if not cmd_result.allowed:
-            return f"Permission Denied: {cmd_result.reason}"
+        # Before a person is asked about a command that can't run.
+        mistake = find_mistake(command)
+        if mistake is not None:
+            return f"Error: {mistake}"
+        try:
+            cwd = _command_folder(gate, cwd)
+        except UnusableNameError as exc:
+            return f"Error: {exc}"
+        verdict = review_terminal_command(gate, command, cwd)
+        if verdict.denial is not None:
+            return verdict.denial
 
-        denied = _tpg.check_terminal_paths(gate, command, cwd)
-        if denied is not None:
-            return denied
-
-        return _raw_run_terminal_command(command, cwd, timeout=gate.terminal_timeout)
+        output = _raw_run_terminal_command(
+            command, cwd, timeout=take_time(gate.terminal_timeout), env=verdict.environment
+        )
+        return label_terminal_output(output, command)
 
     return guarded_run_terminal
 
 
-def _make_guarded_run_shell_script(gate: Any):
+def _make_guarded_run_shell_script(gate: Any) -> Callable[..., str]:
     """Create a permission-gated run_shell_script tool."""
+    from hachi.tools._terminal_approval import shell_script_denial
 
     def guarded_run_shell_script(script: str, cwd: str = ".") -> str:
+        try:
+            cwd = _command_folder(gate, cwd)
+        except UnusableNameError as exc:
+            return f"Error: {exc}"
         # Gate on the shell interpreter name: if the user can run powershell/bash,
         # they can run a script through it.
         shell = "powershell" if os.name == "nt" else "bash"
-        cmd_result = gate.check_command(shell)
-        if not cmd_result.allowed:
-            return f"Permission Denied: {cmd_result.reason}"
-        denied = _tpg.check_shell_script(gate, script, cwd)
+        denied = shell_script_denial(gate, shell, script, cwd)
         if denied is not None:
             return denied
-        return _raw_run_shell_script(script, cwd, timeout=gate.terminal_timeout)
+        output = _raw_run_shell_script(script, cwd, timeout=take_time(gate.terminal_timeout))
+        return label_terminal_output(output)
 
     return guarded_run_shell_script
 
@@ -502,21 +440,6 @@ def _make_guarded_run_shell_script(gate: Any):
 # ==========================================
 # JSON Schemas
 # ==========================================
-
-READ_FILE_SCHEMA = {
-    "name": "read_file",
-    "description": "Read the contents of a local file from the system.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "The absolute or relative path to the file to read.",
-            }
-        },
-        "required": ["path"],
-    },
-}
 
 WRITE_FILE_SCHEMA = {
     "name": "write_file",
@@ -552,7 +475,7 @@ RUN_TERMINAL_COMMAND_SCHEMA = {
             "cwd": {
                 "type": "string",
                 "description": "The working directory where the command should be run. "
-                "Defaults to the current directory ('.').",
+                "Defaults to the folder that your device permissions name.",
             },
         },
         "required": ["command"],
@@ -594,7 +517,9 @@ RUN_SHELL_SCRIPT_SCHEMA = {
 # ==========================================
 
 
-def register_os_tools(registry: ToolRegistry, gate: Any | None = None, checkpoints: Any = None):
+def register_os_tools(
+    registry: ToolRegistry, gate: Any | None = None, checkpoints: Any = None
+) -> None:
     """Mount all OS tools onto the provided ToolRegistry.
 
     If a PermissionGate is provided, all tools are wrapped with permission checks.

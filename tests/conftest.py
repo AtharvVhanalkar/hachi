@@ -17,13 +17,21 @@ from __future__ import annotations
 import atexit
 import os
 import shutil
+import signal
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
+
+from tests.network import no_outside_connections, stay_on_this_computer
+
+# Test hermeticity: no test may call a real server. One of them sent a message to a model
+# provider, and Hachi's own handling of the refusal let it pass (BB-645).
+stay_on_this_computer()
 
 # Test hermeticity: hachi.cli.main merges <cwd>/.env and the config-dir .env into
 # os.environ at IMPORT time. During a full pytest run that pulls the developer's
@@ -115,9 +123,19 @@ def _hachi_home_env_pairs(home: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def _hermetic_home_parent() -> str | None:
+    """Return where to create the suite's home, or None for the default temp folder.
+
+    Nobody's home is inside /tmp, but on Linux the default temp folder is /tmp. A command
+    on /tmp would then also reach the home's blocked folders, and be refused for that.
+    """
+    in_tmp = Path(tempfile.gettempdir()).resolve().is_relative_to(Path("/tmp").resolve())
+    return "/var/tmp" if in_tmp and os.access("/var/tmp", os.W_OK) else None
+
+
 _REAL_HOME = str(Path.home())
 if os.environ.get("HACHI_PYTEST_REAL_HOME") != "1":
-    _HERMETIC_HOME = tempfile.mkdtemp(prefix="hachi-pytest-home-")
+    _HERMETIC_HOME = tempfile.mkdtemp(prefix="hachi-pytest-home-", dir=_hermetic_home_parent())
     for _var, _target in _hachi_home_env_pairs(_HERMETIC_HOME):
         os.makedirs(_target, exist_ok=True)
         os.environ[_var] = _target
@@ -186,6 +204,13 @@ def _reset_process_shared_services() -> None:  # type: ignore[return]
 
 
 @pytest.fixture(autouse=True)
+def _no_outside_connections() -> Iterator[None]:
+    """Fail a test that tries to reach another computer."""
+    with no_outside_connections():
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _empty_keyring() -> None:
     """Start each test with no saved secrets."""
     _MEMORY_KEYRING.saved.clear()
@@ -212,6 +237,21 @@ def _restore_os_environ():  # type: ignore[no-untyped-def]
     for key, value in snapshot.items():
         if os.environ.get(key) != value:
             os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
+def _restore_stop_signals() -> Iterator[None]:
+    """Give Ctrl+C and the other stop signals back to pytest after each test.
+
+    A command that a test runs in this process takes them over (BB-551). Without this, Ctrl+C
+    would end the test run at once, without a summary.
+    """
+    numbers = [getattr(signal, name, None) for name in ("SIGINT", "SIGTERM", "SIGHUP")]
+    before = {number: signal.getsignal(number) for number in numbers if number is not None}
+    yield
+    for number, handler in before.items():
+        if handler is not None and signal.getsignal(number) is not handler:
+            signal.signal(number, handler)
 
 
 @pytest.fixture(autouse=True, scope="session")

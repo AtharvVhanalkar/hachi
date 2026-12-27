@@ -174,6 +174,7 @@ class TurnRewindMixin:
         self._cancel_waiting_runs(store_session_id, {mark.turn_id for mark in removed})
         if remaining == 0:
             self._title_generated = False
+            store.set_session_title(store_session_id, "")
         self._emit_event(
             SESSION_REWOUND,
             {

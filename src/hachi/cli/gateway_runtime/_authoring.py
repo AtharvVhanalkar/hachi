@@ -2,16 +2,91 @@
 
 from __future__ import annotations
 
+import stat
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hachi.cli.gateway_runtime._base import _RuntimeBase
+from hachi.cli.gateway_runtime._reload import reload_for_access
 from hachi.core.config import (
+    SettingsFileError,
     get_hachi_paths,
-    load_effective_config,
+    load_usable_config,
+    lock_settings,
 )
-from hachi.core.security import create_default_secret_store
-from hachi.gateway.control_plane import GatewayProtocolError
+from hachi.core.security import (
+    GrantError,
+    create_default_secret_store,
+    lock_permissions,
+    write_permissions,
+)
+from hachi.core.storage import atomic_write_text
+from hachi.gateway.control_plane import (
+    GatewayProtocolError,
+    GatewayUnavailableError,
+    SourceChangedError,
+)
+
+if TYPE_CHECKING:
+    from hachi.core.llm import LLMResponse
+
+
+def _read_whole_file(response: LLMResponse) -> str:
+    """Return the new text of a file, which takes the place of the old one.
+
+    Raises:
+        GatewayUnavailableError: The model wrote nothing, or stopped before the end.
+    """
+    from hachi.core.llm import is_whole
+
+    if not is_whole(response):
+        raise GatewayUnavailableError(
+            f"The model didn't write the whole file (reason: {response.stop_reason}). "
+            "Ask for a smaller change, raise agent.max_tokens, or choose another model."
+        )
+    written = response.content.strip()
+    if not written:
+        raise GatewayUnavailableError("LLM returned an empty response; cannot produce a diff.")
+    return written
+
+
+def _replace_source(file_path: Path, text: str, expected: str | None) -> str:
+    """Replace a target's text, and return the text that it had.
+
+    The permissions and the settings change under their locks, so that this can't undo a
+    change that another program is making (BB-664).
+
+    Args:
+        file_path: The target.
+        text: The new text.
+        expected: The text that *text* was made from, or None to overwrite any text.
+
+    Raises:
+        SourceChangedError: If the file has another text than the expected one (BB-763).
+        GatewayProtocolError: If the file can't be changed.
+    """
+    paths = get_hachi_paths()
+    try:
+        if file_path == paths.permissions_file:
+            with lock_permissions(file_path):
+                prior = _read_expected(file_path, expected, text)
+                write_permissions(file_path, text)
+            return prior
+        with lock_settings(paths) if file_path == paths.global_config_toml else nullcontext():
+            prior = _read_expected(file_path, expected, text)
+            atomic_write_text(file_path, text, mode=stat.S_IMODE(file_path.stat().st_mode))
+        return prior
+    except (GrantError, SettingsFileError) as exc:
+        raise GatewayProtocolError(exc.detail) from exc
+
+
+def _read_expected(file_path: Path, expected: str | None, text: str) -> str:
+    """Return a target's text, if it is the expected one or already has the new one."""
+    source = file_path.read_text(encoding="utf-8")
+    if expected is not None and source not in (expected, text):
+        raise SourceChangedError
+    return source
 
 
 class _AuthoringMixin(_RuntimeBase):
@@ -123,28 +198,29 @@ class _AuthoringMixin(_RuntimeBase):
 
         Raises:
             GatewayProtocolError: If the target cannot be resolved.
-            GatewayUnavailableError: If no API key / LLM is available.
+            GatewayUnavailableError: If no API key / LLM is available, or the call could
+                cross the daily spending cap.
         """
         import difflib
 
+        from hachi.core.agent import SpendCapReachedError, cap_job_client
         from hachi.core.llm import Message, create_llm_client
-        from hachi.gateway.control_plane import GatewayUnavailableError
 
         file_path = self._resolve_authoring_target_path(name)
         original = file_path.read_text(encoding="utf-8")
 
         # Build provider config from current effective config.
-        config = load_effective_config()
-        provider_config = {
-            "kind": str(config.provider.kind),
-            "model": str(config.provider.model),
-            "api_key_ref": getattr(config.provider, "api_key_ref", None),
-            "api_key_env": getattr(config.provider, "api_key_env", None),
-            "base_url": getattr(config.provider, "base_url", None),
-        }
+        config = load_usable_config()
+        provider_config = config.provider.model_dump()
 
         try:
-            client = create_llm_client(provider_config, secret_store=create_default_secret_store())
+            store = create_default_secret_store()
+            client = cap_job_client(
+                create_llm_client(provider_config, secret_store=store),
+                None,
+                "a skill change",
+                ledger_feature="authoring",
+            )
         except ValueError as exc:
             raise GatewayUnavailableError(
                 f"Cannot generate patch: LLM client unavailable ({exc}). "
@@ -172,22 +248,21 @@ class _AuthoringMixin(_RuntimeBase):
                 messages=[Message(role="user", content=user_msg)],
                 system_prompt=system,
             )
+        except SpendCapReachedError as exc:
+            raise GatewayUnavailableError(f"Cannot generate patch: {exc}") from exc
         except Exception as exc:
             raise GatewayUnavailableError(
                 f"LLM generate call failed: {exc}. Check your API key and model configuration."
             ) from exc
         finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+            client.close()
 
-        proposed = response.content.strip()
-        if not proposed:
-            raise GatewayUnavailableError("LLM returned an empty response; cannot produce a diff.")
+        proposed = _read_whole_file(response)
 
         # Store pending proposal so apply() can write it.
         with self._authoring_lock:
             self._pending_proposals[name] = proposed
+            self._patched_sources[name] = original
 
         # Build unified diff as list of ["" | "add" | "del", line] pairs.
         orig_lines = original.splitlines()
@@ -225,32 +300,32 @@ class _AuthoringMixin(_RuntimeBase):
             ``{"ok": True, "reindexed_ms": <elapsed_ms>}``
 
         Raises:
+            SourceChangedError: If the file changed since the proposal was generated.
             GatewayProtocolError: If there is no pending proposal for this target.
         """
         import time
 
         with self._authoring_lock:
             proposed = self._pending_proposals.get(name)
+            original = self._patched_sources.get(name)
 
         if proposed is None:
             raise GatewayProtocolError(f"No pending proposal for '{name}'. Call /generate first.")
 
         file_path = self._resolve_authoring_target_path(name)
-        prior = file_path.read_text(encoding="utf-8")
-
-        # Atomic write: write to a sibling temp file then replace.
-        tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
         try:
-            tmp_path.write_text(proposed, encoding="utf-8")
-            tmp_path.replace(file_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            prior = _replace_source(file_path, proposed, original)
+        except SourceChangedError as exc:
+            raise SourceChangedError(
+                "This file changed since the change was generated. Generate it again."
+            ) from exc
 
         # Store revert snapshot AFTER successful write.
         with self._authoring_lock:
             self._revert_snapshots[name] = prior
+            self._applied_sources[name] = proposed
             self._pending_proposals.pop(name, None)
+        self._reach_open_chats(file_path, is_modified=prior != proposed)
 
         # Trigger skill-engine re-index for .og files.
         reindexed_ms = 0
@@ -269,7 +344,9 @@ class _AuthoringMixin(_RuntimeBase):
 
         return {"ok": True, "reindexed_ms": reindexed_ms}
 
-    def authoring_save_source(self, name: str, content: str) -> dict[str, Any]:
+    def authoring_save_source(
+        self, name: str, content: str, original: str | None = None
+    ) -> dict[str, Any]:
         """Persist manually edited .og content for the named target (CONTRACT-AUTHORING-SAVE).
 
         Validates ``name`` (path-traversal guard), optionally parses the content as
@@ -278,11 +355,13 @@ class _AuthoringMixin(_RuntimeBase):
         Args:
             name:    Validated target name (e.g. ``"brain-core.og"``).
             content: Full file content to persist.
+            original: The text that the editor loaded, or None to overwrite any text.
 
         Returns:
             ``{"ok": True, "name": name}``
 
         Raises:
+            SourceChangedError: When the file has another text than *original* by now.
             GatewayProtocolError: When the name is invalid/unknown, or the content
                 is empty.
             GatewayUnavailableError: When the content fails OG parsing for .og files.
@@ -321,14 +400,7 @@ class _AuthoringMixin(_RuntimeBase):
                     except Exception:
                         pass
 
-        # Atomic write: write to sibling temp file then replace.
-        tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-        try:
-            tmp_path.write_text(content, encoding="utf-8")
-            tmp_path.replace(file_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        prior = _replace_source(file_path, content, original)
 
         # Trigger skill-engine re-index for .og files.
         if name.endswith(".og"):
@@ -342,6 +414,7 @@ class _AuthoringMixin(_RuntimeBase):
             except Exception:
                 pass
 
+        self._reach_open_chats(file_path, is_modified=prior != content)
         return {"ok": True, "name": name}
 
     def authoring_revert(self, name: str) -> dict[str, Any]:
@@ -356,10 +429,12 @@ class _AuthoringMixin(_RuntimeBase):
             ``{"ok": True}``
 
         Raises:
+            SourceChangedError: If the file changed since the patch was applied.
             GatewayProtocolError: If there is nothing to revert.
         """
         with self._authoring_lock:
             snapshot = self._revert_snapshots.get(name)
+            applied = self._applied_sources.get(name)
             # Also discard any un-applied pending proposal.
             self._pending_proposals.pop(name, None)
 
@@ -369,15 +444,32 @@ class _AuthoringMixin(_RuntimeBase):
             )
 
         file_path = self._resolve_authoring_target_path(name)
-        tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
         try:
-            tmp_path.write_text(snapshot, encoding="utf-8")
-            tmp_path.replace(file_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            prior = _replace_source(file_path, snapshot, applied)
+        except SourceChangedError as exc:
+            raise SourceChangedError(
+                "This file changed since the change was applied, so Hachi can't undo only that. "
+                "Edit the file instead."
+            ) from exc
 
         with self._authoring_lock:
             self._revert_snapshots.pop(name, None)
 
+        self._reach_open_chats(file_path, is_modified=prior != snapshot)
         return {"ok": True}
+
+    def _reach_open_chats(self, file_path: Path, *, is_modified: bool) -> None:
+        """Let a change of the permissions file count in the open chats too (BB-764).
+
+        Args:
+            file_path: The target that was saved. Another one needs nothing.
+            is_modified: Whether its text is a new one. If not, only a chat that couldn't
+                restart after an earlier change needs the reload.
+
+        Raises:
+            GatewayUnavailableError: If a chat can still do what was allowed before.
+        """
+        if file_path != get_hachi_paths().permissions_file:
+            return
+        if is_modified or self.outdated_agents:
+            reload_for_access(self)
