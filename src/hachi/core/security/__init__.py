@@ -64,7 +64,7 @@ if TYPE_CHECKING:
         reconcile_permissions_gate,
         sync_permissions_og_tier,
     )
-    from hachi.core.security._process_containment import run_contained
+    from hachi.core.security._process_containment import commands_end_when, run_contained
     from hachi.core.security._rate_limit import OutboundRateLimiter, RateLimiter
     from hachi.core.security._read_only_tier import ToolAccess, is_read_only
     from hachi.core.security._repository_exposure import (
@@ -158,6 +158,7 @@ _EXPORTS = {
     "read_explicit_settings_tier": "_policy_wiring",
     "reconcile_permissions_gate": "_policy_wiring",
     "sync_permissions_og_tier": "_policy_wiring",
+    "commands_end_when": "_process_containment",
     "run_contained": "_process_containment",
     "OutboundRateLimiter": "_rate_limit",
     "RateLimiter": "_rate_limit",
@@ -229,6 +230,7 @@ __all__ = [
     "build_session_permissions",
     "check_tool_ask_before",
     "command_words",
+    "commands_end_when",
     "confirm_spend_over_threshold",
     "container_backend_available",
     "create_default_secret_store",

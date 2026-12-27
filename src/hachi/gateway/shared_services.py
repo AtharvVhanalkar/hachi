@@ -505,13 +505,18 @@ def open_run_state_store() -> AbstractContextManager[RunStateStore]:
 
 def shutdown_session_resources(
     session: object, *, emit_mcp_shutdown: Callable[[int], None]
-) -> None:
-    """Close session-owned SessionStore, JobQueue, and MCPManager (skipping shared ones)."""
+) -> bool:
+    """Close session-owned SessionStore, JobQueue, and MCPManager (skipping shared ones).
+
+    Returns:
+        Whether the conversation has ended, and no other agent carries it on.
+    """
+    has_ended = True
     session_store = getattr(session, "_session_store", None)
     session_id = getattr(session, "_session_id", None)
     if session_store is not None and session_id:
         try:
-            session_store.end_session(session_id, getattr(session, "_run", None))
+            has_ended = session_store.end_session(session_id, getattr(session, "_run", None))
             if getattr(session, "_owns_session_store", True):
                 session_store.shutdown()
         except (sqlite3.Error, OSError, RuntimeError):
@@ -527,8 +532,10 @@ def shutdown_session_resources(
     if getattr(session, "_owns_mcp_manager", True):
         mcp = getattr(session, "mcp_manager", None)
         if mcp is not None:
-            emit_mcp_shutdown(int(getattr(mcp, "server_count", 0)))
+            if has_ended:
+                emit_mcp_shutdown(int(getattr(mcp, "server_count", 0)))
             mcp.shutdown()
+    return has_ended
 
 
 def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:

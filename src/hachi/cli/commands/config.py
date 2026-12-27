@@ -15,6 +15,7 @@ from hachi.core.config import (
     InvalidCostCapError,
     OnboardingService,
     SettingsFileError,
+    apply_connection_answers,
     find_bad_values,
     find_unknown_keys,
     get_hachi_paths,
@@ -30,7 +31,13 @@ from hachi.gateway.workspace import get_workspace_dir
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from hachi.core.config import HachiPaths, PermissionTier, ResolvedConfig, SettingsProblem
+    from hachi.core.config import (
+        HachiPaths,
+        PermissionTier,
+        ProviderSettings,
+        ResolvedConfig,
+        SettingsProblem,
+    )
 
 console = Console()
 
@@ -126,6 +133,8 @@ def _check_effective_config(paths: HachiPaths) -> list[dict[str, Any]]:
     key_ok, key_msg = service.validate_provider(
         kind=cfg.provider.kind, api_key_env=getattr(cfg.provider, "api_key_env", None)
     )
+    if not key_ok and not service.needs_provider_key():
+        key_ok, key_msg = True, "A key was found, or this server needs none."
     report = validate_config(cfg, provider_key_ok=key_ok, provider_key_detail=key_msg)
     checks: list[dict[str, Any]] = report["checks"]
     return checks
@@ -279,21 +288,16 @@ def _set_switch(cfg: ResolvedConfig, key: str, value: str) -> None:
     setattr(cfg.permissions.ask_before, key.removeprefix(_SWITCHES), value == "true")
 
 
-def _set_model(config: ResolvedConfig, model: str) -> str | None:
-    """Use *model* for chats, and return a notice if the routing settings name another one."""
-    from hachi.core.llm import chat_model
-    from hachi.gateway.provider_routing import retarget_routing_candidates
-
-    routing = config.routing
-    if routing is not None:
-        retarget_routing_candidates(routing, config.provider.model, model)
-    config.provider.model = model
-    used = chat_model(config)
-    if used == model:
+def _set_address(provider: ProviderSettings, base_url: str) -> str | None:
+    """Change the address of *provider*, and say so if that drops its key or headers."""
+    before = provider.model_copy()
+    apply_connection_answers(provider, {"base_url": base_url}, kind_changed=False)
+    credentials = [(p.api_key_env, p.api_key_ref, p.headers) for p in (before, provider)]
+    if credentials[0] == credentials[1]:
         return None
     return (
-        f"The [routing] section in settings.toml names {used} for chats, and that goes before "
-        "the model you set. Remove it there to use the new model."
+        "The saved key and headers belong to the old address, so the provider no longer uses "
+        "them. If the new server needs a key, set it with hachi quickstart."
     )
 
 
@@ -317,9 +321,11 @@ def config_set(
     notice: str | None = None
     try:
         if canonical == "provider.model":
-            notice = _set_model(cfg, value)
+            from hachi.core.llm import set_chat_model
+
+            notice = set_chat_model(cfg, value)
         elif canonical == "provider.base_url":
-            cfg.provider.base_url = value
+            notice = _set_address(cfg.provider, value)
         elif canonical == "permissions.tier":
             cfg.permissions.tier = _parse_tier(value)
         elif canonical == "agent.max_tokens":

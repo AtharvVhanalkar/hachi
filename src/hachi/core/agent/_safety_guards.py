@@ -9,10 +9,11 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.agent._tool_time import ToolTime, tool_time
-from hachi.core.llm import current_stops, stop_requested, stoppable_by
+from hachi.core.llm import current_stops, record_late_spend, stop_requested, stoppable_by
 from hachi.core.security import (
     AskBeforePolicy,
     check_tool_ask_before,
+    commands_end_when,
     confirm_spend_over_threshold,
     tool_approvals,
 )
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from typing import Protocol
 
     from hachi.core.agent._turn_context import TurnContext
-    from hachi.core.llm import ToolCall
+    from hachi.core.llm import CostTracker, ToolCall
     from hachi.core.memory import MemoryChanges
     from hachi.core.security import ActionApprover, TurnApprovals
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
         _cancel_event: threading.Event
         _wall_deadline: float | None
         _current_turn_context: TurnContext | None
+        cost_tracker: CostTracker | None
 
 
 DEFAULT_MAX_TOOL_CALLS_PER_TURN = 100
@@ -122,12 +124,19 @@ def _run_in_turn(
 ) -> ToolOutcome:
     """Run a tool on a worker thread, where it can ask for approval if the turn can.
 
-    A Stop of the turn also ends the tool's own model calls, such as a sub-agent's. What
-    the tool changes in the memory is noted in *changes*.
+    Once the turn is stopped, or waits no longer for this call, the tool's own model calls,
+    such as a sub-agent's, end too, and so do its commands. What the tool changes in the
+    memory is noted in *changes*.
     """
     from hachi.core.memory import watch_memory
 
-    with tool_approvals(approvals), stoppable_by(*stops), watch_memory(changes), tool_time(limit):
+    with (
+        tool_approvals(approvals),
+        stoppable_by(*stops, limit.given_up),
+        commands_end_when(stop_requested),
+        watch_memory(changes),
+        tool_time(limit),
+    ):
         return run(*args)
 
 
@@ -152,6 +161,7 @@ class TurnToolGuard:
         self._last_signature: tuple[str, str] | None = None
         self._repeat_count = 0
         self._approvals: TurnApprovals | None = None
+        self._cost_tracker: CostTracker | None = None
         self._limits: dict[concurrent.futures.Future[ToolOutcome], ToolTime] = {}
         self._waiting: dict[
             concurrent.futures.Future[ToolOutcome],
@@ -169,6 +179,7 @@ class TurnToolGuard:
         )
         if loop._current_turn_context is not None:
             guard._approvals = loop._current_turn_context.approvals
+        guard._cost_tracker = loop.cost_tracker
         return guard
 
     def await_result(self, future: concurrent.futures.Future[ToolOutcome]) -> ToolOutcome:
@@ -183,9 +194,23 @@ class TurnToolGuard:
         )
         if start is not None and not is_over:
             future = start()
-        return await_tool_future(
+        outcome = await_tool_future(
             future, cancel_event=self._cancel_event, limit=limit, approvals=self._approvals
         )
+        if not future.done():
+            future.add_done_callback(lambda _: self._record_late_spend())
+        return outcome
+
+    def _record_late_spend(self) -> None:
+        """Save what a tool spent after its turn stopped waiting for it (BB-586).
+
+        A sub-agent notes what a stopped call cost a moment later than the turn ends.
+        """
+        tracker = self._cost_tracker
+        if tracker is not None and tracker.spend_scope.has_new_spend(
+            tracker.snapshot().estimated_cost_usd
+        ):
+            record_late_spend(tracker)
 
     def _new_limit(self) -> ToolTime:
         return ToolTime(self._per_tool_timeout, self._wall_deadline)
@@ -284,6 +309,7 @@ def await_tool_future(
     waited_before = approvals.waited_seconds() if approvals is not None else 0.0
     while True:
         if _is_stopped(cancel_event):
+            limit.given_up.set()
             future.cancel()
             return ("Error: Tool call cancelled.", True, None)
         slice_timeout = _WAIT_SLICE_SECONDS
@@ -295,6 +321,7 @@ def await_tool_future(
                 extended = min(extended, wall_deadline)
             remaining = extended - time.monotonic()
             if remaining <= 0:
+                limit.given_up.set()
                 future.cancel()
                 return (
                     f"Error: Tool execution timed out after {budget:.1f}s.",

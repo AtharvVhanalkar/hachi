@@ -22,6 +22,7 @@ from hachi.core.config._loader import (
     unset_env,
     write_global_config,
 )
+from hachi.core.config._model_change import follow_provider
 from hachi.core.config._paths import (
     HachiPaths,
     ensure_directories,
@@ -94,13 +95,13 @@ def provider_requires_api_key(
     A self-hosted OpenAI-compatible endpoint is normally unauthenticated: the user
     points Hachi at a server on their own machine and configures no key reference.
     Demanding a key for that shape would bounce them back into setup on every boot
-    even though the endpoint answers fine.
+    even though the endpoint answers fine. The vendor's own server always needs one.
     """
     kind_n = (kind or "").strip().lower()
     if kind_n in _KEYLESS_PROVIDERS:
         return False
     if (base_url or "").strip() and not (api_key_env or "").strip():
-        return False
+        return is_own_server(kind_n, base_url)
     return True
 
 
@@ -899,6 +900,7 @@ class OnboardingService:
                     previous_kind=current_provider_kind,
                     previous_model=current_provider_model,
                 )
+            follow_provider(config, current_provider_kind, current_provider_model)
             config.provider.headers = _headers_answer(provider, config.provider.headers)
 
             # API key handling. The web wizard sends the raw key as `api_key`;

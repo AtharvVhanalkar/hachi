@@ -299,7 +299,7 @@ class SessionStore(TranscriptRewindMixin):
             ).fetchall()
         return {str(row["id"]): str(row["owner_token_hash"]) for row in rows}
 
-    def end_session(self, session_id: str, run: int | None = None) -> None:
+    def end_session(self, session_id: str, run: int | None = None) -> bool:
         """Mark a session as ended and record the final turn count.
 
         Flushes any pending message writes first so the turn count is accurate.
@@ -308,10 +308,13 @@ class SessionStore(TranscriptRewindMixin):
         Args:
             session_id: The session to close.
             run: The run of the agent that ends it, as for ``SessionLinks.is_carried_on``.
+
+        Returns:
+            Whether the session has ended.
         """
         self.flush_sync()
         if self.links.is_carried_on(session_id, run):
-            return
+            return False
         now = datetime.datetime.now(datetime.UTC).isoformat()
 
         with self._lock:
@@ -329,6 +332,7 @@ class SessionStore(TranscriptRewindMixin):
             self._conn.commit()
 
         logger.debug("Session ended: %s (%d turns)", session_id, turns)
+        return True
 
     def set_session_title(self, session_id: str, title: str) -> None:
         """Set (or overwrite) the human-readable title for a session.
@@ -907,7 +911,8 @@ class SessionStore(TranscriptRewindMixin):
                 chronological order). Bounds context bloat on very long sessions.
 
         Returns:
-            List of dicts with role, content, tool_name, timestamp, model, turn_id; oldest first.
+            List of dicts with role, content, tool_name, timestamp, model, turn_id, and tools, the
+            names of the tools that an answer used; oldest first.
         """
         self.flush_sync()
         with self._lock:
@@ -918,7 +923,7 @@ class SessionStore(TranscriptRewindMixin):
             ).fetchall()
 
         # Fetched newest-first to honor the limit, then reversed to chronological.
-        return [dict(row) for row in reversed(rows)]
+        return self.turns.names.with_tools(session_id, reversed(rows))
 
     def delete_session(self, session_id: str) -> bool:
         """Permanently delete a session and all its messages from the store.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from typing import Any, cast
 
 import pytest
 from typer.testing import CliRunner
@@ -15,11 +16,13 @@ from hachi.core.config import (
     load_effective_config,
     write_global_config,
 )
+from hachi.core.events import SESSION_CHAT_COMPLETED
 from hachi.core.llm import chat_model
 from hachi.core.sessions import SessionStore
-from hachi.gateway.control_plane import GatewayUnavailableError
+from hachi.gateway.control_plane import GatewayControlPlane, GatewayUnavailableError
 from hachi.gateway.orchestrator import AgentSession
 from hachi.gateway.provider_admin import add_or_update_provider, get_routing, set_routing
+from hachi.gateway.slash_commands import handle_slash_command
 from tests.integration.model_server import ModelServer, configure
 
 
@@ -258,8 +261,7 @@ def test_the_first_name_in_a_saved_list_is_used(
     "routing",
     [
         'default_model = "claude-haiku-5-5"',
-        'capabilities.reasoning = ["claude-haiku-5-5", "big"]',
-        'capabilities.reasoning = ["big", "claude-haiku-5-5"]',
+        'capabilities.reasoning = ["claude-haiku-5-5"]',
     ],
 )
 def test_a_model_without_a_key_is_not_named_as_the_one_in_use(
@@ -281,6 +283,31 @@ def test_a_model_without_a_key_is_not_named_as_the_one_in_use(
     assert "[routing]" not in said
 
 
+@pytest.mark.parametrize(
+    "access", ["", 'base_url = "http://\\u0001"\napi_key_env = "CHOSEN_KEY"\n']
+)
+@pytest.mark.parametrize("listed", [["claude-haiku-5-5", "big"], ["big", "claude-haiku-5-5"]])
+def test_a_list_works_without_the_model_that_has_no_key(
+    decoy: ModelServer,
+    chosen: ModelServer,
+    boot: Callable[[], AgentSession],
+    monkeypatch: pytest.MonkeyPatch,
+    listed: list[str],
+    access: str,
+) -> None:
+    """BB-566: one model without a key or with a broken address made chats ignore the list."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    routing = f"[routing]\ncapabilities.reasoning = {json.dumps(listed)}\n"
+    claude = f'[providers.claude]\nkind = "anthropic"\n{access}'
+    configure(chosen, "openai-compatible", "own", more=routing + claude)
+
+    said = CliRunner().invoke(app, ["config-set", "provider.model", "new"]).output
+    boot().chat("Hello")
+
+    assert [model for model, _key in chosen.chats] == ["big"]
+    assert "[routing]" in said and "big" in said
+
+
 def test_a_model_can_be_set_when_the_address_of_another_provider_is_broken(
     decoy: ModelServer, chosen: ModelServer
 ) -> None:
@@ -293,3 +320,32 @@ def test_a_model_can_be_set_when_the_address_of_another_provider_is_broken(
     result = CliRunner().invoke(app, ["config-set", "provider.model", "new"])
 
     assert (result.exit_code, load_effective_config().provider.model) == (0, "new")
+
+
+@pytest.mark.parametrize(
+    ("listed", "answers"), [([], "own"), (["big", "small"], "big"), (["gone", "small"], "small")]
+)
+def test_the_history_and_the_model_command_name_the_model_that_answers(
+    chosen: ModelServer, boot: Callable[[], AgentSession], listed: list[str], answers: str
+) -> None:
+    """BB-568: they named the default model, also when a list or a fallback chose another."""
+    lists = f"capabilities.reasoning = {json.dumps(listed)}\n" if listed else ""
+    configure(chosen, "openai-compatible", "own", more=f"[routing]\n{lists}")
+    chosen.missing_models = {"gone"}
+    session = boot()
+    events: list[dict[str, Any]] = []
+    session._emit_event = lambda name, payload: events.append({"name": name, **payload})
+
+    session.chat("Hello")
+
+    store = SessionStore()
+    [record] = store.get_interactions(session._session_id or "")
+    messages = store.get_session_messages(session._session_id or "")
+    store.shutdown()
+    [completed] = [event for event in events if event["name"] == SESSION_CHAT_COMPLETED]
+    assert record["model_used"] == answers
+    assert [message["model"] for message in messages if message["role"] == "assistant"] == [answers]
+    assert completed["model"] == answers
+    reply = handle_slash_command(cast(GatewayControlPlane, None), "/model")
+    assert reply is not None
+    assert f"**{listed[0] if listed else 'own'}**" in reply["response"]

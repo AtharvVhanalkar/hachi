@@ -34,10 +34,15 @@ from hachi.gateway._provider_probe_guard import (
     ProbeTarget,
     pinned_get_capped,
     resolve_saved_key_for_probe,
+    saved_provider_if_base_url_matches,
 )
 from hachi.gateway.provider_routing import (
+    HIDDEN_VALUE,
     carry_provider_key_fields,
+    fill_hidden_headers,
+    forget_models_of,
     resolve_updated_model,
+    same_server,
     sync_routing_for_provider_update,
 )
 
@@ -77,7 +82,7 @@ def _mask_provider(name: str, ps: ProviderSettings) -> dict[str, Any]:
     are replaced with ``"***"``, because values may contain Authorization tokens or
     other credentials that must never be echoed back to the client.
     """
-    masked_headers = {k: "***" for k in (ps.headers or {})}
+    masked_headers = dict.fromkeys(ps.headers or {}, HIDDEN_VALUE)
     return {
         "name": name,
         "kind": ps.kind,
@@ -180,7 +185,7 @@ def add_or_update_provider(name: str, spec: dict[str, Any]) -> dict[str, Any]:
             model=resolve_updated_model(kind, model, previous),
             base_url=base_url,
             allowed_models=allowed_models,
-            headers=headers,
+            headers=fill_hidden_headers(headers, same_server(previous, kind, base_url)),
         )
         carry_provider_key_fields(
             ps,
@@ -231,6 +236,7 @@ def remove_provider(name: str) -> dict[str, Any]:
             raise ValueError(f"provider {name!r} not found")
 
         ps = config.providers.pop(name)
+        forget_models_of(ps, config)
 
         # Best-effort vault cleanup
         vault_key = f"provider.{name}.api_key"
@@ -465,11 +471,15 @@ def probe_provider(spec: dict[str, Any]) -> dict[str, Any]:
     base_url = str(spec.get("base_url") or "").strip()
     raw_key = str(spec.get("api_key") or "").strip()
     name = str(spec.get("name") or "").strip()
-    extra_headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
+    target = ProbeTarget(name=name, kind=kind, base_url=base_url)
+    extra_headers = fill_hidden_headers(
+        {str(k): str(v) for k, v in (spec.get("headers") or {}).items()},
+        saved_provider_if_base_url_matches(load_effective_config(), target, _preset_base),
+    )
 
     # BB-343: reuse a saved provider's key only when probing its configured base_url.
     api_key = raw_key or resolve_saved_key_for_probe(
-        ProbeTarget(name=name, kind=kind, base_url=base_url),
+        target,
         load_config=load_effective_config,
         preset_base=_preset_base,
         resolve_key=_resolve_key,
