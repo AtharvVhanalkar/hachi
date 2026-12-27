@@ -26,6 +26,7 @@ Until 1.0, a minor version can include breaking changes.
 - Saving a provider or permission setting during an answer no longer hides that answer: Stop, closing the chat, and leaving Hachi reach it, and the web UI shows the rest of it.
 - The text that had arrived before a spending limit ended an answer stays in the chat.
 - A message after an answer that you stopped before its first word works with providers that don't accept two questions in a row.
+  It also works after a call that failed and after an empty answer.
 - `hachi quickstart` and the agent's own settings tool change the model that chats use, also after you picked one in the web UI.
 - `hachi quickstart --base-url` works with `openai-compatible` and `ollama` too, and isn't ignored any more.
 - The last extra provider can be removed in the web UI, and chats no longer go to a removed provider.
@@ -61,6 +62,43 @@ Until 1.0, a minor version can include breaking changes.
 - Tries that broke off during the model's thinking or a tool call's arguments count toward the spend and the caps, and so does an image tool's model call that you stop.
 - Stopping while Hachi is still connecting to the model's server no longer counts a call.
 - A stopped call in a long conversation counts about what the provider bills, instead of up to 31 times as much.
+- When you switch a provider to another service in the web UI, the new key no longer goes to the old service's server.
+  The address, key, headers, and allowed models start fresh.
+- Running the setup wizard in the web UI again keeps your provider, its address, and its model, unless you enter a Claude key.
+- A folder or command that you add or remove under Permissions in the web UI also counts in open chats, after the reply that is running.
+- The Voice page shows the saved speech addresses, the names of their keys, and the servers that get your recordings and text.
+  You can clear each field.
+- When you change a speech address, Hachi doesn't send the old address's key to the new one.
+- Saving a setting doesn't turn off `HACHI_STT_MODEL`, `HACHI_TTS_MODEL`, or `HACHI_TTS_VOICE`.
+- When you change the model of an additional provider in the web UI, the tasks that used the old model use the new one.
+- An edit of a provider in the web UI keeps `stream_usage`, the retry settings, and the model overrides.
+- Saving the routing in the web UI changes only the tasks that you changed, and doesn't bring back a removed provider's model.
+- The gateway no longer answers with the values of provider headers when you save a setting, or with the header and environment values of MCP servers.
+- The Spend page shows every cap in force, names the environment variable that sets one, and says that an open conversation keeps its caps.
+- The Permissions page shows the folders and commands that Hachi may use, also after a reload, and says when all of them are allowed.
+- A folder or command from the safety level's defaults can be removed in the web UI.
+- A folder or command with a comma in its name is refused in the web UI, because it would allow each part, and one from before can be removed.
+- `hachi set` and `hachi secrets --set` say when a provider uses another key than the one you saved, and how to replace that one.
+- A Tavily key that you delete or replace is no longer used in open chats.
+- "Add provider" in the web UI suggests a free name, and refuses one that is taken instead of replacing that provider.
+- The setup wizard in the web UI checks a Claude key with the provider, and says when it was refused or couldn't be checked.
+- The setup wizard in the web UI stays open with your answers and the reason when the setup couldn't be saved, instead of saying "All set".
+- The settings no longer say that a higher setup tier unlocks memory, integrations, or advanced controls.
+- A tool server that you turned off, removed, and added again in the web UI is on after the next start.
+- When `settings.toml` can't be read, the settings in the web UI say so and why, instead of showing a provider and caps that aren't yours.
+- Two saves of settings at the same time, such as `hachi config-set` next to the web UI, no longer lose one of the changes or break `settings.toml`.
+- `HACHI_MODEL`, `HACHI_MAX_TOKENS`, and a provider that Hachi found through a key in the environment count for that run only.
+  Saving another setting no longer writes them into `settings.toml`.
+- `hachi setup` and `hachi quickstart --yes` keep the provider you chose, with its model, address, key, and headers.
+  Before, `hachi setup --permission-tier sandbox` could replace a server of your own with Anthropic.
+- While `settings.toml` can't be read, Hachi calls no model, and says which line is wrong.
+  Before, new chats in a running gateway, schedules, and channels went to the default provider, without your spending caps.
+- `hachi permissions` applies `--tier`, `--allow`, and `--block` together, and exits with status 1 when a folder isn't saved.
+  Stopping `hachi permissions --reset` halfway keeps your rules.
+- `hachi mcp add` says when the server is turned off, and `hachi mcp remove` no longer leaves it turned off for later.
+- The guide no longer says that Hachi reads a `.hachi/settings.toml` in a project folder, or that `memory.enable_session_history = false` stops it from saving conversations.
+  Neither ever had an effect, and the agent and the terminal UI no longer offer the second one.
+- Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.
 
 ## 0.4.1 - 2026-12-25
 

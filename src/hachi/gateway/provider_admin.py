@@ -1,7 +1,7 @@
 """Provider admin: pure config-layer functions for multi-provider management.
 
 Exposed via GatewayControlPlane injected handlers; called by FastAPI routes.
-All persistence goes through load_effective_config / write_global_config (no
+All persistence goes through load_effective_config / edit_saved_settings (no
 direct file I/O here).  Secrets are stored via CredentialVault, never in the
 config file.
 """
@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import threading
 from typing import Any, get_args
 
 import httpx
@@ -21,9 +20,10 @@ from hachi.core.config import (
     ProviderSettings,
     RoutingSettings,
     default_api_key_env_for,
+    edit_saved_settings,
     load_effective_config,
     read_env,
-    write_global_config,
+    use_provider_in_force,
 )
 from hachi.core.llm import BUNDLED_MODEL_DEFAULTS, Capability, RoutingPolicy
 from hachi.core.security import CredentialVault, ValidationResult, create_default_secret_store
@@ -32,6 +32,7 @@ from hachi.gateway._net_guard import validate_gateway_outbound_url
 from hachi.gateway._provider_probe_guard import (
     PinnedGetConfig,
     ProbeTarget,
+    find_saved_provider,
     pinned_get_capped,
     resolve_saved_key_for_probe,
     saved_provider_if_base_url_matches,
@@ -41,16 +42,12 @@ from hachi.gateway.provider_routing import (
     carry_provider_key_fields,
     fill_hidden_headers,
     forget_models_of,
-    resolve_updated_model,
-    same_server,
+    merge_provider_form,
+    refuse_old_address,
     sync_routing_for_provider_update,
 )
 
 logger = logging.getLogger(__name__)
-
-# Lock protecting all load→mutate→write critical sections to prevent lost-update
-# races between concurrent callers (e.g. two simultaneous PUT /config/providers).
-_CONFIG_LOCK = threading.Lock()
 
 # All valid provider kinds (derived from the Literal type so settings.py stays canonical)
 _VALID_KINDS: frozenset[str] = frozenset(get_args(ProviderKind))
@@ -137,7 +134,7 @@ def add_or_update_provider(name: str, spec: dict[str, Any]) -> dict[str, Any]:
         The masked provider entry after write.
 
     Raises:
-        ValueError: Invalid kind or empty name.
+        ValueError: Invalid kind, empty name, or the address of the provider it replaces.
     """
     name = name.strip()
     if not name:
@@ -151,17 +148,22 @@ def add_or_update_provider(name: str, spec: dict[str, Any]) -> dict[str, Any]:
             f"provider.kind must be one of: {', '.join(sorted(_VALID_KINDS))}; got {kind!r}"
         )
 
-    model = str(spec.get("model") or "").strip()
-    base_url: str | None = str(spec.get("base_url") or "").strip() or None
-    allowed_models: list[str] = [
-        str(m).strip() for m in (spec.get("allowed_models") or []) if str(m).strip()
-    ]
-    headers: dict[str, str] = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
+    form = ProviderSettings(
+        kind=kind,
+        model=str(spec.get("model") or "").strip(),
+        base_url=str(spec.get("base_url") or "").strip() or None,
+        allowed_models=[
+            str(m).strip() for m in (spec.get("allowed_models") or []) if str(m).strip()
+        ],
+        headers={str(k): str(v) for k, v in (spec.get("headers") or {}).items()},
+    )
     raw_api_key: str = str(spec.get("api_key") or "").strip()
 
-    with _CONFIG_LOCK:
-        config = load_effective_config()
-        previous = config.provider if name == "__primary__" else (config.providers or {}).get(name)
+    with edit_saved_settings() as config:
+        if name == "__primary__":
+            use_provider_in_force(config)
+        previous = find_saved_provider(config, name)
+        ps = merge_provider_form(previous, form)
 
         # Determine the vault key name for this provider's secret
         vault_key = f"provider.{name}.api_key"
@@ -178,15 +180,6 @@ def add_or_update_provider(name: str, spec: dict[str, Any]) -> dict[str, Any]:
             # provider still works if the vault is cleared (e.g. clean install).
             fallback_env = default_api_key_env_for(kind) or None
 
-        # Build the new ProviderSettings. Switching kind must not carry the
-        # previous provider's model id (BB-232).
-        ps = ProviderSettings(
-            kind=kind,
-            model=resolve_updated_model(kind, model, previous),
-            base_url=base_url,
-            allowed_models=allowed_models,
-            headers=fill_hidden_headers(headers, same_server(previous, kind, base_url)),
-        )
         carry_provider_key_fields(
             ps,
             api_key_ref=api_key_ref,
@@ -195,15 +188,14 @@ def add_or_update_provider(name: str, spec: dict[str, Any]) -> dict[str, Any]:
             kind=kind,
         )
 
+        sync_routing_for_provider_update(config, previous, ps)
         if name == "__primary__":
-            sync_routing_for_provider_update(config, previous, kind, ps.model)
             config.provider = ps
         else:
             if config.providers is None:
                 config.providers = {}
             config.providers[name] = ps
 
-        write_global_config(config)
     return _mask_provider(name, ps)
 
 
@@ -230,8 +222,7 @@ def remove_provider(name: str) -> dict[str, Any]:
     if not re.match(r"^[A-Za-z0-9_-]+$", name):
         raise ValueError("provider name must be alphanumeric/_/- only")
 
-    with _CONFIG_LOCK:
-        config = load_effective_config()
+    with edit_saved_settings() as config:
         if name not in (config.providers or {}):
             raise ValueError(f"provider {name!r} not found")
 
@@ -247,7 +238,6 @@ def remove_provider(name: str) -> dict[str, Any]:
         except Exception:
             pass
 
-        write_global_config(config)
     return {"ok": True, "name": name}
 
 
@@ -303,9 +293,7 @@ def set_routing(default_model: str, capabilities: dict[str, list[str]]) -> dict[
     Returns:
         The new get_routing() snapshot.
     """
-    with _CONFIG_LOCK:
-        config = load_effective_config()
-
+    with edit_saved_settings() as config:
         # Validate capability keys
         valid_cap_names = {c.value for c in Capability}
         filtered: dict[str, list[str]] = {}
@@ -320,11 +308,11 @@ def set_routing(default_model: str, capabilities: dict[str, list[str]]) -> dict[
             config.routing = RoutingSettings()
 
         # The form shows the provider's model when the settings name no default (BB-548).
+        shown = load_effective_config().provider.model
         default = default_model.strip() or config.routing.default_model
-        config.routing.default_model = None if default == config.provider.model else default
+        config.routing.default_model = None if default == shown else default
         config.routing.capabilities = filtered
 
-        write_global_config(config)
     return get_routing()
 
 
@@ -494,6 +482,7 @@ def probe_provider(spec: dict[str, Any]) -> dict[str, Any]:
         return {"ok": ok, "detail": detail, "models": models}
 
     try:
+        refuse_old_address(find_saved_provider(load_effective_config(), name), kind, base_url)
         if kind == "ollama":
             root = base_url.rstrip("/") or "http://localhost:11434"
             if root.endswith("/v1"):

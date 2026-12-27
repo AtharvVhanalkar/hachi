@@ -20,7 +20,7 @@ from hachi.cli.stop_signals import finish_first, ignore_repeats, stop_as_with_ct
 from hachi.core.config import (
     default_api_key_env_for,
     get_hachi_paths,
-    load_effective_config,
+    load_usable_config,
     read_env,
     set_env_default,
 )
@@ -84,7 +84,7 @@ def _gateway_readiness_probe() -> tuple[bool, list[str], dict[str, str]]:
     try:
         from hachi.core.config import provider_requires_api_key
 
-        cfg = load_effective_config()
+        cfg = load_usable_config()
         kind = (getattr(cfg.provider, "kind", None) or "anthropic").strip().lower()
         api_key_env = getattr(cfg.provider, "api_key_env", None)
         base_url = getattr(cfg.provider, "base_url", None)
