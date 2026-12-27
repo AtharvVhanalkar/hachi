@@ -3832,6 +3832,14 @@ for (const logo of logos) {
 - Avoid: let in-flight worker completion writes handle a closed persistent queue connection cleanly instead of raising `ProgrammingError` during shutdown, and don't trigger idle sweeps after `_stop_event` is set.
 - Locked by: `tests/test_p2_02_job_queue.py` (`test_job_finishing_after_stop_and_shutdown_saves_result_and_runs_once`, `test_failing_job_after_stop_and_shutdown_persists_retry_without_error`, `test_func_job_finishing_after_stop_and_shutdown_logs_no_error`, `test_late_retry_after_shutdown_does_not_clobber_second_queue_claim`, `test_late_result_after_shutdown_respects_second_queue_ownership`).
 
+### BB-1400: `--repl` silently ignored `--continue` and `--resume`
+
+- Symptom: running `hachi run --repl --continue`, `hachi run --repl --resume`, `hachi --repl --continue`, or `hachi --repl --resume` always started a fresh conversation instead of resuming the selected session.
+- Root cause: `_launch_assistant` in `src/hachi/cli/launch.py` branched into `_run_repl()` before calling `_resolve_resume_target(resume=resume, continue_latest=continue_latest)`, and `_run_repl` did not accept or forward `resume_session_id` to `boot_agent`.
+- Fix: resolved `resume_id` before branching on `repl`, added `resume_session_id: str | None = None` to `_run_repl`, and passed `resume_session_id=resume_id` through to `boot_agent`.
+- Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
+- Locked by: `tests/unit/cli/test_repl_resume.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
