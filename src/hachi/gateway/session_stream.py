@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import anyio
 from fastapi import Request
 
+from hachi.core.security import get_approval_registry
 from hachi.gateway._stream_wake import EventBusWakeSignal
 from hachi.gateway.control_plane import (
     GatewayControlPlane,
@@ -38,6 +39,16 @@ def _format_sse_event(event: dict[str, object]) -> str:
     return f"id: {event['sequence']}\nevent: {event['event_type']}\ndata: {json.dumps(event)}\n\n"
 
 
+def _handle_disconnect(control_plane: GatewayControlPlane, session_id: str) -> None:
+    """Interrupt the session's turn, unless it waits for an approval.
+
+    The person may have left the chat to answer the request on the approvals screen.
+    The request still times out if nobody does.
+    """
+    if not get_approval_registry().pending_for(session_id):
+        control_plane.interrupt(session_id)
+
+
 async def session_event_stream(
     control_plane: GatewayControlPlane, request: Request, session_id: str, window: StreamWindow
 ) -> AsyncIterator[str]:
@@ -45,9 +56,10 @@ async def session_event_stream(
 
     Wakes immediately when the process ``EventBus`` publishes an event, falling back
     to ``window.poll_interval`` for keepalives and idle expiry. Ends after
-    ``window.max_idle_cycles`` idle intervals, when the client disconnects (cancelling
-    the active turn only when ``window.interrupt_on_disconnect`` is ``True``), or when
-    the session closes.
+    ``window.max_idle_cycles`` idle intervals (polls while an approval request waits
+    don't count as idle), when the client disconnects (cancelling the active turn only
+    when ``window.interrupt_on_disconnect`` is ``True`` and no approval is pending), or
+    when the session closes.
     """
     cursor = window.after
     idle = 0
@@ -60,7 +72,7 @@ async def session_event_stream(
         while True:
             if await request.is_disconnected():
                 if window.interrupt_on_disconnect:
-                    await anyio.to_thread.run_sync(control_plane.interrupt, session_id)
+                    await anyio.to_thread.run_sync(_handle_disconnect, control_plane, session_id)
                 break
 
             wake.reset()
@@ -90,12 +102,13 @@ async def session_event_stream(
                 continue
 
             if deadline is None or loop.time() >= deadline:
-                idle += 1
+                idle += 0 if get_approval_registry().pending_for(session_id) else 1
                 if idle >= window.max_idle_cycles:
                     break
                 yield ": keepalive\n\n"
                 if window.poll_interval <= 0.0:
                     deadline = None
+                    await asyncio.sleep(0)
                     continue
                 deadline = loop.time() + window.poll_interval
 

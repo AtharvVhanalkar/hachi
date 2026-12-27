@@ -1,4 +1,4 @@
-"""Device Permission Gate.
+"""Device permission gate.
 
 The single enforcement layer for all device access in Hachi.
 Reads ~/.hachi/device-permissions.og on boot and gates every tool call
@@ -19,12 +19,16 @@ import os
 import shlex
 import sys
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
 from hachi.core.config import get_hachi_paths
+from hachi.core.security._blocked_folders import blocked_folder_exposure, is_inside, unwrapped
+from hachi.core.security._command_policy import refuse_command, refuse_repository_write
+from hachi.core.security._read_only_tier import is_read_only, refuse_changes, refuse_operation
+from hachi.core.security._tier_rules import limit_rules, read_rules, tier_of
 
 # ==========================================
 # Data Models (Immutable)
@@ -39,10 +43,17 @@ class PermissionResult:
         allowed: Whether the operation is permitted.
         reason: Human-readable explanation. Shown to the LLM on denial
                 so it can inform the user what to change.
+        final: Whether the denial is a hard restriction that no approval can lift.
     """
 
     allowed: bool
     reason: str
+    final: bool = False
+
+    @classmethod
+    def refused(cls, reason: str) -> "PermissionResult":
+        """Return a denial that no approval can lift."""
+        return cls(False, reason, final=True)
 
 
 @dataclass(frozen=True)
@@ -232,14 +243,15 @@ _DEFAULT_BLOCKED = (
 # Tier Default Configurations
 # ==========================================
 # Each tier defines the default config values per permission category.
-# User-provided values in device-permissions.og override these.
+# User-provided values in device-permissions.og override these, except that the sandbox
+# tier is always read-only.
 
 _TIER_DEFAULTS: dict[str, dict[str, dict[str, str]]] = {
     "sandbox": {
         "filesystem": {
             "allowed_paths": str(_HOME / "Desktop"),
             "blocked_paths": ", ".join(str(p) for p in _DEFAULT_BLOCKED),
-            "allow_write": "true",
+            "allow_write": "false",
             "allow_delete": "false",
             "max_file_size_mb": "50",
         },
@@ -364,31 +376,14 @@ class PermissionGate:
             return f"Permission Denied: {result.reason}"
     """
 
-    def __init__(self, permissions_file: Path):
+    def __init__(self, permissions_file: Path, *, at_most: Iterable[str] = ()):
         """Parse device-permissions.og and build immutable rule sets.
 
-        Falls back to Sandbox defaults if the file is missing or malformed.
+        Falls back to Sandbox defaults if the file is missing or malformed. The tier is
+        never looser than any tier in *at_most*.
         """
-        node_map: dict = {}
-
-        if permissions_file.exists():
-            try:
-                from hachi.og_engine.parser import parse_og_file
-
-                og_file = parse_og_file(str(permissions_file))
-                node_map = {n.name: n for n in og_file.nodes}
-            except Exception as e:
-                import logging
-
-                logger = logging.getLogger(__name__)
-                logger.error("Failed to parse device permissions: %s", e)
-                # Malformed file → Sandbox fallback
-
-        # Determine tier
-        device_node = node_map.get("device_access")
-        self._tier = device_node.config.get("tier", "sandbox") if device_node else "sandbox"
-        if self._tier not in _TIER_DEFAULTS:
-            self._tier = "sandbox"
+        node_map = limit_rules(read_rules(permissions_file), at_most, _TIER_DEFAULTS)
+        self._tier = tier_of(node_map, _TIER_DEFAULTS)
 
         # Build immutable rule sets
         self._fs = self._build_filesystem_rules(node_map)
@@ -406,13 +401,14 @@ class PermissionGate:
         allow_all = raw_allowed.strip() == "*"
         allowed = () if allow_all else tuple(_resolve_path(p) for p in _parse_csv(raw_allowed))
         blocked = tuple(_resolve_path(p) for p in _parse_csv(raw_blocked))
+        changes = not is_read_only(self._tier)
 
         return FilesystemRules(
             allowed_paths=allowed,
             blocked_paths=blocked,
             allow_all=allow_all,
-            allow_write=cfg.get("allow_write", "true").lower() == "true",
-            allow_delete=cfg.get("allow_delete", "false").lower() == "true",
+            allow_write=changes and cfg.get("allow_write", "true").lower() == "true",
+            allow_delete=changes and cfg.get("allow_delete", "false").lower() == "true",
             max_file_size_mb=int(cfg.get("max_file_size_mb", "50")),
         )
 
@@ -451,6 +447,12 @@ class PermissionGate:
         )
 
     # ── Internal Helpers ──
+
+    def _allow_unless(self, refusal: str | None, reason: str) -> PermissionResult:
+        """Allow with ``reason``, unless there is a refusal and the tier isn't unrestricted."""
+        if refusal is not None and self._tier != "unrestricted":
+            return PermissionResult(allowed=False, reason=refusal)
+        return PermissionResult(allowed=True, reason=reason)
 
     def _check_path_args(
         self, arg_tokens: list[str], *, assume_paths: bool = False
@@ -504,8 +506,8 @@ class PermissionGate:
             except Exception:
                 continue
             for bp in self._fs.blocked_paths:
-                if _is_subpath(resolved, bp):
-                    return PermissionResult(False, "Access to blocked path denied.")
+                if is_inside(resolved, bp):
+                    return PermissionResult.refused("Access to blocked path denied.")
         return None
 
     # ── Public Check Methods ──
@@ -519,7 +521,7 @@ class PermissionGate:
 
         Evaluation order:
             1. Resolve to canonical absolute path.
-            2. Blocked paths check → DENY (always wins).
+            2. Blocked paths, and any change in the sandbox tier → DENY (always wins).
             3. Allow-all check → proceed to operation check.
             4. Allowed paths check → if match, proceed to operation check.
             5. Default → DENY.
@@ -531,19 +533,20 @@ class PermissionGate:
         # UNC paths (\\server\share or //server/share) bypass blocked-path checks
         # because they resolve to network locations that cannot be matched against
         # the local allowed_paths list.
-        if _is_unc(path):
-            return PermissionResult(False, "UNC network paths are not permitted.")
+        refusal = "UNC network paths are not permitted." if _is_unc(path) else None
+        refusal = refusal or refuse_operation(self._tier, operation)
+        if refusal is not None:
+            return PermissionResult.refused(refusal)
 
         try:
             resolved = _resolve_path(path)
         except Exception:
-            return PermissionResult(False, f"Invalid path: '{path}'.")
+            return PermissionResult.refused(f"Invalid path: '{path}'.")
 
         # 1. Blocked paths always win
         for bp in self._fs.blocked_paths:
-            if _is_subpath(resolved, bp):
-                return PermissionResult(
-                    False,
+            if is_inside(resolved, bp):
+                return PermissionResult.refused(
                     f"'{resolved}' is inside blocked directory '{bp}'. "
                     f"This restriction cannot be overridden.",
                 )
@@ -561,12 +564,12 @@ class PermissionGate:
                 False,
                 f"'{resolved}' is not in your allowed directories. "
                 f"Add it to allowed_paths in {permissions_hint()}.",
+                final=operation == "write" and not self._fs.allow_write,
             )
 
         # 3. Operation-specific checks
         if operation == "write" and not self._fs.allow_write:
-            return PermissionResult(
-                False,
+            return PermissionResult.refused(
                 f"Write operations are disabled. Set allow_write=true in {permissions_hint()}.",
             )
 
@@ -576,30 +579,58 @@ class PermissionGate:
                 f"Delete operations are disabled. Set allow_delete=true in {permissions_hint()}.",
             )
 
-        if operation in {"read", "write"}:
-            # exists()/is_file()/stat() are all stat() calls, so all of them sit inside
-            # the handler. Outside it, a broken stat would propagate OSError out of the
-            # gate and crash the caller instead of denying, and an unreadable size would
-            # count as 0, failing OPEN on an unverifiable file.
-            # The size gate exists to fail closed, so deny here.
-            max_bytes = self._fs.max_file_size_mb * 1024 * 1024
-            try:
-                is_file = resolved.exists() and resolved.is_file()
-                current_size = resolved.stat().st_size if is_file else 0
-            except OSError as exc:
-                return PermissionResult(
-                    False,
-                    f"Cannot determine the size of '{resolved}': {exc}. "
-                    "Operation refused to avoid acting on an unverified file.",
-                )
-            if is_file and current_size > max_bytes:
-                return PermissionResult(
-                    False,
-                    f"'{resolved}' exceeds max_file_size_mb={self._fs.max_file_size_mb}. "
-                    f"Reduce file size or increase max_file_size_mb in {permissions_hint()}.",
-                )
+        oversized = self.size_denial(resolved) if operation in {"read", "write"} else None
+        if oversized is not None:
+            return oversized
 
-        return PermissionResult(True, f"Path '{resolved}' is accessible for '{operation}'.")
+        refusal = refuse_repository_write(resolved, operation)
+        reason = f"Path '{resolved}' is accessible for '{operation}'."
+        return self._allow_unless(refusal, reason)
+
+    def size_denial(self, resolved: Path) -> PermissionResult | None:
+        """Return a denial if the file at *resolved* is over the size limit, else None."""
+        # exists()/is_file()/stat() are all stat() calls, so all of them sit inside
+        # the handler. Outside it, a broken stat would propagate OSError out of the
+        # gate and crash the caller instead of denying, and an unreadable size would
+        # count as 0, failing OPEN on an unverifiable file.
+        # The size gate exists to fail closed, so deny here.
+        max_bytes = self._fs.max_file_size_mb * 1024 * 1024
+        try:
+            is_file = resolved.exists() and resolved.is_file()
+            current_size = resolved.stat().st_size if is_file else 0
+        except OSError as exc:
+            return PermissionResult.refused(
+                f"Cannot determine the size of '{resolved}': {exc}. "
+                "Operation refused to avoid acting on an unverified file.",
+            )
+        if is_file and current_size > max_bytes:
+            return PermissionResult.refused(
+                f"'{resolved}' exceeds max_file_size_mb={self._fs.max_file_size_mb}. "
+                f"Reduce file size or increase max_file_size_mb in {permissions_hint()}.",
+            )
+        return None
+
+    def hard_command_denial(self, command: str, cwd: Path) -> PermissionResult | None:
+        """Return a denial if *command* reaches something no approval can open, else None."""
+        exposure = blocked_folder_exposure(command, cwd, self._fs.blocked_paths)
+        return PermissionResult.refused(exposure) if exposure is not None else None
+
+    def blocked_pattern_denial(self, command: str) -> PermissionResult | None:
+        """Return a denial if *command* matches a blocked command pattern, else None."""
+        cmd_tokens_lower = command.strip().lower().split()
+
+        # Blocked commands: multi-token patterns use order-insensitive token matching;
+        # single-token patterns match the token anywhere in the command (covers compound
+        # commands like "echo foo && shutdown /r /t 0").
+        for bc in self._term.blocked_commands:
+            bc_tokens = bc.lower().split()
+            if bc_tokens and all(t in cmd_tokens_lower for t in bc_tokens):
+                return PermissionResult(
+                    False,
+                    f"'{bc}' is a blocked command pattern. "
+                    f"This restriction is in place for your safety.",
+                )
+        return None
 
     def check_command(self, command: str) -> PermissionResult:
         """Check if a terminal command is allowed to execute.
@@ -609,46 +640,27 @@ class PermissionGate:
 
         Evaluation order:
             1. Is terminal enabled? → DENY if not.
-            2. Check blocked_commands (substring match) → DENY.
+            2. Check blocked_commands (substring match), and in the sandbox tier
+               any command that may change something → DENY.
             3. Is allowed_commands '*'? → ALLOW.
-            4. Check allowed_commands (prefix match) → ALLOW.
+            4. Check allowed_commands (exact name), then the safe forms of that
+               command (``refuse_command``) → ALLOW.
             5. Default → DENY.
 
         Returns:
             PermissionResult with .allowed and .reason.
         """
         if not self._term.enabled:
-            return PermissionResult(
-                False,
+            return PermissionResult.refused(
                 f"Terminal access is disabled in '{self._tier}' tier. "
                 f"Set terminal enabled=true in {permissions_hint()}.",
             )
 
-        cmd_lower = command.strip().lower()
-        cmd_tokens_lower = cmd_lower.split()
-
-        # Blocked commands: multi-token patterns use order-insensitive token matching;
-        # single-token patterns use exact name match against the first token.
-        for bc in self._term.blocked_commands:
-            bc_lower = bc.lower()
-            bc_tokens = bc_lower.split()
-            if len(bc_tokens) > 1:
-                # Multi-token pattern: every pattern token must appear in the command tokens
-                if all(t in cmd_tokens_lower for t in bc_tokens):
-                    return PermissionResult(
-                        False,
-                        f"'{bc}' is a blocked command pattern. "
-                        f"This restriction is in place for your safety.",
-                    )
-            else:
-                # Single-token pattern: match the token anywhere in the command
-                # (covers compound commands like "echo foo && shutdown /r /t 0")
-                if bc_lower in cmd_tokens_lower:
-                    return PermissionResult(
-                        False,
-                        f"'{bc}' is a blocked command pattern. "
-                        f"This restriction is in place for your safety.",
-                    )
+        change = refuse_changes(self._tier, command)
+        blocked = PermissionResult.refused(change) if change else None
+        blocked = blocked or self.blocked_pattern_denial(command)
+        if blocked is not None:
+            return blocked
 
         # Allow-all shortcut
         if self._term.allow_all:
@@ -751,7 +763,7 @@ class PermissionGate:
                 if blocked_result is not None:
                     return blocked_result
 
-                return PermissionResult(True, f"Command '{ac}' is allowed.")
+                return self._allow_unless(refuse_command(command), f"Command '{ac}' is allowed.")
 
         return PermissionResult(
             False,
@@ -804,8 +816,7 @@ class PermissionGate:
             return PermissionResult(True, "MCP servers unrestricted by tier.")
         if name in self._mcp.server_allowlist:
             return PermissionResult(True, "MCP server explicitly allow-listed.")
-        return PermissionResult(
-            False,
+        return PermissionResult.refused(
             f"Untrusted MCP server {name!r} is not approved for tier "
             f"{self._tier!r}. Add it to [mcp_servers] allowed_servers in "
             "device-permissions.og to enable it.",
@@ -897,12 +908,14 @@ class InteractivePermissionGate:
         base_gate: PermissionGate,
         approval_handler: Callable[[PermissionRequest], PermissionDecision] | None = None,
         event_emitter: Callable[[str, dict[str, str]], None] | None = None,
+        attended: Callable[[], bool] = lambda: True,
     ):
         self._base = base_gate
         self._approval_handler = approval_handler
         self._emit = event_emitter or (lambda *_a, **_kw: None)
         self._allowed_session_paths: set[tuple[str, str]] = set()
-        self._allowed_session_commands: set[str] = set()
+        self._attended = attended
+        self._allowed_session_commands: set[tuple[str, Path, str]] = set()
 
     @property
     def summary(self) -> str:
@@ -937,11 +950,7 @@ class InteractivePermissionGate:
         return self._base.get_system_prompt_injection()
 
     def _request_decision(
-        self,
-        operation: str,
-        tool: str,
-        target: str,
-        reason: str,
+        self, operation: str, tool: str, target: str, reason: str
     ) -> PermissionDecision:
         request = PermissionRequest(
             request_id=uuid.uuid4().hex,
@@ -952,27 +961,15 @@ class InteractivePermissionGate:
             policy_summary=self._base.summary,
         )
 
-        self._emit(
-            "permission.requested",
-            {
-                "request_id": request.request_id,
-                "operation": operation,
-                "tool": tool,
-                "target": target,
-                "reason": reason,
-                "policy_summary": request.policy_summary,
-            },
-        )
+        payload = {key: value for key, value in asdict(request).items() if value is not None}
+        self._emit("permission.requested", payload)
 
-        if not self._approval_handler:
-            decision = PermissionDecision(action="deny", rationale="No approval handler available")
-        else:
-            try:
-                decision = self._approval_handler(request)
-            except Exception as exc:
-                decision = PermissionDecision(
-                    action="deny", rationale=f"Approval handler failed: {exc}"
-                )
+        try:
+            decision = self._approval_handler(request)
+        except Exception as exc:
+            decision = PermissionDecision(
+                action="deny", rationale=f"Approval handler failed: {exc}"
+            )
 
         self._emit(
             "permission.decided",
@@ -988,58 +985,66 @@ class InteractivePermissionGate:
 
         return decision
 
+    def _can_ask(self) -> bool:
+        return self._approval_handler is not None and self._attended()
+
+    def preview_path(self, path: str, operation: str) -> PermissionResult:
+        """Return the verdict on *path* without asking anyone."""
+        result = self._base.check_path(path, operation)
+        if result.allowed or result.final:
+            return result
+        target = _resolve_path(path)
+        if self._can_ask() and (operation, str(target)) in self._allowed_session_paths:
+            result = PermissionResult(True, "Allowed for current runtime session.")
+        oversized = self._base.size_denial(target) if operation in {"read", "write"} else None
+        return oversized or result
+
     def check_path(self, path: str, operation: str) -> PermissionResult:
-        try:
-            resolved_target = str(_resolve_path(path))
-        except Exception:
-            resolved_target = path
-        if (operation, resolved_target) in self._allowed_session_paths:
+        result = self.preview_path(path, operation)
+        if result.allowed or result.final or not self._can_ask():
+            return result
+        target = str(_resolve_path(path))
+        decision = self._request_decision(operation, "filesystem", target, result.reason)
+        if decision.action == "deny":
+            return PermissionResult(False, decision.rationale or result.reason)
+        if str(_resolve_path(path)) != target:
+            return PermissionResult.refused(f"'{path}' changed while the request was waiting.")
+        if decision.action == "approve":  # "allow_once" asks again next time.
+            self._allowed_session_paths.add((operation, target))
+        return PermissionResult(True, "Approved by operator.")
+
+    def check_command(
+        self, command: str, cwd: str | None = None, concerns: Sequence[str] = ()
+    ) -> PermissionResult:
+        """Check a command, and ask once if it or one of its paths needs approval.
+
+        Args:
+            command: The command line, or the shell and the script it runs.
+            cwd: The folder the command runs in, which the request then names.
+            concerns: Why the command's paths need approval, one reason for each.
+        """
+        verdict = self._base.check_command(command)
+        if verdict.final or (verdict.allowed and not concerns):
+            return verdict
+        hidden = self._base.blocked_pattern_denial(unwrapped(command))
+        reasons = [result.reason for result in (verdict, hidden) if result and not result.allowed]
+        reason = " ".join(dict.fromkeys([*reasons, *concerns]))
+        if not self._can_ask():
+            return PermissionResult(False, reason)
+        folder = _resolve_path(cwd or ".")
+        denial = self._base.hard_command_denial(command, folder)
+        if denial is not None:
+            return denial
+        approval = (command.strip(), folder, reason)  # A new reason asks again.
+        if approval in self._allowed_session_commands:
             return PermissionResult(True, "Allowed for current runtime session.")
-
-        base_result = self._base.check_path(path, operation)
-        if base_result.allowed:
-            return base_result
-
-        decision = self._request_decision(
-            operation=operation,
-            tool="filesystem",
-            target=resolved_target,
-            reason=base_result.reason,
-        )
-
-        if decision.action == "approve":
-            self._allowed_session_paths.add((operation, resolved_target))
-            return PermissionResult(True, "Approved for session by operator.")
-        if decision.action == "allow_once":
-            # allow_once is single-use: do NOT add to the session set, so
-            # the next identical request is sent to the approval handler again.
-            return PermissionResult(True, "Allowed once by operator.")
-        return PermissionResult(False, decision.rationale or base_result.reason)
-
-    def check_command(self, command: str) -> PermissionResult:
-        normalized = command.strip()
-        if normalized in self._allowed_session_commands:
-            return PermissionResult(True, "Allowed for current runtime session.")
-
-        base_result = self._base.check_command(command)
-        if base_result.allowed:
-            return base_result
-
-        decision = self._request_decision(
-            operation="execute",
-            tool="run_terminal_command",
-            target=normalized,
-            reason=base_result.reason,
-        )
-
-        if decision.action == "approve":
-            self._allowed_session_commands.add(normalized)
-            return PermissionResult(True, "Approved for session by operator.")
-        if decision.action == "allow_once":
-            # allow_once is single-use: do NOT add to the session set, so
-            # the next identical request is sent to the approval handler again.
-            return PermissionResult(True, "Allowed once by operator.")
-        return PermissionResult(False, decision.rationale or base_result.reason)
+        shown = reason if cwd is None else f"{reason} Working directory: {folder}"
+        decision = self._request_decision("execute", "run_terminal_command", approval[0], shown)
+        if decision.action == "deny":
+            return PermissionResult(False, decision.rationale or reason)
+        if decision.action == "approve":  # "allow_once" asks again next time.
+            self._allowed_session_commands.add(approval)
+        return PermissionResult(True, "Approved by operator.")
 
     def require_action(self, action: str, summary: str, detail: str = "") -> PermissionResult:
         """Gate a destructive/outbound action through the TUI approval handler.
@@ -1059,12 +1064,10 @@ class InteractivePermissionGate:
         Returns:
             :class:`PermissionResult` with ``allowed`` and ``reason`` set.
         """
-        decision = self._request_decision(
-            operation="action",
-            tool=action,
-            target=summary,
-            reason=detail or summary,
-        )
+        verdict = self._base.require_action(action, summary, detail)
+        if verdict.allowed or not self._can_ask():
+            return verdict
+        decision = self._request_decision("action", action, summary, detail or summary)
         if decision.action in ("approve", "allow_once"):
             return PermissionResult(True, decision.rationale or "approved by operator")
         return PermissionResult(False, decision.rationale or "denied by operator")

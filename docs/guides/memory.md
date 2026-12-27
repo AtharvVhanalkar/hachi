@@ -7,13 +7,13 @@ This guide covers how Hachi remembers things across turns and sessions, what get
 | Layer | Store | Lifetime | Code |
 |---|---|---|---|
 | Active context | in-process message history | current session, compacted | `core/memory/_session.py` (`MemoryManager`) |
-| SessionStore | SQLite transcript (`sessions.db`) | durable, per session | `core/sessions/_store.py` |
+| Past conversations | SQLite transcript (`sessions.db`), searchable word for word | until you delete the session | `core/sessions/` |
 | Long-term memory | `.og` memory files, with a SQLite index beside them | durable, long-lived facts | `core/memory/` |
 
 Long-term memory lives in the `.og` memory files under the memory folder (`hachi doctor` shows where):
 
-- `profile.og`: stable facts about the user, at most 25.
-- `agent.og`: directives about the agent's own behavior, at most 25.
+- `profile.og`: stable facts about the user.
+- `agent.og`: directives about the agent's own behavior.
 - `core_memory.og` and the other files: workspace and task facts.
 - `journal/<session>.og`: one episode per past session.
 
@@ -53,20 +53,48 @@ Every write goes through the memory guard first; a blocked one is kept in `memor
 
 1. Auto-sync: after every clean turn, `sync_turn` queues a durable `extract_fact` job (`core/runtime/job_handlers.py`).
    The job asks the model for typed nodes (facts, preferences, rules, and so on) and writes them to the memory files through `MemoryWriter`, which refreshes the index so the next turn can recall them.
+   The model is the one in `[provider]`, or the one you name for `compaction` in [`[routing.capabilities]`](configuration.md#routing).
    Exchanges under 30 characters are skipped, and `_is_substantive_fact` drops extracted facts that are trivial, such as "ok" or "thanks".
 2. Tools: `core_save_memory` saves workspace facts, and `core_save_user_profile` saves profile facts, through the session's memory provider.
    `/remember` and `POST /memory/facts` do the same.
 3. Episodes: when a session ends, its turns are digested into an episode in `journal/<session>.og`.
 
-`MemoryWriter` skips a node whose name is already in its file.
-The profiles hold at most 25 facts each; a save past that is refused, so the agent has to remove one first.
+A node whose name is already in its file gets the new text.
+Each profile holds at most 200 facts that someone asked to save; a save past that is refused, so the agent has to remove one first.
+Facts that Hachi saves on its own from chats don't count.
+One process at a time changes the memory files, with a lock beside the memory folder.
+
+A fact that stopped being true can stay in its file as history:
+
+```text
+::node[user-city]
+->[:role=preference]
+->[:valid_until=2026-06-02T10:15:00Z]
+::dense
+The user lives in Pune.
+```
+
+After that time, recall, the session snapshot, the Memory screen, and the limit of 200 leave the fact out.
+A date without a time ends at midnight UTC, at the start of that day.
+A fact that took its place names it in a `supersedes` edge.
+You can add `valid_until` by hand, and `MemoryWriter.replace_node` writes both edges.
 
 ## Reading and recall
 
-- Per-turn recall: the memory files are searched with the user's message (`top_k=5`), and the results go into the per-turn (non-cached) system block.
-  On turns after the first, this runs as a background prefetch keyed to the prior turn's message and is consumed at the next turn's start, hiding latency.
-  Up to `memory.episodic_top_k` past-session episodes follow the facts, and `memory.graph_recall` adds a short graph-expanded section.
-- Session snapshot: the user profile from `profile.og`, the agent's directives from `agent.og`, and the eight newest facts, newest first, go into the session-stable, prefix-cached system block.
+- Per-turn recall ([ADR-0011](../architecture/adr/0012-recall-what-was-said.md)): the message you just sent is searched for in the memory files and in every past conversation.
+  Up to 5 facts and 50 messages, most of them as short excerpts, go into the per-turn (non-cached) system block, sorted by date, each with its date and who said it.
+  A long message is cut to the part that matches, and messages still in the conversation aren't repeated.
+  `memory.graph_recall` adds a short graph-expanded section.
+- What isn't recalled on its own, because planted text could come back that way:
+  - text the memory guard flags, and the text of an attached file
+  - messages from a channel, an app that uses the API, a schedule, or a resumed task
+  - answers from a conversation that had held any of those, or had used the web, a file, or a connected service, by then
+
+  The agent can still find them with `core_search_sessions`.
+- A deleted conversation is gone from recall at once.
+- Up to `memory.episodic_top_k` past-session episodes follow while there is room.
+- Session snapshot: 25 facts from `profile.og`, 25 directives from `agent.og`, and the eight newest other facts, newest first, go into the session-stable, prefix-cached system block.
+  In the two profiles, facts that someone asked to save come before those from chats.
   `core/memory/_snapshot.py` builds it and drops any fact the memory guard flags, since the files can be edited by hand.
 - Profiles: `core_delete_memory`, `core_delete_user_profile`, and `DELETE /memory/facts/{id}` remove a node from its file; ids look like `profile:pref-1a2b3c` or `core_memory:fact-1a2b3c`.
 - The Memory screen (`GET /memory`) lists three groups, through `core/memory/_listing.py`: about you, about Hachi, and the workspace, with the blocked writes from `memory_records.db`.
