@@ -4290,13 +4290,6 @@ for (const logo of logos) {
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
 
-### BB-1432: Gateway SSE streams busy-polled every 50 ms and passive tab disconnects interrupted running turns
-
-- Symptom: `session_event_stream` and `stream_chat_turn` spawned background 50 ms `asyncio.sleep(0.05)` loops even when idle, `session_event_stream` slept for the full `poll_interval` without waking on `EventBus` publishes, `GET /sessions/{session_id}/stream` cancelled the active agent turn whenever a browser tab closed or reconnected, and `session_event_stream` called synchronous `control_plane.interrupt` directly on the event loop thread.
-- Root cause: `_poll_trigger` in `src/hachi/gateway/session_stream.py` and `_sse_trigger` in `src/hachi/gateway/openai_chat.py` signaled an `asyncio.Event` on a 50 ms timer instead of subscribing to `ProcessSharedServices.event_bus`, and `session_event_stream` coupled disconnect handling to unconditional synchronous `control_plane.interrupt(session_id)`.
-- Fix: added `EventBusWakeSignal` in `src/hachi/gateway/_stream_wake.py` to bridge `EventBus.publish` into `asyncio.Event` with automatic unsubscribe on stream exit; replaced the 50 ms timer tasks in `src/hachi/gateway/session_stream.py` and `src/hachi/gateway/openai_chat.py` with `EventBusWakeSignal` (plus immediate `turn_done` wakeup in `stream_chat_turn`); added `StreamWindow.interrupt_on_disconnect` (default `True`, set to `False` in `src/hachi/gateway/routes/sessions.py`); and offloaded `control_plane.interrupt` via `anyio.to_thread.run_sync`.
-- Avoid: don't drive SSE streams with fixed 50 ms sleep loops when `ProcessSharedServices.event_bus` is available, don't cancel active session turns on passive `GET /sessions/{id}/stream` tab disconnects (use `POST /sessions/{id}/interrupt`), and don't call `control_plane.interrupt` directly on the asyncio event loop.
-- Locked by: `tests/test_sse_eventbus_push_and_disconnect.py`.
 ### BB-1428: Two Hachi processes that started together could fail on a new installation
 
 - Symptom: When `hachi serve` and `hachi run` started at the same moment for the first time, one of them could stop with `database is locked`, `table mem_fts already exists`, or `duplicate column name`.
@@ -11464,6 +11457,15 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: It reads pages of 100 until it has `limit` issues, up to 1,000 entries, and says so when it stops there.
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
+
+### BB-1453: A quiet gateway SSE turn polled about 20 times a second
+
+- Symptom: While a turn ran and the model was quiet, `session_event_stream` read the session event log every 50 ms.
+  When a client disconnected, `_handle_disconnect` called `control_plane.interrupt` on the asyncio event loop thread.
+- Root cause: `session_event_stream` in `src/hachi/gateway/session_stream.py` slept for `_BUSY_PAUSE_SECONDS` whenever a session was running, even when no events arrived, and called `_handle_disconnect` directly from its async loop.
+- Fix: The stream waits on the `RunningTurns.bell()` event for up to `window.poll_interval` while a turn is quiet, yields when `poll_interval <= 0`, and offloads `_handle_disconnect` through `anyio.to_thread.run_sync`.
+- Avoid: Don't busy-poll a running turn while its stream is quiet, and don't call `control_plane.interrupt` on the asyncio event loop.
+- Locked by: `tests/test_gateway_stream_wait.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
