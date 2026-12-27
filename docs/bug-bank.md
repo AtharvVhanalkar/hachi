@@ -3804,6 +3804,7 @@ for (const logo of logos) {
 - Fix: read the child's post-`execve` `VmHWM` from `/proc/self/status` in `test_runaway_output_does_not_exhaust_parent_memory`, and run full-suite pytest in `.github/workflows/ci.yml` and `scripts/preflight.py` with `-n auto --maxprocesses=6`.
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
+
 ### BB-369: The CLI saved one-shot schedules that were already due
 
 - Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
@@ -4267,7 +4268,7 @@ for (const logo of logos) {
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
 
-### BB-369: Durable runs lacked atomic claims, time and event resolvers, boot recovery, and session-lock serialization
+### BB-1431: Durable runs lacked atomic claims, time and event resolvers, boot recovery, and session-lock serialization
 
 - Symptom: concurrent wakes could double-execute a `WAITING` run; `_persist_suspended_run_if_any` wrote `resume_cursor=0` and `_boot_recover_runs` enqueued `resume_run` for `RUNNING` runs without resetting them to `WAITING` (so `resume_run` returned a no-op); `WaitKind.TIME` and `WaitKind.EVENT` waits never fired; `_do_resume` bypassed `_chat_locks` and left rehydrated sessions out of `GatewayControlPlane._connections`; and gateway boot waited for the first chat session before recovering runs.
 - Root cause: `resume_run` used a non-atomic `get` + `upsert` check, `_sweep_once` checked only `timeout_at`, no `EventBus` subscriber bridged `WaitKind.EVENT` patterns, `_do_resume` called `agent.chat` directly, and `_build_gateway_control_plane` did not run durable recovery or register a rehydration callback.
