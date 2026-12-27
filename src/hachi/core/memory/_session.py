@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, Unpack
 
 import httpx
 
@@ -36,6 +37,7 @@ from hachi.core.config import read_env
 from hachi.core.llm import Message
 from hachi.core.memory import _checkpoint, _history_window
 from hachi.core.memory._fact_jobs import queue_fact_job
+from hachi.core.memory._fact_sources import FactSource
 from hachi.core.memory._open_questions import (
     note_before,
     place_checkpoint,
@@ -46,7 +48,9 @@ from hachi.core.memory._rewind import HistoryRewindMixin
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from hachi.core.llm import BaseLLMClient, ToolCall
     from hachi.core.memory._conversation import IterationState
+    from hachi.core.memory._fact_prompt import MessageDetails
 
 logger = logging.getLogger(__name__)
 
@@ -193,13 +197,25 @@ def _record_extraction_spend(llm_client: Any, response: Any) -> None:
         logger.debug("extract_facts: failed to record extraction spend", exc_info=True)
 
 
+def _call_tool(
+    llm_client: BaseLLMClient, text: str, instructions: str, tool: dict[str, Any]
+) -> ToolCall | None:
+    """Send a text to the model, and return its call of the only tool, if it made one."""
+    response = llm_client.generate(
+        messages=[Message(role="user", content=text)],
+        system_prompt=instructions,
+        tools=[tool],
+    )
+    _record_extraction_spend(llm_client, response)
+    return next((c for c in response.tool_calls or [] if c.name == tool["name"]), None)
+
+
 def extract_facts(
     text: str,
     *,
     llm_client: Any,
     memory_writer: Any = None,
-    session_id: str = "",
-    said_on: str = "",
+    **details: Unpack[MessageDetails],
 ) -> str:
     """Extract lasting facts from what the user typed and write them to the memory files.
 
@@ -214,20 +230,18 @@ def extract_facts(
         llm_client:    A BaseLLMClient with a ``.generate()`` method.
         memory_writer: The MemoryWriter for the memory files; without one, nothing is
                        extracted.
-        session_id:    The conversation, which each fact names as its source.
-        said_on:       The day the user typed it, as ``YYYY-MM-DD``, so "last month" can be
-                       saved as a date.
+        details:       What is known about the message.
 
     Returns:
         A short status string suitable for use as a job output, e.g.
         ``"extracted_typed:2"`` or ``"skipped:no_writer"``.
     """
-    from hachi.core.llm import Message as _LLMMessage
     from hachi.core.llm import UnconfiguredLLMClient as _UnconfiguredLLMClient
 
     if llm_client is None or isinstance(llm_client, _UnconfiguredLLMClient):
         logger.debug("extract_facts: no configured llm_client; skipping")
         return "skipped:no_api_key"
+
 
     if not text or len(text.strip().encode()) < 10:
         return "skipped:too_short"
@@ -241,27 +255,25 @@ def extract_facts(
     from hachi.core.memory._fact_prompt import (
         FACT_INSTRUCTIONS,
         FACT_TOOL,
+        REMINDER_INSTRUCTIONS,
         describe_message,
         read_list,
         read_nodes,
     )
+    from hachi.core.memory._known_facts import leave_out_known
     from hachi.core.memory._tool_support import refuses_tools, report_no_tool_call
     from hachi.core.memory._writer import MemoryNode, _slugify
 
     model = str(getattr(llm_client, "model", "unknown"))
+    session_id = details.get("session_id", "")
+    message = describe_message(snippet, details.get("said_on", ""))
+    more = REMINDER_INSTRUCTIONS if details.get("has_reminder") else ""
     try:
-        response = llm_client.generate(
-            messages=[_LLMMessage(role="user", content=describe_message(snippet, said_on))],
-            system_prompt=FACT_INSTRUCTIONS,
-            tools=[FACT_TOOL],
-        )
+        call = _call_tool(llm_client, message, FACT_INSTRUCTIONS + more, FACT_TOOL)
     except httpx.HTTPStatusError as exc:
         if refuses_tools(exc):
             return report_no_tool_call(model)
         raise
-    _record_extraction_spend(llm_client, response)
-
-    call = next((c for c in response.tool_calls or [] if c.name == "extract_memory_nodes"), None)
     if call is None:
         return report_no_tool_call(model)
 
@@ -294,6 +306,9 @@ def extract_facts(
                 edges=read_list(raw.get("edges")),
             )
         )
+
+    known, ask = details.get("known", {}), partial(_call_tool, llm_client)
+    nodes = leave_out_known(nodes, known, memory_writer, ask)
 
     written = memory_writer.write_nodes(nodes, session_id=session_id)
     logger.debug("extract_facts (typed): wrote %d nodes", written)
@@ -387,6 +402,7 @@ class MemoryManager(HistoryRewindMixin):
         #   2. HACHI_MAX_ACTIVE_TOKENS env var
         #   3. The budget that fits the model's context window
         self._find_window: Callable[[], int | None] | None = None
+        self._is_restored = False  # Whether the history can be longer than an open chat's.
         if max_active_tokens is not None:
             self._max_active_tokens: int = max_active_tokens
         elif env_val := read_env("HACHI_MAX_ACTIVE_TOKENS"):
@@ -450,7 +466,7 @@ class MemoryManager(HistoryRewindMixin):
         self.queue_fact_extraction(user_content)
 
     def queue_fact_extraction(
-        self, typed: str, *, session_id: str = "", message_id: int = 0
+        self, typed: str, *, session_id: str = "", message_id: int = 0, has_reminder: bool = False
     ) -> None:
         """Look for facts in what the user typed, in a durable background job.
 
@@ -460,6 +476,7 @@ class MemoryManager(HistoryRewindMixin):
             typed: A message that the user typed. The text of attached files is left out.
             session_id: The conversation it belongs to, which each fact names as its source.
             message_id: The message, which each fact names too, or 0 if it isn't known.
+            has_reminder: Whether Hachi changed a schedule because of it.
         """
         # Typed extraction writes the .og memory files through the MemoryWriter (BB-138).
         if self._memory_writer is None:
@@ -475,9 +492,9 @@ class MemoryManager(HistoryRewindMixin):
         queue_fact_job(
             self.job_queue,
             typed,
-            session_id=session_id,
-            message_id=message_id,
+            source=FactSource(session_id, message_id),
             provider_id=self.provider_id,
+            has_reminder=has_reminder,
         )
 
     def write_episode(
@@ -528,6 +545,7 @@ class MemoryManager(HistoryRewindMixin):
                 the model. Otherwise :meth:`prepare_for_turn` does it.
         """
         if message.role == "user" and isinstance(message.content, str):
+            self.fit_restored()
             self._last_user_query = message.content
             if self._open_question:
                 text = f"{self._open_question}\n\n{message.content}"
@@ -778,6 +796,8 @@ class MemoryManager(HistoryRewindMixin):
             The number of results that were removed or shortened.
         """
         newest = self._history[-1]
+        if _checkpoint.asks_for_notes(newest):
+            return 0  # The model gets another try, and hasn't written them yet (BB-841).
         is_in_task = _checkpoint.has_tool_result(newest)
         if self._notes_asked and is_in_task and _checkpoint.has_text(self._history[-2]):
             before = len(self._history)
@@ -805,7 +825,7 @@ class MemoryManager(HistoryRewindMixin):
         self._last_user_query = self._open_question = ""
         self._request = None
         self._before_turn = ([], 0)
-        self._notes_asked = False
+        self._notes_asked = self._is_restored = False
         self._compaction_in_flight = False
 
     def prepare_for_turn(self) -> IterationState:
@@ -938,6 +958,33 @@ class MemoryManager(HistoryRewindMixin):
                 break
         return len(messages)
 
+    def restore_conversation(self, messages: list[Message]) -> int:
+        """Start from a saved conversation, which :meth:`fit_restored` shortens if necessary.
+
+        Args:
+            messages: The conversation so far, oldest first.
+
+        Returns:
+            How many messages the history got.
+        """
+        self._is_restored = True
+        return self.seed_history(messages)
+
+    def fit_restored(self) -> None:
+        """Keep as much of a restored conversation as an open chat keeps.
+
+        The next message of the user does this, and not the start of the agent. A server such
+        as Ollama has to load the model before it says how much the model accepts.
+        """
+        if not self._is_restored:
+            return
+        self._is_restored = False
+        self._fit_to_window()
+        with self._history_lock:
+            self._history[:] = _checkpoint.shorten_saved(
+                self._history, self._max_active_messages, self._max_active_tokens
+            )
+
     def hold_conversation(self, messages: list[Message]) -> None:
         """Start from a conversation that the client keeps, and don't compact it.
 
@@ -951,15 +998,22 @@ class MemoryManager(HistoryRewindMixin):
             messages: The conversation so far, oldest first.
         """
         self._fit_to_window()
+        self._find_window = None  # The limits below are for this conversation only.
         self.seed_history(messages)
         self._max_active_messages += len(messages)
         self._max_active_tokens += self.estimate_token_count()
         self._open_question = take_open_question(self._history)
 
     def _fit_to_window(self) -> None:
-        """Find out how much the model accepts, once, and size the history for it."""
-        if self._find_window is not None:
-            self._max_active_tokens = _history_window.choose_budget(self._find_window())
+        """Find out how much the model accepts, and size the history for it.
+
+        A server that doesn't say it now is asked again before the next call to the model.
+        """
+        if self._find_window is None:
+            return
+        window = self._find_window()
+        self._max_active_tokens = _history_window.choose_budget(window)
+        if window is not None:
             self._find_window = None
 
     def _sliding_window_compact(self) -> None:

@@ -167,7 +167,10 @@ Keep files that must stay private out of the allowed folders.
 
 When you choose a tier with `hachi config-set safety_tier`, `hachi permissions --tier`, setup, or either UI, Hachi saves it in both `settings.toml` and `device-permissions.og`.
 A choice in a UI applies to open sessions too, once the turn that is running ends.
+A scheduled run in progress also keeps the tier that it started with, so stop it if it shouldn't go on.
 Every other choice applies to the next session.
+The same goes for your folders and commands: a change in a UI, also in the editor of the web UI, applies to open sessions too.
+A folder that you allow or block with `hachi permissions` in a terminal reaches an open chat only when you open the chat again or restart Hachi.
 
 If you edit one of the two files by hand and they name different tiers, Hachi uses the stricter one, because it can't tell which one you meant.
 `hachi doctor`, `hachi permissions`, and both UIs show the tier in force and which file says what.
@@ -229,7 +232,7 @@ Turning one off allows nothing that the tier asks about or refuses.
 
 Change one in the web UI, or with `hachi config-set permissions.ask_before.delete_files false`.
 A change in the web UI applies to open sessions too, once the turn that is running ends.
-When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, or a channel, Hachi refuses the action.
+When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, a channel, or a task that goes on after a wait, Hachi refuses the action.
 The refusal names the setting and this file, and `hachi schedule show <id>` shows it for a schedule's last runs.
 To let a schedule send messages or delete files in the `"unrestricted"` tier, turn the setting off.
 
@@ -581,6 +584,7 @@ This is the closest Windows equivalent of the `export VAR=...` pattern used in U
 |----------|---------|---------|
 | `ANTHROPIC_API_KEY` | unset | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | unset | API key for the `openai-compatible` provider. |
+| `HACHI_SERVER_<ADDRESS>_<CHECKSUM>_API_KEY` | unset | API key for a server of your own. Hachi saves the key that you type for it under this name, for example `HACHI_SERVER_LLM_EXAMPLE_COM_EAEFBFB7_API_KEY` for `https://llm.example.com/v1`. The setup names it, and `hachi secrets --list` shows it. Another address has another name. |
 | `OPENROUTER_API_KEY` | unset | API key for the `openrouter` provider (200+ models). |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Server for the `anthropic` provider, for chats and for connection checks. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for `openai-compatible`, for chats and for connection checks. |
@@ -675,13 +679,14 @@ One resolver, `hachi.core.config.resolve_timezone_name`, feeds both, with this p
 
 1. `HACHI_TIMEZONE` environment variable
 2. `[locale] timezone` in `settings.toml`
-3. the `/etc/localtime` symlink target (Linux, macOS)
-4. the `/etc/timezone` file (Debian / Ubuntu)
-5. a zone whose current UTC offset matches the host's offset
-6. `UTC`, the last resort
+3. `TZ` environment variable, the usual way to set the zone of a container
+4. the `/etc/localtime` symlink target (Linux, macOS)
+5. the `/etc/timezone` file (Debian / Ubuntu)
+6. a zone whose current UTC offset matches the host's offset
+7. `UTC`, the last resort
 
 Every candidate is validated with `zoneinfo.ZoneInfo` and dropped on failure, so an invalid or unset value falls through to the next step instead of being sent to Google as a bogus `timeZone`.
-`"local"` and an empty value both mean "ask the host" (steps 3-6).
+`"local"` and an empty value both mean "ask the host" (steps 3-7).
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -689,6 +694,7 @@ Every candidate is validated with `zoneinfo.ZoneInfo` and dropped on failure, so
 
 Calendar tools accept naive datetimes (`2026-03-02T10:00:00`, no offset).
 They are interpreted in the resolved zone and sent with that offset attached, so a meeting is never quietly resolved in UTC and placed hours away from where the user meant.
+A schedule that you ask for in a chat follows the same zone, also when summer time starts or ends.
 
 ## Safety, budgets & rate limits
 
@@ -792,7 +798,7 @@ They authenticate over `httpx` (a base dependency) via OAuth (Google) or pasted 
 |----------|---------|---------|
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset | OAuth client for Google Workspace integration. |
 | `HACHI_SECRET_PASSPHRASE` | unset | Passphrase for the encrypted secret-store fallback (when no OS keyring). |
-| `HACHI_SECRET_STORE` | `keyring` | Where provider keys are kept: `keyring` uses the OS keychain, and `dotenv` uses the `0600` `.env` file in `config_dir` and never touches the keychain. Set `dotenv` when the keychain is locked, prompts for access, or is missing. Setup also falls back to that `.env` file when a keychain write does not answer within 5 seconds. |
+| `HACHI_SECRET_STORE` | `keyring` | Where provider keys are kept: `keyring` uses the OS keychain, and `dotenv` uses the `0600` `.env` file in `config_dir` and never touches the keychain. Set `dotenv` when the keychain is locked, prompts for access, or is missing. A key that you saved in the keychain before stays there until you delete it with `HACHI_SECRET_STORE=keyring`. Setup also falls back to that `.env` file when a keychain write does not answer within 5 seconds. |
 
 ## Install script overrides
 
@@ -858,7 +864,10 @@ The messages of all runs of a schedule are saved in one conversation, which has 
 | `limit` | A spending, step, or time [limit](#limits) stopped it. The caps for one session count for each run |
 | `failed` | The model or Hachi reported an error |
 | `waiting` | The task waits for something before it can go on |
-| `interrupted` | Hachi stopped or crashed during the run, or you deleted the schedule |
+| `interrupted` | Hachi stopped or crashed during the run, or you stopped it or deleted the schedule or its conversation |
+
+A run that waits goes on after its wake with only what was said in that run, and its answer goes where the schedule sends its results.
+If you delete the schedule before that, the run doesn't go on.
 
 Hachi doesn't repeat an interrupted run, because it may have sent a message already.
 A recurring schedule goes on with its next time.

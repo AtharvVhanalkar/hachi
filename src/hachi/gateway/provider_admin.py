@@ -24,6 +24,7 @@ from hachi.core.config import (
     edit_saved_settings,
     fill_hidden_headers,
     load_effective_config,
+    locate_server,
     read_env,
     use_provider_in_force,
 )
@@ -218,6 +219,8 @@ def remove_provider(name: str) -> dict[str, Any]:
 
     Raises:
         ValueError: If name is ``__primary__`` or not found.
+        KeyStoreError: The key wasn't deleted, or a copy is left. The provider stays, so that
+            removing it again deletes the rest.
     """
     name = name.strip()
     if name == "__primary__":
@@ -232,14 +235,9 @@ def remove_provider(name: str) -> dict[str, Any]:
         ps = config.providers.pop(name)
         forget_models_of(ps, config)
 
-        # Best-effort vault cleanup
         vault_key = f"provider.{name}.api_key"
-        try:
-            vault = CredentialVault(secret_store=create_default_secret_store())
-            if ps.api_key_ref == vault_key:
-                vault.delete_token(vault_key)
-        except Exception:
-            pass
+        if ps.api_key_ref == vault_key:
+            CredentialVault(secret_store=create_default_secret_store()).delete_token(vault_key)
 
     return {"ok": True, "name": name}
 
@@ -557,12 +555,11 @@ def _resolve_key(ps: ProviderSettings) -> str | None:
 
 
 def _preset_base(kind: str) -> str:
-    """Default API base URL for an OpenAI-compatible provider kind."""
+    """Return the address that chats use for a provider whose settings name none."""
     from hachi.core.llm import _OPENAI_COMPAT_PRESETS
 
-    if kind in _OPENAI_COMPAT_PRESETS:
-        return str(_OPENAI_COMPAT_PRESETS[kind])
-    return "https://api.openai.com/v1"
+    own = str(_OPENAI_COMPAT_PRESETS.get(kind) or "https://api.openai.com/v1")
+    return locate_server(kind, None, own)[0]
 
 
 def _get_capped(

@@ -4,12 +4,13 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.config import RetentionSettings
 from hachi.core.events import JOB_RETRY
-from hachi.jobs.queue._job import Job, JobQueue, JobResult, JobStatus
+from hachi.jobs.queue._job import Job, JobPostponedError, JobQueue, JobResult, JobStatus
 
 if TYPE_CHECKING:
     from hachi.core.sessions import SessionStore
@@ -18,6 +19,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _LOOKED_AT = 1_000  # How many jobs a worker looks at when the oldest isn't for its process.
+
+
+# What says that the job of this thread runs now. It is set while a handler works.
+_on_start: ContextVar[Callable[[], None] | None] = ContextVar("hachi.on_job_start", default=None)
+
+
+def report_start() -> None:
+    """Say that the current job does its work now, if it was said to wait before.
+
+    A handler that can raise ``JobPostponedError`` calls this once it no longer will.
+    """
+    start = _on_start.get()
+    if start is not None:
+        start()
 
 
 class JobWorker:
@@ -41,6 +56,7 @@ class JobWorker:
         self.on_job_event = on_job_event or (lambda *_a, **_kw: None)
         self.registry = registry
         self._running = False
+        self._postponed: set[str] = set()  # The jobs that were said to wait, by their ids.
 
     def execute_one(self) -> bool:
         """Fetch and execute one pending job.
@@ -58,17 +74,7 @@ class JobWorker:
         if not claimed:
             return False
 
-        self.on_job_event(
-            "job.started",
-            {
-                "job_id": job.job_id,
-                "job_name": job.name,
-                "job_type": job.job_type,
-                "kind": job.job_type,
-                "label": job.name,
-            },
-        )
-
+        self._report_start(job)
         start_time = datetime.now(UTC)
         result = None
 
@@ -80,7 +86,7 @@ class JobWorker:
                 and self.registry
                 and (handler := self.registry.resolve(job.handler_name)) is not None
             ):
-                output = handler(**job.payload)
+                output = self._call(handler, job)
             else:
                 # No callable and no registered handler, so the job can never run.
                 # Fail immediately without retrying (retries would all hit the same wall).
@@ -127,6 +133,9 @@ class JobWorker:
                     "label": job.name,
                 },
             )
+        except JobPostponedError as postponed:
+            self._postpone(job, postponed)
+            return True
         except Exception as e:  # noqa: BLE001 - a job can raise anything; it is retried or dead-lettered
             duration = (datetime.now(UTC) - start_time).total_seconds()
             job.attempt += 1
@@ -138,27 +147,8 @@ class JobWorker:
                     f"Job {job.name} attempt {job.attempt} failed: {e}. "
                     f"Will retry in {backoff:.1f}s"
                 )
-                job.scheduled_for = (datetime.now(UTC) + timedelta(seconds=backoff)).isoformat()
-                # Persist the incremented attempt counter and backoff timestamp.
-                # SQLiteJobQueue exposes update_attempt for this; fall back to
-                # update_status for the in-memory backend which tracks it in-object.
-                _update_attempt = getattr(self.queue, "update_attempt", None)
-                if callable(_update_attempt):
-                    _update_attempt(job.job_id, job.attempt, job.scheduled_for)
-                else:
-                    self.queue.update_status(job.job_id, JobStatus.PENDING)
-                self.on_job_event(
-                    JOB_RETRY,
-                    {
-                        "job_id": job.job_id,
-                        "job_name": job.name,
-                        "kind": job.job_type,
-                        "label": job.name,
-                        "attempt": job.attempt,
-                        "error": str(e),
-                        "backoff_seconds": backoff,
-                    },
-                )
+                self._run_later(job, backoff)
+                self._report_wait(job, e, backoff)
             else:
                 # Retries exhausted and the handler exists: route to dead-letter so
                 # the job is preserved for re-drive rather than silently discarded.
@@ -189,10 +179,76 @@ class JobWorker:
                     },
                 )
 
+        self._postponed.discard(job.job_id)
         if result:
             self.queue.update_status(job.job_id, result.status, result=result)
 
         return True
+
+    def _call(self, handler: Callable[..., object], job: Job) -> object:
+        """Run a job's handler, which can say that the job no longer waits."""
+
+        def _end_wait() -> None:
+            if job.job_id in self._postponed:
+                self._postponed.discard(job.job_id)
+                self._report_start(job)
+
+        token = _on_start.set(_end_wait)
+        try:
+            return handler(**job.payload)
+        finally:
+            _on_start.reset(token)
+
+    def _report_start(self, job: Job) -> None:
+        """Say that a job starts, unless it was said to wait and this can be one more look."""
+        if job.job_id in self._postponed:
+            return
+        self.on_job_event(
+            "job.started",
+            {
+                "job_id": job.job_id,
+                "job_name": job.name,
+                "job_type": job.job_type,
+                "kind": job.job_type,
+                "label": job.name,
+            },
+        )
+
+    def _postpone(self, job: Job, postponed: JobPostponedError) -> None:
+        """Try a job later that can't run now, and say so once (BB-730)."""
+        if job.job_id not in self._postponed:
+            self._postponed.add(job.job_id)
+            logger.info("Job %s can't run now: %s", job.name, postponed)
+            self._report_wait(job, postponed, postponed.delay_seconds)
+        self._run_later(job, postponed.delay_seconds)
+
+    def _report_wait(self, job: Job, reason: Exception, seconds: float) -> None:
+        """Say that a job waits for its next try, so it isn't listed as running."""
+        self.on_job_event(
+            JOB_RETRY,
+            {
+                "job_id": job.job_id,
+                "job_name": job.name,
+                "kind": job.job_type,
+                "status": JobStatus.PENDING.value,
+                "label": job.name,
+                "attempt": job.attempt,
+                "error": str(reason),
+                "backoff_seconds": seconds,
+            },
+        )
+
+    def _run_later(self, job: Job, delay_seconds: float) -> None:
+        """Put a job back into the queue, to run after a delay."""
+        job.scheduled_for = (datetime.now(UTC) + timedelta(seconds=delay_seconds)).isoformat()
+        # Persist the attempt counter and the time.
+        # SQLiteJobQueue exposes update_attempt for this; fall back to
+        # update_status for the in-memory backend which tracks it in-object.
+        _update_attempt = getattr(self.queue, "update_attempt", None)
+        if callable(_update_attempt):
+            _update_attempt(job.job_id, job.attempt, job.scheduled_for)
+        else:
+            self.queue.update_status(job.job_id, JobStatus.PENDING)
 
     def _next_job(self) -> Job | None:
         """Return the oldest job that this process may run, or None."""

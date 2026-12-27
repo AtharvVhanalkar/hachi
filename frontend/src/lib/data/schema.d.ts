@@ -465,8 +465,8 @@ export interface paths {
          * Cleanup Empty Sessions
          * @description Delete all empty sessions (no messages) from the SQLite store.
          *
-         *     Safe to call at any time. Sessions that are still booting (in memory with
-         *     no messages yet) are not affected, because they have no database row yet.
+         *     Safe to call at any time. A session that is open is not affected, also if its first
+         *     message is still to come.
          *
          *     Returns:
          *         ``{"removed": <count>}``, the number of rows deleted.
@@ -1709,7 +1709,7 @@ export interface paths {
          *     valid ObjectGraph for .og files (returns 4xx on parse failure without overwriting),
          *     and writes atomically.
          *
-         *     Body: ``{"content": "<full .og text>"}``
+         *     Body: ``{"content": "<full .og text>", "original": "<the text that was loaded>"}``
          *     Response: ``{"ok": true, "name": "<target-name>"}``
          */
         post: operations["post_authoring_save_source_authoring_targets__name__source_post"];
@@ -1729,6 +1729,9 @@ export interface paths {
         /**
          * Get Spend
          * @description Return per-turn token/cost rows, compaction events, and model totals.
+         *
+         *     With ``session_id``, they are those of one session that the caller may use, by either
+         *     of its ids. Without it, they are those of the session that was opened last.
          */
         get: operations["get_spend_spend_get"];
         put?: never;
@@ -1795,7 +1798,7 @@ export interface paths {
         post?: never;
         /**
          * Cancel a durable run
-         * @description Cancel a durable run (sets status to CANCELLED and disarms its wait).
+         * @description Cancel a durable run: set its status, disarm its wait, and stop the turn it is in.
          *
          *     Idempotent: cancelling an already-terminal run returns 200 with the
          *     current status.
@@ -2126,6 +2129,11 @@ export interface components {
         AuthoringSourceSaveRequest: {
             /** Content */
             content: string;
+            /**
+             * Original
+             * @description The text that the editor loaded. If the file has another text by now, nothing is saved and the answer is 409. Without it, the file is overwritten.
+             */
+            original?: string | null;
         };
         /**
          * AvailableVoicesResponse
@@ -2379,7 +2387,8 @@ export interface components {
          * InteractionRecord
          * @description One row from ``interaction_log``: the per-turn ground truth for evals.
          *
-         *     ``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings).
+         *     ``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings). A memory hit
+         *     is the text of a fact, or the id of a past message or of a conversation's digest.
          *     Numeric fields are optional because they may be NULL for older rows.
          */
         InteractionRecord: {

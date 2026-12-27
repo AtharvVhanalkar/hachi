@@ -18,6 +18,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,6 @@ class SessionStore(TranscriptRewindMixin):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
         self._db_path = db_path
-        self._lock = threading.Lock()
 
         # Commit-batching. Rows are INSERTed synchronously (so foreign-key
         # violations raise immediately and same-connection reads see the row and its
@@ -91,6 +91,7 @@ class SessionStore(TranscriptRewindMixin):
     def _init_connection(self, conn: sqlite3.Connection) -> None:
         """Bind the opened connection and initialize the schema."""
         self._conn = conn
+        self._lock = _open.ConnectionLock(conn)
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -360,7 +361,7 @@ class SessionStore(TranscriptRewindMixin):
         logger.debug("Session titled: %s -> %r", session_id, title)
 
     def record_session_cost(
-        self, session_id: str, total_tokens: int, total_cost_usd: float
+        self, session_id: str, total_tokens: int, total_cost_usd: float, request_tokens: int = 0
     ) -> None:
         """Persist cumulative token and cost totals for a session.
 
@@ -371,11 +372,14 @@ class SessionStore(TranscriptRewindMixin):
             session_id: The session to update.
             total_tokens: Cumulative token count for the session so far.
             total_cost_usd: Cumulative estimated cost in US dollars.
+            request_tokens: The tokens used since a person last sent a message, without
+                those that the provider read from its cache.
         """
         with self._lock:
             self._conn.execute(
-                "UPDATE sessions SET total_tokens = ?, total_cost_usd = ? WHERE id = ?",
-                (total_tokens, total_cost_usd, session_id),
+                "UPDATE sessions SET total_tokens = ?, total_cost_usd = ?, request_tokens = ?"
+                " WHERE id = ?",
+                (total_tokens, total_cost_usd, request_tokens, session_id),
             )
             self._conn.commit()
 
@@ -904,7 +908,9 @@ class SessionStore(TranscriptRewindMixin):
             ).fetchone()
         return str(row["session_id"]) if row else None
 
-    def get_session_messages(self, session_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    def get_session_messages(
+        self, session_id: str, limit: int = 200, opening: int = 0
+    ) -> list[dict[str, Any]]:
         """Return the chronological message transcript for a single session.
 
         Used to resume a prior conversation: the returned user/assistant turns are
@@ -917,21 +923,14 @@ class SessionStore(TranscriptRewindMixin):
             session_id: The session whose transcript to load.
             limit: Cap on the number of most-recent messages returned (kept in
                 chronological order). Bounds context bloat on very long sessions.
+            opening: How many of the oldest messages to return before them.
 
         Returns:
             List of dicts with role, content, tool_name, timestamp, model, turn_id, and tools, the
             names of the tools that an answer used; oldest first.
         """
         self.flush_sync()
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT role, content, tool_name, timestamp, model, turn_id FROM messages "
-                "LEFT JOIN message_turns USING (id) WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                (session_id, limit),
-            ).fetchall()
-
-        # Fetched newest-first to honor the limit, then reversed to chronological.
-        return self.turns.names.with_tools(session_id, reversed(rows))
+        return self.turns.names.read_messages(session_id, limit, opening)
 
     def delete_session(self, session_id: str) -> bool:
         """Permanently delete a session and all its messages from the store.
@@ -988,24 +987,28 @@ class SessionStore(TranscriptRewindMixin):
 
         A session is an "abandoned ghost" only when it has NO real signal at all:
         no messages, no recorded cost, no title, and no turns. Sessions with any of
-        those are preserved (mirrors the get_recent_sessions visibility predicate).
+        those are preserved (mirrors the get_recent_sessions visibility predicate), and so
+        is one that an agent has open or a client opened within a day and didn't close,
+        because its first message can still come (BB-735).
 
         Called by the gateway's maintenance route and the CLI ``doctor`` command.
 
         Returns:
             Number of session rows deleted (0 if none found).
         """
+        yesterday = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1)
         with self._lock:
-            ghost_ids = [
-                row[0]
-                for row in self._conn.execute(
-                    "SELECT id FROM sessions "
-                    "WHERE NOT EXISTS "
-                    "(SELECT 1 FROM messages WHERE messages.session_id = sessions.id) "
-                    "AND COALESCE(total_cost_usd, 0) = 0 AND title IS NULL "
-                    "AND COALESCE(total_turns, 0) = 0"
-                ).fetchall()
-            ]
+            ghosts = self._conn.execute(
+                "SELECT id FROM sessions "
+                "WHERE NOT EXISTS "
+                "(SELECT 1 FROM messages WHERE messages.session_id = sessions.id) "
+                "AND COALESCE(total_cost_usd, 0) = 0 AND title IS NULL "
+                "AND COALESCE(total_turns, 0) = 0 "
+                "AND (gateway_session_id IS NULL OR closed_at IS NOT NULL OR started_at < ?)",
+                (yesterday.isoformat(),),
+            ).fetchall()
+            open_ids = self.links.read_open() if ghosts else set()
+            ghost_ids = [row[0] for row in ghosts if row[0] not in open_ids]
             if not ghost_ids:
                 return 0
             placeholders = ",".join("?" * len(ghost_ids))
@@ -1044,7 +1047,11 @@ class SessionStore(TranscriptRewindMixin):
         logger.debug("SessionStore backup written to %s", dest)
 
     def shutdown(self) -> None:
-        """Flush pending writes and close the database connection."""
+        """Flush pending writes and close the database connection.
+
+        Another thread can use the store at that moment. It gets an error then, which it only
+        does if the connection closes under the lock. Python crashes otherwise (BB-723).
+        """
         # Cancel the periodic timer so it doesn't fire after close.
         with self._lock:
             timer = getattr(self, "_flush_timer", None)
@@ -1054,7 +1061,5 @@ class SessionStore(TranscriptRewindMixin):
         # Commit any rows inserted since the last commit before closing.
         self.flush_sync()
         self.links.release()
-        try:
+        with self._lock, suppress(sqlite3.Error):
             self._conn.close()
-        except Exception:
-            pass

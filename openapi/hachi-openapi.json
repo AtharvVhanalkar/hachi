@@ -1128,7 +1128,7 @@
           "sessions"
         ],
         "summary": "Cleanup Empty Sessions",
-        "description": "Delete all empty sessions (no messages) from the SQLite store.\n\nSafe to call at any time. Sessions that are still booting (in memory with\nno messages yet) are not affected, because they have no database row yet.\n\nReturns:\n    ``{\"removed\": <count>}``, the number of rows deleted.",
+        "description": "Delete all empty sessions (no messages) from the SQLite store.\n\nSafe to call at any time. A session that is open is not affected, also if its first\nmessage is still to come.\n\nReturns:\n    ``{\"removed\": <count>}``, the number of rows deleted.",
         "operationId": "cleanup_empty_sessions_sessions_cleanup_empty_post",
         "responses": {
           "200": {
@@ -4199,7 +4199,7 @@
           "authoring"
         ],
         "summary": "Post Authoring Save Source",
-        "description": "Persist manually edited .og content for the named target.\n\nValidates the target name (path-traversal guard), parses the content as a\nvalid ObjectGraph for .og files (returns 4xx on parse failure without overwriting),\nand writes atomically.\n\nBody: ``{\"content\": \"<full .og text>\"}``\nResponse: ``{\"ok\": true, \"name\": \"<target-name>\"}``",
+        "description": "Persist manually edited .og content for the named target.\n\nValidates the target name (path-traversal guard), parses the content as a\nvalid ObjectGraph for .og files (returns 4xx on parse failure without overwriting),\nand writes atomically.\n\nBody: ``{\"content\": \"<full .og text>\", \"original\": \"<the text that was loaded>\"}``\nResponse: ``{\"ok\": true, \"name\": \"<target-name>\"}``",
         "operationId": "post_authoring_save_source_authoring_targets__name__source_post",
         "parameters": [
           {
@@ -4260,7 +4260,7 @@
           "spend"
         ],
         "summary": "Get Spend",
-        "description": "Return per-turn token/cost rows, compaction events, and model totals.",
+        "description": "Return per-turn token/cost rows, compaction events, and model totals.\n\nWith ``session_id``, they are those of one session that the caller may use, by either\nof its ids. Without it, they are those of the session that was opened last.",
         "operationId": "get_spend_spend_get",
         "parameters": [
           {
@@ -4451,7 +4451,7 @@
           "runs"
         ],
         "summary": "Cancel a durable run",
-        "description": "Cancel a durable run (sets status to CANCELLED and disarms its wait).\n\nIdempotent: cancelling an already-terminal run returns 200 with the\ncurrent status.",
+        "description": "Cancel a durable run: set its status, disarm its wait, and stop the turn it is in.\n\nIdempotent: cancelling an already-terminal run returns 200 with the\ncurrent status.",
         "operationId": "delete_run_runs__run_id__delete",
         "parameters": [
           {
@@ -5232,6 +5232,18 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "original": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original",
+            "description": "The text that the editor loaded. If the file has another text by now, nothing is saved and the answer is 409. Without it, the file is overwritten."
           }
         },
         "type": "object",
@@ -5858,7 +5870,7 @@
           "ts"
         ],
         "title": "InteractionRecord",
-        "description": "One row from ``interaction_log``: the per-turn ground truth for evals.\n\n``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings).\nNumeric fields are optional because they may be NULL for older rows."
+        "description": "One row from ``interaction_log``: the per-turn ground truth for evals.\n\n``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings). A memory hit\nis the text of a fact, or the id of a past message or of a conversation's digest.\nNumeric fields are optional because they may be NULL for older rows."
       },
       "LimitsRequest": {
         "properties": {
