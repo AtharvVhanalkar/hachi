@@ -67,6 +67,7 @@ class SpendScope:
         self.registry = registry
         self.daily_budget: DailyBudget | None = None
         self.recorded_usd = 0.0  # how much of the session's cost the daily ledger holds
+        self.session_id: str | None = None  # known once the session has saved its spend
         self._turn_start: CostSnapshot | None = None
         self._shown_warnings: set[str] = set()
         self._lock = threading.Lock()
@@ -89,6 +90,10 @@ class SpendScope:
         same per-turn caps instead of getting a full allowance of its own.
         """
         return self._turn_start or spent
+
+    def has_new_spend(self, total_usd: float) -> bool:
+        """Return whether some of the session's cost isn't in the daily ledger yet."""
+        return total_usd > self.recorded_usd
 
     def record_new_spend(
         self, read_total_usd: Callable[[], float], write: Callable[[float], None]

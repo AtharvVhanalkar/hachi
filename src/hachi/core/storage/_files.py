@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from hachi.core.events import FILE_UPLOADED, RuntimeEvent, now_iso
 from hachi.core.storage import _file_ownership
 from hachi.core.storage._file_lifecycle import IngestCandidate, commit_ingested_file
+from hachi.core.storage._file_lock import file_lock
 from hachi.core.storage._file_scanner import ScanStatus
 from hachi.core.storage._file_spool import spool_and_hash
 
@@ -418,14 +419,16 @@ class FileMetaStore:
                 pass
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        if not self._schema_ready:
-            _file_ownership.ensure_files_schema(conn, _FILES_SCHEMA, _FILES_MIGRATIONS)
-            self._schema_ready = True
+        # Another process may be creating the database now (BB-1428).
+        with file_lock(self._db_path):
+            conn = sqlite3.connect(str(self._db_path), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            if not self._schema_ready:
+                _file_ownership.ensure_files_schema(conn, _FILES_SCHEMA, _FILES_MIGRATIONS)
+                self._schema_ready = True
         return conn
 
     def save(self, meta: FileMeta, *, owner_token_hash: str | None = None) -> None:

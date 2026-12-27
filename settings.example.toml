@@ -121,17 +121,20 @@ temperature = 0.0
 # `hachi permissions --tier <tier>`.
 tier = "guided"
 
+# These add to what the tier asks about, in every tier. Turning one off allows nothing that
+# the tier asks about or refuses. When nobody can answer, Hachi refuses the action.
 [permissions.ask_before]
 # type: bool, default: true
-# effect: pause before a single task exceeds the per-task cost cap.
+# effect: none yet. A task always stops at its per-task cost cap.
 spend_over_threshold = true
 
 # type: bool, default: true
-# effect: pause before any tool sends data off-machine (network egress).
+# effect: ask before a tool or a command sends data off this machine. Opening a page or
+# searching the web doesn't count.
 network_egress = true
 
 # type: bool, default: true
-# effect: pause before deleting files.
+# effect: ask before a tool or a command deletes files.
 delete_files = true
 
 # ---------------------------------------------------------------------------
@@ -210,8 +213,9 @@ stt_model = "whisper-1"
 # stt_base_url = "https://api.openai.com/v1"
 
 # [SENSITIVE] type: str | null, default: null
-# effect: env var name holding the STT API key.
-stt_api_key_env = "OPENAI_API_KEY"
+# effect: env var name holding the STT API key. Setting it sends your recordings to that server.
+# Without it, speech uses your OpenAI-compatible chat provider, if you have one.
+# stt_api_key_env = "OPENAI_API_KEY"
 
 # type: str, default: "openai"
 # effect: STT provider selector. Currently only "openai" (OpenAI-compat) is supported.
@@ -226,8 +230,9 @@ tts_model = "tts-1"
 # tts_base_url = "https://api.openai.com/v1"
 
 # [SENSITIVE] type: str | null, default: null
-# effect: env var name holding the TTS API key.
-tts_api_key_env = "OPENAI_API_KEY"
+# effect: env var name holding the TTS API key. Setting it sends the text to that server.
+# Without it, speech uses your OpenAI-compatible chat provider, if you have one.
+# tts_api_key_env = "OPENAI_API_KEY"
 
 # type: str | null, default: null
 # effect: default TTS voice name (e.g. "alloy", "nova", "echo").

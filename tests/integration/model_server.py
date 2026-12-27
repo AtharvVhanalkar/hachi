@@ -35,6 +35,7 @@ class ModelServer(ThreadingHTTPServer):
         self.requests: list[dict[str, Any]] = []
         self.supports_tools = True
         self.refuses_tools = False
+        self.fails_extraction = False
         self._arrived = threading.Condition()
 
     @property
@@ -84,12 +85,22 @@ class ModelHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
-        if extracts and self.server.refuses_tools:
+        if extracts and self.server.fails_extraction:
+            self._send(500, json.dumps({"error": {"message": "The server is overloaded."}}))
+        elif extracts and self.server.refuses_tools:
             self._send(400, json.dumps({"error": {"message": NO_TOOLS}}))
         elif self.path.endswith("/messages"):
             self._send(200, _anthropic_reply(request, extracts))
         else:
             self._send(200, _openai_reply(request, extracts and self.server.supports_tools))
+
+    def do_GET(self) -> None:
+        """Keep a request for the list of models, and answer with an empty one."""
+        key = self.headers.get("x-api-key") or self.headers.get("Authorization", "")
+        self.server.keep(
+            {"model": "", "key": key.removeprefix("Bearer "), "stream": False, "body": self.path}
+        )
+        self._send(200, json.dumps({"data": []}))
 
     def do_CONNECT(self) -> None:
         """Keep a call to a real provider, which this server receives as its proxy."""

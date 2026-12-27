@@ -80,6 +80,7 @@ from hachi.core.llm import (
     clamp_nonnegative_cost_delta,
     create_llm_client,
     identify_provider,
+    record_last_spend,
     record_session_spend,
     repair_text,
     session_background_client,
@@ -115,6 +116,7 @@ from hachi.core.security import (
 )
 from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
+from hachi.gateway._session_conversation import open_conversation
 from hachi.gateway.shared_services import (
     ProcessSharedServices,
     open_run_state_store,
@@ -407,8 +409,8 @@ class AgentSession(TurnRewindMixin):
     - Async Prefetch: After each turn, a background thread pre-fetches context
       relevant to the user's latest message. The result is consumed at the START
       of the next turn, so the turn does not wait on recall.
-    - Auto-Sync: The execution loop calls memory.sync_turn() after every completed
-      task, extracting facts in the background without tool calls.
+    - Auto-Sync: After every turn, a background job looks for lasting facts in what the
+      user typed.
     """
 
     # The memory backend: it searches, and builds each turn's long-term memory block.
@@ -430,6 +432,7 @@ class AgentSession(TurnRewindMixin):
         self.loop = loop
         self.skill_engine = skill_engine
         self.memory = memory
+        memory.extracts_each_turn = False  # This session does it, for what the user typed.
         self.integrations = integrations
         self.mcp_manager = mcp_manager
         self.permission_gate = permission_gate
@@ -462,12 +465,14 @@ class AgentSession(TurnRewindMixin):
         # Session persistence
         self._session_store: SessionStore | None = None
         self._session_id: str | None = None
+        self._run: int | None = None
         self.surface = "cli"  # Where the session's messages are typed.
         # Auto-title is generated once, from the first turn's exchange.
         self._title_generated: bool = False
         # Tracks the cumulative cost after the previous turn so we can compute the
         # per-turn delta for the daily spend ledger (CostTracker is cumulative).
         self._last_recorded_cost_usd: float = 0.0
+        self.before_first_turn: Callable[[], None] | None = None
         # Same idea for tokens, so the interaction_log records a per-turn token count.
         self._last_recorded_tokens: int = 0
 
@@ -1148,6 +1153,10 @@ class AgentSession(TurnRewindMixin):
         fallback baked into :func:`generate_title`. Persisting is guarded so a
         store hiccup never surfaces as a turn error.
         """
+        if self._session_store:
+            existing = self._session_store.get_session(session_id)
+            if existing and existing.get("title"):
+                return str(existing["title"])
         client = getattr(self, "_title_client", None) or getattr(self.loop, "llm_client", None)
         # Pass cost_tracker so title-generation tokens are counted in the session's
         # cumulative spend.  The ``cost_tracker`` kwarg on generate_title is optional;
@@ -1287,6 +1296,8 @@ class AgentSession(TurnRewindMixin):
             self._chat_lock.acquire()  # blocks until the current turn is done
 
         try:
+            if self.before_first_turn is not None:
+                self.before_first_turn()
             self._rewind_for(turn)
             return self._chat_impl(user_input, surface=surface or self.surface, turn=turn)
         finally:
@@ -1540,7 +1551,7 @@ class AgentSession(TurnRewindMixin):
                     self._session_id, "assistant", response or "", model=self.model_name or None
                 )
                 used = getattr(self.loop, "last_tool_calls", None)
-                self._session_store.turns.record_origin(
+                is_typed = self._session_store.turns.record_origin(
                     self._session_id, surface=surface, tools=used
                 )
                 self._record_turn(turn_id, user_message, user_row_id, checkpoint)
@@ -1552,6 +1563,8 @@ class AgentSession(TurnRewindMixin):
                         "messages_written": 2,
                     },
                 )
+                if is_typed:
+                    self.memory.queue_fact_extraction(user_input, session_id=self._session_id)
             except Exception:
                 # Log session log failures instead of swallowing them.
                 logger.warning(
@@ -1665,6 +1678,8 @@ class AgentSession(TurnRewindMixin):
             except Exception:
                 logger.warning("shutdown: failed to capture episodic summary", exc_info=True)
 
+        tracker = getattr(self.loop, "cost_tracker", None)
+        record_last_spend(tracker, self._session_store, self._session_id)
         # End persistent session, owned job queue, and owned MCP pool (skipping shared singletons).
         shutdown_session_resources(
             self,
@@ -2398,7 +2413,9 @@ def boot_agent(
         on_permission_request: Optional callback that decides permission requests,
             for example by asking the user.
         resume_session_id: The id of a persisted session whose history the new
-            session starts from, or None for a fresh session.
+            session starts from, or None for a fresh session. When it is the
+            conversation of *session_id*, the new session carries it on instead of
+            copying it.
         session_id: The gateway session, whose client can answer permission requests
             when *on_permission_request* is None.
         approval_timeout: Seconds a request waits for that answer before it is denied.
@@ -2786,7 +2803,7 @@ def boot_agent(
     # 8. Build infrastructure objects needed for tool registration.
     # These are created before the TOOL_SPECS table so BootDeps can reference
     # fully-constructed objects rather than lazy placeholders.
-    tool_registry = ToolRegistry(ToolAccess(gate.tier))
+    tool_registry = ToolRegistry(ToolAccess(gate.tier, gate.ask_before, action_approver))
     # File-change checkpoints give the user an undo for agent edits (rollback_changes tool).
     checkpoint_manager = CheckpointManager(get_hachi_paths().checkpoints_dir)
     # Proactive scheduling (cron/interval/once), persisted across restarts.
@@ -3014,9 +3031,8 @@ def boot_agent(
         job_queue=job_queue,
     )
     session.action_approver = action_approver
-    session.set_session_store(session_store, model=model_name)
     _shared.attach_session(session)
-    session.action_approver = action_approver
+    open_conversation(session, session_store, gateway_id=session_id, saved_id=resume_session_id)
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
         session._max_daily_cost_usd = max_daily_cost_usd
@@ -3081,13 +3097,13 @@ def boot_agent(
 
     from hachi.core.runtime.job_handlers import (
         handle_auto_extract,
-        handle_extract_fact,
         handle_generate_title,
         handle_resume_run,
+        retry_extract_fact,
     )
 
     _job_registry: JobRegistry = JobRegistry()
-    _job_registry.register("extract_fact", handle_extract_fact)
+    _job_registry.register("extract_fact", retry_extract_fact)
     _job_registry.register("generate_title", handle_generate_title)
     _job_registry.register("resume_run", handle_resume_run)
     # The handler announces each extraction on this session's bus (BB-158).

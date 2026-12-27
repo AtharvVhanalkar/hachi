@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from hachi.core.runtime.state import RunState, RunStatus, WaitCondition, WaitKind
-from hachi.core.storage import apply_migrations
+from hachi.core.storage import apply_migrations, file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,8 @@ class RunStateStore:
     """
 
     def __init__(self, db_path: Path | None = None) -> None:
-        """
+        """Open the store, creating the database and its tables if needed.
+
         Args:
             db_path: Path to the SQLite database file.
                      Defaults to ``<hachi-data-dir>/runs.db``.
@@ -72,10 +73,11 @@ class RunStateStore:
             str(self._db_path), timeout=10, check_same_thread=False
         )
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._init_schema()
+        with file_lock(self._db_path):  # Another process may be creating it now (BB-1428).
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._init_schema()
 
     @contextmanager
     def _db(self) -> Generator[sqlite3.Connection, None, None]:

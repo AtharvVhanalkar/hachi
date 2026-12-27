@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.agent._loop import AgentException, ExecutionLoop, ToolRegistry
-from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX
+from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, TurnOutcome, turn_outcome
 from hachi.core.config import get_hachi_paths
 from hachi.core.llm import AnthropicClient, BaseLLMClient, Message
 from hachi.og_engine.parser import OGFile, parse_og_file
@@ -72,6 +72,12 @@ class SubAgentStatus(StrEnum):
     SUCCESS = "success"
     ERROR = "error"
     TIMEOUT = "timeout"
+
+
+def reports_failure(report: str) -> bool:
+    """Return whether a report from ``to_orchestrator_string`` is about a task that failed."""
+    lines = report.splitlines()[:2]
+    return any(line.startswith("Status: ") and line != "Status: success" for line in lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -507,6 +513,13 @@ class RoleResolver:
 # ==========================================
 
 
+def _finished_status(reply: str, steps: int) -> SubAgentStatus:
+    """Return ERROR when a spending cap refused the sub-agent's first call."""
+    if steps == 0 and turn_outcome(reply) is TurnOutcome.SPENDING_LIMIT:
+        return SubAgentStatus.ERROR
+    return SubAgentStatus.SUCCESS
+
+
 class SubAgentRuntime:
     """Isolated execution environment for a delegated sub-agent.
 
@@ -689,10 +702,11 @@ class SubAgentRuntime:
         # Default: Anthropic (preserves back-compat for Anthropic sessions and when
         # session_client is None or an AnthropicClient).
         # Only an Anthropic session's key may be reused here, never another provider's.
-        session_key = None
+        session_key = address = None
         if isinstance(session_client, AnthropicClient):
             session_key = getattr(session_client, "api_key", None)
-        return AnthropicClient(api_key=session_key, model=model, max_tokens=4096)
+            address = getattr(session_client, "base_url", None)
+        return AnthropicClient(session_key, model, max_tokens=4096, base_url=address)
 
     def run(self) -> SubAgentReport:
         """Execute the sub-agent and return a structured report.
@@ -770,7 +784,7 @@ class SubAgentRuntime:
             )
 
             return SubAgentReport(
-                status=SubAgentStatus.SUCCESS,
+                status=_finished_status(result, self._count_iterations(memory)),
                 summary=result,
                 role=self._role,
                 task=self._task,

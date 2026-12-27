@@ -23,7 +23,7 @@ from typing import Any
 
 from hachi.core.config import get_hachi_paths
 from hachi.core.security import redact_secrets
-from hachi.core.sessions import _modality_spend, _open, _turn_search
+from hachi.core.sessions import _modality_spend, _open, _session_links, _turn_search
 from hachi.core.sessions._rewind import TranscriptRewindMixin
 from hachi.core.storage import apply_migrations
 
@@ -164,6 +164,7 @@ class SessionStore(TranscriptRewindMixin):
         _modality_spend.ensure_modality_spend_table(self._conn)
         self._migrate_schema()
         self.turns = _turn_search.TurnStore(self._conn, self._lock)
+        self.links = _session_links.SessionLinks(self._conn, self._lock)
 
     def _migrate_schema(self) -> None:
         """Apply additive migrations to databases created by older versions.
@@ -298,15 +299,19 @@ class SessionStore(TranscriptRewindMixin):
             ).fetchall()
         return {str(row["id"]): str(row["owner_token_hash"]) for row in rows}
 
-    def end_session(self, session_id: str) -> None:
+    def end_session(self, session_id: str, run: int | None = None) -> None:
         """Mark a session as ended and record the final turn count.
 
         Flushes any pending message writes first so the turn count is accurate.
+        A session that another agent carries on is still open, so it isn't marked.
 
         Args:
             session_id: The session to close.
+            run: The run of the agent that ends it, as for ``SessionLinks.is_carried_on``.
         """
         self.flush_sync()
+        if self.links.is_carried_on(session_id, run):
+            return
         now = datetime.datetime.now(datetime.UTC).isoformat()
 
         with self._lock:

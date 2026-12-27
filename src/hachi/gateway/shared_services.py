@@ -523,7 +523,7 @@ def shutdown_session_resources(
     session_id = getattr(session, "_session_id", None)
     if session_store is not None and session_id:
         try:
-            session_store.end_session(session_id)
+            session_store.end_session(session_id, getattr(session, "_run", None))
             if getattr(session, "_owns_session_store", True):
                 session_store.shutdown()
         except (sqlite3.Error, OSError, RuntimeError):

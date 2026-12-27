@@ -107,11 +107,11 @@ export function Conversation({
   // This means the .map() over the list re-runs only on structural changes, not
   // on every ~48ms delta flush. MessageItem is already React.memo'd so even
   // when messages is a new array, unchanged items bail out in reconciliation.
-  const streamingText = streaming && messagesLen > 0 ? messagesRaw[messagesLen - 1].text : '';
+  const tailText = messagesLen > 0 ? messagesRaw[messagesLen - 1].text : '';
   // biome-ignore lint/correctness/useExhaustiveDependencies: the list re-creates only when its shape or the streaming tail changes, not on every store flush
   const liveMessages = useMemo(
     () => messagesRaw,
-    [messagesLen, lastMsgId, streaming, streamingText, boundTurns],
+    [messagesLen, lastMsgId, streaming, tailText, boundTurns],
   );
   const messages = isPastSession ? (pastMessages ?? []) : liveMessages;
 

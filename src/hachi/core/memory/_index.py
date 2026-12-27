@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.memory._validity import has_ended, read_node_edges
-from hachi.core.storage import FTS_TOKENIZER, is_damage, match_any_word, set_aside_database
+from hachi.core.storage import (
+    FTS_TOKENIZER,
+    file_lock,
+    is_damage,
+    match_any_word,
+    set_aside_database,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,7 +40,8 @@ CREATE TABLE IF NOT EXISTS mem_nodes (
     keywords    TEXT NOT NULL DEFAULT '',
     dense       TEXT NOT NULL DEFAULT '',
     updated_at  TEXT NOT NULL,
-    from_chat   INTEGER NOT NULL DEFAULT 0
+    from_chat   INTEGER NOT NULL DEFAULT 0,
+    always      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS mem_meta (
@@ -46,6 +53,16 @@ CREATE TABLE IF NOT EXISTS mem_meta (
 _CREATE_TEXT_INDEX = (
     f'CREATE VIRTUAL TABLE mem_fts USING fts5(node_id, text, tokenize="{FTS_TOKENIZER}")'
 )
+# So many facts that matter in most conversations come before what the user asked to save.
+_ALWAYS_SHOWN_FIRST = 10
+_USER_FACTS = """
+SELECT node_id, node_type, dense, name, updated_at FROM (
+    SELECT *, always AND from_chat AND :reserved >= row_number() OVER (
+        PARTITION BY always AND from_chat ORDER BY updated_at DESC
+    ) AS is_first
+    FROM mem_nodes WHERE node_id LIKE 'profile:%' OR always
+) ORDER BY is_first DESC, from_chat, always DESC, updated_at DESC LIMIT :limit
+"""
 
 
 class MemoryIndex:
@@ -90,6 +107,10 @@ class MemoryIndex:
             conn.close()
 
     def _init_db(self) -> None:
+        with file_lock(self._db_path):  # Another process may be creating it now (BB-1428).
+            self._create_or_replace_tables()
+
+    def _create_or_replace_tables(self) -> None:
         try:
             self._create_tables()
         except sqlite3.DatabaseError as exc:
@@ -108,10 +129,8 @@ class MemoryIndex:
         with self._conn() as conn:
             conn.executescript(_FTS5_SCHEMA)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(mem_nodes)")}
-            if "from_chat" not in columns:
-                conn.execute(
-                    "ALTER TABLE mem_nodes ADD COLUMN from_chat INTEGER NOT NULL DEFAULT 0"
-                )
+            for name in {"from_chat", "always"} - columns:
+                conn.execute(f"ALTER TABLE mem_nodes ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
             row = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'mem_fts'").fetchone()
             # An index that splits words another way is replaced; the next refresh fills it.
             if row is None or row["sql"] != _CREATE_TEXT_INDEX:
@@ -179,6 +198,7 @@ class MemoryIndex:
                         "dense": node.dense or "",
                         "updated_at": written.get("updated", edited_at),
                         "from_chat": int("evidence" in written),
+                        "always": int("always" in written),
                         "searchable": searchable,
                     }
                 )
@@ -193,9 +213,10 @@ class MemoryIndex:
             if nodes:
                 conn.executemany(
                     "INSERT OR REPLACE INTO mem_nodes"
-                    " (node_id, file_stem, node_type, name, keywords, dense, updated_at, from_chat)"
+                    " (node_id, file_stem, node_type, name, keywords, dense, updated_at,"
+                    " from_chat, always)"
                     " VALUES (:node_id, :file_stem, :node_type,"
-                    " :name, :keywords, :dense, :updated_at, :from_chat)",
+                    " :name, :keywords, :dense, :updated_at, :from_chat, :always)",
                     nodes,
                 )
                 conn.executemany(
@@ -283,6 +304,24 @@ class MemoryIndex:
                 "SELECT node_id, node_type, dense, name, updated_at FROM mem_nodes"
                 " WHERE node_id LIKE ? ORDER BY from_chat * ?, updated_at DESC LIMIT ?",
                 (f"{file_name}:%", int(requested_first), limit),
+            ).fetchall()
+        return [_result(row) for row in rows]
+
+    def read_user_facts(self, limit: int) -> list[dict[str, str]]:
+        """Return the facts about the user that belong in every prompt.
+
+        First come the newest facts from chats that matter in most conversations, whichever
+        file they are in, then what the user asked to save, and then the others.
+
+        Args:
+            limit: The most facts to return.
+
+        Returns:
+            Facts shaped like search results.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                _USER_FACTS, {"limit": limit, "reserved": _ALWAYS_SHOWN_FIRST}
             ).fetchall()
         return [_result(row) for row in rows]
 

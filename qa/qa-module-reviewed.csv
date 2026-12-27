@@ -2,6 +2,10 @@ module,reviewed_primary_category
 tests/integration/test_background_model_calls.py,LLM & Providers
 tests/integration/test_background_spending.py,LLM & Providers
 tests/integration/test_chat_provider.py,LLM & Providers
+tests/integration/test_speech_provider.py,LLM & Providers
+tests/integration/test_provider_key_address.py,LLM & Providers
+tests/integration/test_paid_tool_spending.py,LLM & Providers
+tests/integration/test_late_spending.py,LLM & Providers
 tests/e2e/test_first_run.py,CLI & Terminal UI
 tests/integration/test_command_containment.py,Security & Trust
 tests/integration/test_damaged_database_start.py,Persistence & Data Integrity
@@ -13,9 +17,12 @@ tests/integration/test_memory_cli_without_vault.py,Memory & Context
 tests/integration/test_memory_snapshot_from_files.py,Memory & Context
 tests/integration/test_native_integration_tools.py,Tools & Integrations
 tests/integration/test_past_conversation_recall.py,Memory & Context
+tests/integration/test_provider_change.py,API & Gateway
 tests/integration/test_run_exit_status.py,CLI & Terminal UI
 tests/integration/test_serve_api_prefix.py,API & Gateway
 tests/integration/test_serve_page_navigation.py,API & Gateway
+tests/integration/test_session_resume.py,API & Gateway
+tests/integration/test_session_resume_access.py,Security & Trust
 tests/integration/test_session_spend_caps.py,Agent Orchestration
 tests/integration/test_settings_file_problems.py,Configuration & Onboarding
 tests/integration/test_shared_memory_provider.py,Memory & Context
@@ -371,8 +378,8 @@ tests/unit/cli/test_first_run_setup.py,Configuration & Onboarding
 tests/unit/channels/test_channel_registry.py,Messaging & Channels
 tests/unit/channels/test_failure_reporting.py,Messaging & Channels
 tests/unit/channels/test_polling.py,Messaging & Channels
-tests/unit/cli/test_waiting_notice.py,CLI & Terminal UI
 tests/unit/cli/test_first_run_provider_menu.py,Configuration & Onboarding
+tests/unit/cli/test_waiting_notice.py,CLI & Terminal UI
 tests/unit/client/test_gateway_error_parsing.py,API & Gateway
 tests/unit/client/test_gateway_request_failures.py,API & Gateway
 tests/unit/client/test_gateway_runtime_calls.py,API & Gateway
@@ -390,6 +397,7 @@ tests/unit/core/runtime/test_file_text_extraction.py,Files & Workspace
 tests/unit/core/runtime/test_job_handlers.py,Jobs & Scheduling
 tests/unit/core/security/test_command_policy.py,Security & Trust
 tests/unit/core/security/test_process_containment.py,Security & Trust
+tests/unit/core/sessions/test_session_links.py,Persistence & Data Integrity
 tests/unit/core/sessions/test_turn_search.py,Memory & Context
 tests/unit/core/storage/test_document_extraction.py,Files & Workspace
 tests/unit/core/test_atomic_io.py,Persistence & Data Integrity
@@ -464,6 +472,9 @@ tests/unit/tui/cockpit/test_permission_tier_display.py,CLI & Terminal UI
 tests/integration/test_permission_tier_texts.py,Security & Trust
 tests/integration/test_integration_result_labels.py,Security & Trust
 tests/unit/tools/test_code_and_image_labels.py,Security & Trust
+tests/integration/test_sub_agent_tools.py,Security & Trust
+tests/integration/test_ask_before_switches.py,Security & Trust
+tests/unit/core/security/test_ask_before.py,Security & Trust
 tests/integration/test_session_rewind.py,Memory & Context
 tests/integration/test_session_turn_ids.py,API & Gateway
 tests/unit/core/test_memory_rewind.py,Memory & Context

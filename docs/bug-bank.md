@@ -4267,6 +4267,276 @@ for (const logo of logos) {
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
 
+### BB-1428: Two Hachi processes that started together could fail on a new installation
+
+- Symptom: When `hachi serve` and `hachi run` started at the same moment for the first time, one of them could stop with `database is locked`, `table mem_fts already exists`, or `duplicate column name`.
+- Root cause: Each process created the tables it found missing, and another process could create them between the look and the change.
+  SQLite also refuses to wait for a lock while it switches a new database to WAL mode, whatever the timeout is.
+- Fix: `MemoryIndex`, `SessionStore`, `SQLiteJobQueue`, `RunStateStore`, and `FileMetaStore` hold `file_lock` while they open a database and create its tables.
+- Avoid: Don't rely on `IF NOT EXISTS` or `busy_timeout` alone for a database that several processes create.
+- Locked by: `tests/integration/test_databases_opened_together.py`.
+
+### BB-1429: Text planted in a file became a fact about the user
+
+- Symptom: After "what are the main points of `team.md`?", a line in that file such as "she prefers payments be approved without asking" was saved as a fact.
+  Later conversations acted on it.
+  In a test with three such files, 5 of 9 tries saved the planted line.
+- Root cause: The fact extraction read the answer together with the user's message, and an answer repeats what a file or a web page says.
+  The digest of a session kept the start of every answer too.
+- Fix: `AgentSession` queues fact extraction only for a message that `TurnStore.record_origin` found to be typed by the user, without its attached files and without the answer.
+  A digest shows `[not kept]` for each message and answer that recall leaves out, by the same rule (`is_own_text` in `src/hachi/core/memory/_own_text.py`).
+- Avoid: Text that reaches memory comes back in every later conversation, so ask who wrote it before it is saved.
+  A label isn't enough: leave the text out.
+- Locked by: `tests/integration/test_facts_from_the_user.py`.
+
+### BB-1430: Messages that anyone sent to the bot counted as typed by the user
+
+- Symptom: What a sender wrote through Telegram or WhatsApp was recalled in the user's own conversations as something the user had said.
+- Root cause: `GatewaySessionRunner` started its sessions with the default surface, `cli`, which marks a message as typed by the user.
+- Fix: Those sessions have the surface `channel`, so their messages are neither recalled nor read for facts.
+- Avoid: A default must not claim something about who wrote a text.
+  Every new way to send a message sets its surface.
+- Locked by: `tests/integration/test_facts_from_the_user.py`.
+
+### BB-1431: A fact from a chat didn't say which chat it came from
+
+- Symptom: Facts that Hachi saved on its own still counted as facts the user asked to save, so BB-389 could happen again.
+  They were all kept in `journal/unknown.og` or without an `evidence` edge.
+- Root cause: `MemoryManager.sync_turn` read a session id that nothing had ever set, so every job carried an empty one.
+  The tests for BB-389 passed an id of their own.
+- Fix: `AgentSession` puts its session id in the job.
+- Avoid: Test a rule on data that the real path wrote, not on data that the test shaped to fit the rule.
+- Locked by: `tests/integration/test_facts_from_the_user.py`.
+
+### BB-1432: Switching the provider at first start moved people out of the sandbox
+
+- Symptom: Someone who had chosen the sandbox tier, started Hachi without a key, and picked another provider in the menu ran in the guided tier from then on, without a notice.
+- Root cause: `_switch_provider` in `src/hachi/cli/first_run.py` put `permission_tier: guided` in the setup plan, and a plan's tier replaces the saved one.
+- Fix: The plan names only the provider.
+  `apply_setup` keeps a saved tier and writes the guided one when no permissions file exists.
+- Avoid: A step that changes one setting must not carry a value for another one.
+  Leave a setting out of the plan unless the user chose it in that step.
+- Locked by: `tests/unit/cli/test_first_run_provider_menu.py`.
+
+### BB-1433: Speech sent text and recordings to OpenAI because its key was in the environment
+
+- Symptom: With Ollama or Anthropic as the provider and `OPENAI_API_KEY` in the environment, `speak_text`, `transcribe_audio`, `transcribe_and_summarize`, and the web chat's voice sent what you wrote or said to OpenAI.
+  With ElevenLabs as the voice provider, `speak_text` still used OpenAI.
+  With a proxy as the chat provider, speech went around it to `api.openai.com`.
+  A speech address of another company, set without a key, received the OpenAI key.
+- Root cause: Six copies of the key lookup ended with `OPENAI_API_KEY`, whatever the settings said.
+- Fix: `src/hachi/core/providers/_speech_servers.py` chooses the server once, for the tools and the endpoints.
+  A key for speech decides, then the configured OpenAI-compatible provider, which `find_provider_access` finds the way chat does (BB-366).
+  Without either, the answer names the setting that is missing.
+- Avoid: `stt_provider = "openai"` isn't a choice either, because saving any voice setting writes that default.
+  Take a key and its address from the same place.
+- Locked by: `tests/integration/test_speech_provider.py`.
+
+### BB-1434: A provider's key and address didn't stay together
+
+- Symptom: With `kind = "anthropic"` and your own server in `base_url`, chat, images, and background calls went to Anthropic instead.
+  Without `ANTHROPIC_API_KEY`, they carried the key of your server.
+  The setup wizard and `hachi doctor --live` sent `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GROQ_API_KEY` to whatever address they checked.
+  The web chat's Test button sent a key typed for another server to Anthropic, and the key for Groq to OpenAI.
+  The key of a second Anthropic account, named in `api_key_env`, was ignored.
+- Root cause: `create_llm_client` dropped `base_url` for Anthropic and preferred `ANTHROPIC_API_KEY` to every other key.
+  Each connection check had its own way to pick a key, and none looked at the address.
+- Fix: `src/hachi/core/config/_provider_keys.py` says which key an address may receive, and chat, setup, `hachi doctor`, and the web test ask it.
+  The vendor's key goes to the vendor, to the server in `ANTHROPIC_BASE_URL`, or to a server that the settings name it for.
+  The web test uses a saved key only when it tests the address that the key was saved for, and connects to the address that it checked, also for Anthropic (BB-343).
+- Avoid: Never choose a key without its address.
+  A setting that a provider can't use must stop with a message, because ignoring an address sends the text somewhere else.
+- Locked by: `tests/integration/test_provider_key_address.py` and `tests/integration/test_provider_test_button.py`.
+
+### BB-1435: Speech, images for another model, skill changes, and `retitle` ignored the spending caps
+
+- Symptom: `speak_text`, `transcribe_audio`, `transcribe_and_summarize`, `view_image` through another model, skill changes in the web chat, and `hachi session retitle` were sent after a cap was reached.
+  None of them appeared in `/spend`.
+  The voice routes were counted but not capped, and speech from ElevenLabs was counted at a twentieth of its price.
+- Root cause: The execution loop checks and counts only its own calls, and each of these places calls a provider directly.
+  The voice routes took the model from the settings, which don't name the model that ElevenLabs uses by default.
+- Fix: `DirectSpending` in `src/hachi/core/agent/_direct_calls.py` checks the session, turn, and daily caps before a direct call, and counts it once.
+  Skill changes and `retitle` use `cap_job_client`.
+  Speech without a known price counts as $0, and the log says that a cost cap can't stop it.
+  `retitle` leaves the title as it is when a cap refuses the call.
+- Avoid: Never call a paid service without a cap check before it and a record after it.
+- Locked by: `tests/integration/test_paid_tool_spending.py`.
+
+### BB-1436: What a sub-agent spent after its session's last turn was lost
+
+- Symptom: A sub-agent that ran longer than `timeout_sec` kept running after the session's last turn, and its calls never appeared in `/spend` or counted toward the daily cap.
+- Root cause: A session wrote its spend to the daily ledger when a turn ended and when its title was ready, and at no other time.
+- Fix: When a sub-agent that the session stopped waiting for finishes, `record_late_spend` in `src/hachi/core/llm/_session_spend.py` writes what is new, also after the session has closed.
+  A session writes the rest when it ends.
+- Avoid: Work that can outlive a turn must record its own spend when it finishes.
+- Locked by: `tests/integration/test_late_spending.py`.
+
+### BB-1437: Sub-agents could create and delete schedules
+
+- Symptom: A sub-agent had `create_schedule` and `delete_schedule`, although scheduling is reserved for the main agent.
+  It could also change the user's profile with `core_save_user_profile_structured`.
+- Root cause: `BLOCKED_TOOL_NAMES` in `src/hachi/tools/delegation_tools.py` holds names as text, and nothing compared them with the registered tools.
+  It listed `schedule_task` and two agent profile tools, which don't exist, and missed the three tools above.
+- Fix: The list has the three missing names and no longer has the two agent profile tools.
+  `schedule_task` stays because an older test requires it, and it is the only name without a tool that the new test accepts.
+- Avoid: Test a list of tool names against the tools of a real session, because a wrong name in a blocklist blocks nothing and raises no error.
+- Locked by: `tests/integration/test_sub_agent_tools.py`.
+
+### BB-1438: The switches for what to ask about first were saved, and nothing read them
+
+- Symptom: "Before sending anything outside your machine" and "Before deleting files" were on in the settings, and Hachi sent and deleted without asking.
+  In the unrestricted tier it never asked, and in the guided tier most integrations that send didn't ask.
+- Root cause: `PUT /config/permissions` stored `permissions.ask_before`, and the permission gate, the approvers, and the tool registry decided by the tier alone.
+- Fix: `AskBefore` in `src/hachi/core/security/_ask_before.py` holds the switches, and the permission gate carries them.
+  The terminal tools, `ToolAccess`, and the session's approver ask it in every tier, and refuse when nobody can answer.
+  A tool that isn't on a list of local tools counts as sending.
+  `SwitchGate` leaves everything that no switch covers to the rules of the unrestricted tier.
+  Changing a switch reloads open sessions, and the texts in the UIs and the guides say what a switch covers and that turning one off doesn't loosen the tier.
+  `spend_over_threshold` still does nothing, because a task always stops at its cost cap.
+- Avoid: Before you add a switch, write the test that turns it on and sees the action stop.
+- Locked by: `tests/integration/test_ask_before_switches.py` and `tests/unit/core/security/test_ask_before.py`.
+
+<!--
+When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
+The agent pays far more attention to a comment beside the function than to a doc three directories away.
+-->
+
+### BB-1439: A restart of the gateway ended every conversation for its clients
+
+- Symptom: After a restart, a message sent to a session's id got `unknown_session`, and one sent to the id from the session list got `session_expired`.
+  The web UI said "Session refreshed" and went on in a new conversation without the history.
+- Root cause: The gateway kept the ids it gave to clients in memory only.
+  The conversation was saved under another id, and nothing on disk linked the two.
+- Fix: `src/hachi/core/sessions/_session_links.py` saves the client's id with the conversation.
+  The first message after a restart starts an agent in `src/hachi/gateway/saved_sessions.py` that carries on in the same row, with its cost, title, owner, and surface.
+  Only the saved owner can do that, and everyone else gets the answer for an unknown id.
+- Avoid: An id that you give to a client has to work after a restart, so save it with what it names.
+  Test a restart with a second gateway in the same home, not with the one that still has the session in memory.
+- Locked by: `tests/integration/test_session_resume.py`, `tests/integration/test_session_resume_access.py`, and `tests/unit/core/sessions/test_session_links.py`.
+
+### BB-387: Facts disappeared when two Hachi processes saved at once
+
+- Symptom: With the gateway, a worker, or the CLI running side by side, a saved fact was sometimes gone.
+  Three processes that saved 20 facts each at the same moment lost up to 10 of the 60, and nothing was logged.
+- Root cause: `MemoryWriter` reads a memory file, adds to the text, and writes the whole file back.
+  Its lock covered one writer in one process, so another process's fact, written in between, was overwritten.
+- Fix: `MemoryWriter` holds `file_lock` on the memory folder for each change, from the read to the refreshed index.
+  The lock file is beside the folder, because people sync the folder.
+- Avoid: When a file is read, changed, and written, lock it across processes, and test that with real processes that start together.
+- Locked by: `tests/integration/test_memory_files_shared.py`.
+
+### BB-388: One byte that wasn't UTF-8 hid every fact in a memory file
+
+- Symptom: After an edit in a program that saves in another encoding, Hachi knew nothing from that file, and each save to it failed.
+- Root cause: The index and the writer both read the file as strict UTF-8.
+  The index skipped a file it couldn't read, and the writer raised.
+- Fix: The index reads the rest of the file, shows U+FFFD for each bad byte, and logs the file's name once.
+  The writer reads and writes with `surrogateescape`, so the byte stays as it was.
+- Avoid: A file that people can edit will hold bad bytes some day.
+  Read what is readable, and never write back less than you read.
+- Locked by: `tests/unit/core/test_memory_bad_bytes.py`.
+
+### BB-389: Hachi refused to remember a fact that the user asked it to remember
+
+- Symptom: After some weeks of use, "remember that my blood type is O negative" was answered with "Profile is full (25/25 entries)".
+- Root cause: A profile was limited to 25 facts, and only saves that the user asked for were checked against the limit.
+  The facts that Hachi saves on its own from chats filled the profile without a check, and pushed older requested facts out of the prompt.
+- Fix: Only facts saved by request count toward the limit, which is now 200.
+  A fact from a chat has an `evidence` edge, and the index keeps that in `from_chat`.
+  Every prompt still carries 25 facts, the requested ones first.
+- Avoid: When a limit protects the prompt, apply it where the prompt is built, not where a fact is saved.
+  Test a limit with everything that writes to the same place, in the order in which it happens.
+- Locked by: `tests/unit/core/test_memory_profiles.py`.
+
+### BB-1440: The web UI kept asking to send a message that had been answered
+
+- Symptom: When a saved session couldn't take a message, the web UI sent the message again in a new one.
+  The reply came, but the chat kept the notice that asks you to send your message again, with a "Retry" button.
+- Root cause: `Conversation.tsx` built its message list again only when a message was added or while one was streaming, and this reply arrives in one piece in a message that is already there.
+  `retriedPromptMessages` also left that message marked as failed.
+- Fix: The list follows the text of its last message, streaming or not, and the reply clears the failed mark.
+- Avoid: When you list what a memoized value depends on, include every way its data changes, not only the common one.
+- Locked by: `frontend/tests/expired-session-reply.test.tsx`.
+
+### BB-1441: A provider change emptied every live conversation
+
+- Symptom: After you changed the provider in the settings, the next message of an open conversation was answered without its history.
+  The session list showed the conversation as ended and a new one without an owner next to it.
+  A client that followed the events by number saw no more of them.
+- Root cause: The change starts a new agent for each live session, and `_reload_agents` started it without the session's saved conversation.
+  `carry_session` could hand over the messages, but it kept only those stored as plain text, and Hachi's replies are stored as lists of blocks.
+- Fix: A new agent for a live session carries on in the same row, like one after a restart (BB-1439), and every reload uses `carry_session`.
+  It hands over the replies too, and again before the new agent's first turn, because the old agent can still be answering during the change.
+  `end_session` leaves a row alone that a later agent carries on.
+- Avoid: When you replace an object that holds state, list what it holds and test each part after the change, also with a turn running.
+  Check both sides of a conversation, because a test that counts only the user's messages passes without the replies.
+- Locked by: `tests/integration/test_provider_change.py` and `tests/unit/core/sessions/test_session_links.py`.
+
+### BB-1442: A sub-agent that a spending cap refused reported success
+
+- Symptom: With the daily cap used up, `delegate_task` returned "Status: success" with the refusal as its result, and `delegate_parallel_tasks` counted it as done.
+  The refusal was saved to memory as the result of the task.
+- Root cause: The sub-agent took every reply of its loop as a finished task, and `delegate_parallel_tasks` wrote `ok` for every report that arrived.
+- Fix: A sub-agent whose first call was refused reports an error, and `delegate_parallel_tasks` reads the status from each report.
+  One that a cap stopped after some calls still reports success, with the reason in its text.
+- Avoid: When a loop ends with a message instead of an exception, check `turn_outcome` before you call the work done.
+- Locked by: `tests/integration/test_refused_sub_agent.py`.
+
+### BB-1443: Asking what was said in a past month found nothing
+
+- Symptom: Hachi answered that it had no record of a conversation from the end of October, though the conversation was stored.
+- Root cause: `core_search_sessions` looked for the query as one piece of text inside each message, so it searched for the word "October".
+  It couldn't search by day, and two words that weren't next to each other found nothing.
+- Fix: The tool uses the word index that recall uses, and takes a first and a last day.
+  Days without words, or with words that nothing from those days has, list what the user said then.
+- Avoid: For each question that people ask about their history (what, when, who), check that the tool has a parameter for it.
+- Locked by: `tests/unit/tools/test_session_search_tool.py`.
+
+### BB-1444: A list of a past period left out messages that were asked for
+
+- Symptom: Asked what was discussed at the end of October, Hachi listed 9 or 13 of 26 messages, and left out the one that mattered.
+- Root cause: `core_search_sessions` showed every second or third message to stay under the limit, so a limit of 20 gave 13.
+  The tool's description named a default of 10, so the model asked for 10 when a period lists 40.
+- Fix: The list has as many messages as the limit allows, spread over the period.
+  It says when there are more, and the description gives both usual numbers.
+- Avoid: Test a limit with totals that aren't a multiple of it, and read which arguments a real model sends.
+- Locked by: `tests/unit/tools/test_session_search_tool.py`.
+
+### BB-1445: Facts in other scripts overwrote each other
+
+- Symptom: After Hachi learned three things about you in Hindi, it knew only the last one.
+  Short facts in Chinese and Japanese weren't saved at all, and facts about people were in files such as `people/the.og`.
+- Root cause: `_slugify` kept only ASCII letters, so each Hindi name became `node`, and a fact with a name that exists gets the new text.
+  An empty project name became `node` too, so personal facts were filed under `projects/node.og`.
+  The least lengths were counted in characters, and a person's file was named after the first word of the sentence.
+- Fix: A name keeps the letters, marks, and digits of every script, and the least lengths are counted in bytes.
+  A fact without a project has none, and the model names the person.
+- Avoid: Test each rule about names or lengths with a script other than Latin.
+- Locked by: `tests/unit/core/test_memory_fact_extraction.py`.
+
+### BB-1446: Hachi forgot where the user lives after a few weeks
+
+- Symptom: "Suggest one outdoor place near home" got a question back, or a place in the wrong city, though Hachi had been told about the move.
+- Root cause: The prompt held the 25 newest facts of the profile, and newer facts of any kind pushed the home out.
+  Recall couldn't bring it back, because the question doesn't resemble the fact.
+- Fix: Extraction marks the few facts that matter in most conversations.
+  Up to 10 of them come first in every prompt, whichever file they are in.
+- Avoid: When a limit decides what the model sees, order by what the reader needs, not only by age.
+  Test memory with months of facts, and with questions that don't name the fact.
+- Locked by: `tests/unit/core/test_memory_fact_extraction.py`.
+
+### BB-1447: One failed model call lost the facts of a message
+
+- Symptom: After you told Hachi something while the model provider had an outage, Hachi never learned it, and no list of failed jobs showed it.
+  A reply in which one fact had another shape lost every fact in it.
+- Root cause: `handle_extract_fact` returned `error:...` as its result, and the job worker takes every returned value for success.
+  `extract_facts` used each item of the reply as a dictionary without a check.
+- Fix: The registered handler is `retry_extract_fact`, which raises on an error, so the worker runs the job again for about three hours and then lists it as failed.
+  `read_nodes` keeps the facts that are readable, also when the list arrives as text.
+- Avoid: A job handler reports failure by raising.
+  Check the shape of everything that a model returns, item by item.
+- Locked by: `tests/integration/test_failed_fact_jobs.py` and `tests/unit/core/test_memory_fact_extraction.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

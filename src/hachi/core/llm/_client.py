@@ -18,11 +18,12 @@ import anthropic
 import httpx
 from pydantic import BaseModel, Field
 
-from hachi.core.config import default_api_key_env_for, read_env
+from hachi.core.config import default_api_key_env_for, read_env, sendable_key_variable
 from hachi.core.llm import _message_adapt as _msg_adapt
 from hachi.core.llm import _provider_reply
 from hachi.core.llm import _tool_call_metadata as _tc_meta
 from hachi.core.llm._answer_wait import CONNECT_SECONDS, AnthropicHttpClient, ModelHttpClient
+from hachi.core.llm._anthropic_access import KeyNames, require_own_key, resolve_anthropic_access
 from hachi.core.llm._saved_key import read_saved_key
 from hachi.core.security import SecretStore
 
@@ -312,6 +313,7 @@ class AnthropicClient(BaseLLMClient):
         model: str = "claude-haiku-4-5",
         max_tokens: int = 4096,
         timeout: float | None = 60.0,
+        base_url: str | None = None,
     ):
         """Initialize the Anthropic client.
 
@@ -321,7 +323,10 @@ class AnthropicClient(BaseLLMClient):
             model: The target Claude model identifier.
             max_tokens: The maximum number of tokens to generate.
             timeout: Per-request timeout in seconds. None waits 600s, or 60s for a stream to open.
+            base_url: A server other than Anthropic's, which needs its own *api_key*.
         """
+        require_own_key(base_url, api_key)
+        self.base_url = base_url
         self.api_key = api_key or read_env("ANTHROPIC_API_KEY")
         if not self.api_key:
             raise ValueError("ANTHROPIC_API_KEY must be provided or set in the environment.")
@@ -329,6 +334,7 @@ class AnthropicClient(BaseLLMClient):
         self._http = http = AnthropicHttpClient(timeout)
         self.client = anthropic.Anthropic(
             api_key=self.api_key,
+            base_url=base_url,
             timeout=timeout or http.timeout,
             http_client=http,
         )
@@ -942,6 +948,11 @@ def create_llm_client(
     extra_headers = provider_config.get("headers")
     timeout_s: float = float(provider_config["timeout"]) if "timeout" in provider_config else 60.0
 
+    if kind == "anthropic":
+        names = KeyNames(api_key_ref, api_key_env)
+        key, server = resolve_anthropic_access(names, base_url, secret_store, _resolve_api_key)
+        return AnthropicClient(key, model, max_tokens, timeout_s, server)
+
     api_key: str | None = None
     if api_key_ref and secret_store is not None:
         api_key = secret_store.get(str(api_key_ref))
@@ -953,20 +964,11 @@ def create_llm_client(
         )
         same_server = not effective_base or str(effective_base).rstrip("/") == own_url.rstrip("/")
         # BB-340: built-in kinds fall back to their default env var when unset.
-        effective_env = api_key_env or (
-            default_api_key_env_for(owner) if not api_key_ref and same_server else None
+        effective_env = sendable_key_variable(
+            default_api_key_env_for(owner), api_key_env, api_key_ref, is_own_address=same_server
         )
         api_key = _resolve_api_key(effective_env) or read_saved_key(
             kind, effective_env, secret_store, base_url=effective_base, default_base_url=own_url
-        )
-
-    if kind == "anthropic":
-        # Always prefer ANTHROPIC_API_KEY for this kind so a misconfigured
-        # api_key_ref (e.g. the legacy default "OPENAI_API_KEY") doesn't shadow it.
-        env_name = "ANTHROPIC_API_KEY"
-        kind_key = _resolve_api_key(env_name) or read_saved_key(kind, env_name, secret_store)
-        return AnthropicClient(
-            api_key=kind_key or api_key, model=model, max_tokens=max_tokens, timeout=timeout_s
         )
 
     if kind == "ollama":

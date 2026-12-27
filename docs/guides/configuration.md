@@ -109,8 +109,8 @@ Below is a compact summary by section.
 |-----|------|---------|--------|
 | `kind` | str | `"anthropic"` | LLM backend selector |
 | `model` | str | `"claude-haiku-4-5"` | Model id sent to the provider |
-| `base_url` | str\|null | `null` | Base URL for OpenAI-compatible endpoints |
-| `api_key_env` | str\|null | `null` | [SENSITIVE] Env var holding the API key |
+| `base_url` | str\|null | `null` | Base URL of the provider's server, such as a proxy. It needs its own key |
+| `api_key_env` | str\|null | `null` | [SENSITIVE] Env var holding the API key. It wins over the provider's usual variable |
 | `api_key_ref` | str\|null | `null` | [SENSITIVE] Secret-store reference |
 | `allowed_models` | list[str] | `[]` | Allowlist; empty = no restriction |
 | `headers` | dict[str,str] | `{}` | [SENSITIVE] Extra HTTP headers |
@@ -152,7 +152,7 @@ An invalid name is ignored (the host is used) rather than propagated to an API.
 |-----|------|---------|--------|
 | `tier` | str | `"guided"` | PermissionGate enforcement level |
 
-`tier` choices: `"sandbox"` (read-only), `"guided"` (works in the allowed folders, asks before risky actions), `"unrestricted"` (no confirmation prompts).
+`tier` choices: `"sandbox"` (read-only), `"guided"` (works in the allowed folders, asks before risky actions), `"unrestricted"` (asks only before what `[permissions.ask_before]` covers).
 
 In the `"sandbox"` tier, Hachi reads files in the allowed folders, searches the web, uses its skills, and reads from the accounts you connected.
 It still saves what it learns to its own memory.
@@ -196,14 +196,30 @@ Hachi recognizes a blocked folder from the text of the command, so read a script
 
 #### [permissions.ask_before]
 
-Hachi saves these settings but doesn't act on them yet.
-The tier decides what it asks about.
+These settings add to what the tier asks about, in the `"guided"` and the `"unrestricted"` tier.
+The `"sandbox"` tier refuses these actions anyway.
+Turning one off allows nothing that the tier asks about or refuses.
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
-| `spend_over_threshold` | bool | `true` | Pause before task exceeds per-task cost cap |
-| `network_egress` | bool | `true` | Pause before off-machine data send |
-| `delete_files` | bool | `true` | Pause before file deletion |
+| `spend_over_threshold` | bool | `true` | None yet. A task always stops at its [per-task cost cap](#limits). |
+| `network_egress` | bool | `true` | Hachi asks before it sends something off your machine |
+| `delete_files` | bool | `true` | Hachi asks before it deletes files |
+
+A change in the web UI applies to open sessions too, once the turn that is running ends.
+When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, or a channel, Hachi refuses the action.
+To let a schedule send messages or delete files in the `"unrestricted"` tier, turn the setting off.
+
+`network_egress` covers messages, email, calendar entries and other changes in the accounts you connected, filling in a web page, a schedule that posts to a webhook, and commands such as `curl -d`, `scp`, and `git push`.
+It also covers every tool that Hachi doesn't know, such as one from an MCP server, unless the server marks the tool as read-only.
+It doesn't cover opening a page, a web search, a `GET` request, or what Hachi sends to the model, search, speech, and memory services you set up.
+A web address can carry data out, so this setting doesn't make Hachi offline.
+
+`delete_files` covers commands such as `rm`, `find -delete`, and `git clean`, undoing the creation of a file, moving a Google Drive file to the trash, and MCP tools with a name such as `delete_file`.
+It doesn't cover overwriting a file.
+
+Hachi recognizes a command from its text and from the script files that it runs.
+It can't tell what any other program does after it starts, such as `make clean` or a program that you built.
 
 ### [limits]
 
@@ -243,6 +259,10 @@ Sub-agents count toward the session, turn, and daily caps of the session that st
 - Background calls count toward the daily cap, and Hachi checks the session and daily caps before each one.
   When a cap leaves no room, Hachi skips the call and logs which cap it was.
   The session then keeps a title made from your first message, the conversation is shortened without a summary, or the facts from that turn aren't saved to memory.
+- Speech and images that a tool sends to another model count toward the session, turn, and daily caps.
+  The microphone and read-aloud buttons in the web chat, skill changes, and `hachi session retitle` count toward the daily cap.
+  Hachi estimates the length of a recording from its file size, except for WAV files.
+  Speech from a model without a known price counts as $0, and no cap can stop it.
 
 ### [memory]
 
@@ -509,23 +529,38 @@ If `allowed_models` is set, the list (and what `/model <name>` will switch to) i
 ### Voice input (speech-to-text)
 
 The `transcribe_audio` tool transcribes a local audio file via an OpenAI-compatible `/audio/transcriptions` endpoint.
-Credentials resolve lazily; the tool degrades to a "not configured" hint until set.
+Recordings go only to a server that you chose:
+
+1. The server for the key that `stt_api_key_env` under `[voice]` names, or for the key in `HACHI_STT_API_KEY`.
+2. Without either, the OpenAI-compatible provider in `[provider]` or `[providers]`, with its own address and key.
+
+An `OPENAI_API_KEY` in the environment isn't enough when your settings name another chat provider.
+To use it for speech, name it:
+
+```toml
+[voice]
+stt_api_key_env = "OPENAI_API_KEY"
+tts_api_key_env = "OPENAI_API_KEY"
+```
+
+Until a server is set, the tool answers with the setting that is missing.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `HACHI_STT_API_KEY` | `OPENAI_API_KEY` | API key for transcription (falls back to the OpenAI key). |
-| `HACHI_STT_BASE_URL` | `OPENAI_BASE_URL` or `https://api.openai.com/v1` | Whisper-compatible endpoint (e.g. Groq, a local server). |
+| `HACHI_STT_API_KEY` | unset | API key for transcription. |
+| `HACHI_STT_BASE_URL` | `OPENAI_BASE_URL` or `https://api.openai.com/v1` | Whisper-compatible endpoint (e.g. Groq). It needs its own key. |
 | `HACHI_STT_MODEL` | `whisper-1` | Transcription model id. |
 
 ### Voice output (text-to-speech)
 
 The `speak_text` tool synthesizes speech to a local audio file via an OpenAI-compatible `/audio/speech` endpoint.
-It follows the same lazy-cred + graceful-degradation pattern.
+Text goes only to a server that you chose, by the same rule with `tts_api_key_env` and `HACHI_TTS_API_KEY`.
+The tool can't use ElevenLabs, so with `tts_provider = "elevenlabs"` only the web chat speaks.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `HACHI_TTS_API_KEY` | `OPENAI_API_KEY` | API key for synthesis (falls back to the OpenAI key). |
-| `HACHI_TTS_BASE_URL` | `OPENAI_BASE_URL` or `https://api.openai.com/v1` | Speech-compatible endpoint. |
+| `HACHI_TTS_API_KEY` | unset | API key for synthesis, for the provider in `tts_provider`. |
+| `HACHI_TTS_BASE_URL` | `OPENAI_BASE_URL` or `https://api.openai.com/v1` | Speech-compatible endpoint. It needs its own key. |
 | `HACHI_TTS_MODEL` | `tts-1` | Synthesis model id. |
 | `HACHI_TTS_VOICE` | `alloy` | Default voice (provider-specific). |
 

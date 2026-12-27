@@ -315,7 +315,7 @@ Cross-lane contract alignment, each one verified:
 
 ## Tracked follow-ups (`TODO`)
 
-- `TODO(issue1)`: full server-side session re-boot-on-resume (current fix makes `session_state` SQLite-tolerant + returns a typed `session_expired`; the frontend then resumes/creates cleanly).
+- Issue 1's full server-side resume is done: see "Carry on a saved conversation after a restart" (2026-12-23).
 - `TODO(issue9)`: modality-tagged daily ledger for a true per-session voice/text/image cost split.
 - `TODO(issue10)`: cosine write-time dedup for paraphrases; bound/TTL `delegation_log`.
   (LRU eviction for `core_memory` is done: recall stamps `last_accessed`, `prune_core_memory` evicts least recently used first.)
@@ -2614,6 +2614,34 @@ The rule is the same wherever text comes in, and the message goes through.
 Why.
 A route could reject the request, but nobody can resend a tool result, a file, or a model reply, so rejecting would need a second rule for those.
 The character carries no meaning on its own, so replacing it loses nothing the sender could have meant.
+
+## Carry on a saved conversation after a restart (2026-12-23)
+
+Found.
+A session has two ids: the UUID that `POST /sessions` returns, and the id of its row in `sessions.db`.
+Issue 1 kept both and left the full resume for later, so after a restart neither id could take a message (BB-1439).
+
+Decided.
+Both ids stay, and the row now holds the UUID.
+A message for either one starts an agent that carries on in the same row, and nothing else starts one: not a gateway start, and not a read.
+
+- Only the saved owner can resume a session.
+  To everyone else a UUID looks unknown on every route, and so does a saved id when a message is sent to it.
+  With authentication on, a session without a saved owner stays readable, as before, but nobody can resume it.
+- Permissions are the ones in force now.
+  Approvals and grants live in memory and end with the process.
+- `DELETE` with the UUID closes a session for good and keeps its history.
+  `DELETE` with the saved id removes both.
+- An agent that replaces a live one, for example after a provider change, carries on in the same row too (BB-1441).
+- Channel senders and OpenAI-style clients have no session id to come back with, so after a restart they start a new conversation, as before.
+- Each run of a session numbers its events from its run number times 10,000,000, so an old cursor is always below the new events.
+- The session's surface is saved too.
+  If it is missing it counts as `api`, so memory never recalls an app's text as the user's words.
+
+Why.
+One id for both would change the ids in every existing database or in every client.
+A new row for each restart, which is what a waiting run got, splits the history and starts the spending caps again at zero.
+A counter in the row gives event numbers that never go back, also when the clock does.
 ## Send the user's text only to a provider that the settings name (2026-12-23)
 
 Found.
@@ -2660,6 +2688,22 @@ A `settings.toml` without a tier has no say, and a missing or unreadable source 
 Why.
 Both files are meant to be edited by hand, and nothing records which edit came last, so Hachi can't know which tier the user meant.
 The stricter one can cost the user a refused action and a notice, and the looser one can cost them files.
+
+## Enforce the ask-before switches in every tier, and let unknown tools count as sending (2026-12-23)
+
+Found.
+The web UI saved `permissions.ask_before`, and nothing read it (BB-1438).
+
+Decided.
+`network_egress` and `delete_files` make Hachi ask in the `guided` and the `unrestricted` tier, and Hachi refuses the action when nobody can answer.
+A switch that is off adds nothing, so it can't loosen the tier.
+`AskBefore` (`src/hachi/core/security/_ask_before.py`) lists the tools that work only on this machine, and every other tool that isn't known to only read counts as sending.
+A missing or unreadable setting counts as on.
+
+Why.
+A person who turns a switch on expects Hachi to ask, whatever the tier is called.
+With a list of sending tools, a new integration would send without asking until somebody noticed.
+With a list of local tools, it asks once too often until somebody adds it.
 ## Let a send rewind the conversation to just before an earlier turn (2026-12-23)
 
 Found.
