@@ -85,7 +85,7 @@ def count_recent(history: Sequence[Message], max_messages: int, max_tokens: int)
         max_messages: The most messages that the history may have.
         max_tokens: The most tokens that it may take.
     """
-    most = max(_FEWEST_KEPT, max_messages // 2)
+    most = max(_FEWEST_KEPT, max_messages // 2, min(4, max_messages - 2))
     kept = 0
     room = max_tokens // 2 * _BYTES_PER_TOKEN
     for message in reversed(history[-most:]):

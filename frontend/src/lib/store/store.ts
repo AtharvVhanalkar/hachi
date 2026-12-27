@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
+import { type ShellStatus, initialShellStatus } from '../../components/shell/store';
 import { USE_MOCKS, registerReconnectCallback } from '../data/client';
 import {
   allowLeashLive,
@@ -110,7 +111,7 @@ interface RunQueueItem {
 // ============================================================
 // State shape
 // ============================================================
-interface State extends ConversationHistory {
+interface State extends ConversationHistory, ShellStatus {
   // persisted
   operator: boolean;
   theme: 'light' | 'dark' | 'auto';
@@ -171,6 +172,8 @@ interface State extends ConversationHistory {
     memory: boolean;
     integrations: boolean;
     og: boolean;
+    /** Unlike the others, set only by a load that succeeds (BB-358). */
+    sessions: boolean;
   };
   reconnecting: boolean;
   // toast
@@ -199,6 +202,8 @@ interface State extends ConversationHistory {
   kennelConsent: KennelConsentItem | null;
   // kennel browse mode (true = list mode, no specific item selected)
   kennelBrowseOpen: boolean;
+  // the activity panel over a phone screen
+  activitySheetOpen: boolean;
   // spend caps (editable)
   taskCap: SpendCap;
   dailyCap: SpendCap;
@@ -209,8 +214,7 @@ interface State extends ConversationHistory {
   messages: ChatMessage[];
   composer: string;
   pendingAttachments: PendingAttachment[];
-  // home
-  homeInput: string;
+  // work
   selectedWork: unknown | null;
   workFilter: string;
   // live run
@@ -332,7 +336,6 @@ interface Actions {
   updatePendingAttachment: (localId: string, patch: Partial<PendingAttachment>) => void;
   removePendingAttachment: (fileId: string) => void;
   clearPendingAttachments: () => void;
-  setHomeInput: (v: string) => void;
   icAllow: () => void;
   icAlwaysAllow: () => void;
   icDeny: () => void;
@@ -349,6 +352,7 @@ interface Actions {
   stopRun: () => void;
   // kennel browse
   openKennelBrowse: () => void;
+  setActivitySheetOpen: (open: boolean) => void;
   // settings helpers
   addFolderWithPath: (path: string) => void;
   addCommandWithText: (cmd: string) => void;
@@ -365,7 +369,7 @@ interface Actions {
 // Internal id counter (module-level, not in state)
 // ============================================================
 let _id = 100;
-function nextId() {
+export function nextId() {
   return ++_id;
 }
 
@@ -454,6 +458,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
     memory: false,
     integrations: false,
     og: false,
+    sessions: USE_MOCKS,
   },
   reconnecting: false,
   toasts: [],
@@ -473,6 +478,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   },
   kennelConsent: null,
   kennelBrowseOpen: false,
+  activitySheetOpen: false,
   taskCap: USE_MOCKS ? 1.0 : undefined,
   dailyCap: USE_MOCKS ? initialBudget : undefined,
   slashOpen: false,
@@ -480,9 +486,9 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   inContext: null,
   messages: [],
   ...initialHistory,
+  ...initialShellStatus,
   composer: '',
   pendingAttachments: [],
-  homeInput: '',
   selectedWork: null,
   workFilter: 'active',
   runView: null,
@@ -1019,6 +1025,7 @@ export const useStore = create<State & Actions>()(
         },
         cancelKennel: () => set({ kennelConsent: null, kennelBrowseOpen: false }),
         openKennelBrowse: () => set({ kennelBrowseOpen: true, kennelConsent: null }),
+        setActivitySheetOpen: (open) => set({ activitySheetOpen: open }),
         removeSkill: (id) => {
           set((s) => ({ skills: s.skills.filter((k) => k.id !== id) }));
           toast("Removed. One fewer thing on Hachi's plate", 'success');
@@ -1144,7 +1151,6 @@ export const useStore = create<State & Actions>()(
 
         // chat
         setComposer: (v) => set({ composer: v, slashOpen: v.trim().startsWith('/') }),
-        setHomeInput: (v) => set({ homeInput: v }),
         addPendingAttachment: (a) =>
           set((s) => ({ pendingAttachments: [...s.pendingAttachments, a] })),
         updatePendingAttachment: (localId, patch) =>
@@ -1175,7 +1181,6 @@ export const useStore = create<State & Actions>()(
             slashOpen: false,
             streaming: true,
             inContext: null,
-            homeInput: '',
             pendingAttachments: [],
             messages: capMessages([
               ...s.messages,
@@ -1297,7 +1302,9 @@ export const useStore = create<State & Actions>()(
           if (question?.role !== 'you') return;
           if (dataMode === 'live') {
             set({ inContext: null });
-            void startTaskLive(question.text, messageId, messages[index].turn?.attachmentIds);
+            const { text, rewindTo } = question;
+            const attachmentIds = messages[index].replyTurn?.attachmentIds;
+            void startTaskLive(text, messageId, attachmentIds, { rewindTo });
             return;
           }
           // Mock mode has no live gateway to resend against, so only clear the error.

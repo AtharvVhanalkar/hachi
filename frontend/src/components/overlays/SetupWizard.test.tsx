@@ -241,7 +241,7 @@ describe('SetupWizard: openSetup step preservation (BB-82)', () => {
     expect(useStore.getState().setup.step).toBe(0);
   });
 
-  it('openSetup starts from the safety level in force, not from standard (BB-369)', () => {
+  it('openSetup starts from the safety level in force, not from standard (BB-1427)', () => {
     const { setup } = useStore.getState();
     useStore.setState({
       safety: 'guarded',
@@ -253,7 +253,7 @@ describe('SetupWizard: openSetup step preservation (BB-82)', () => {
     expect(useStore.getState().setup.safety).toBe('guarded');
   });
 
-  it('openSetup keeps the level already picked in a setup that was left halfway (BB-369)', () => {
+  it('openSetup keeps the level already picked in a setup that was left halfway (BB-1427)', () => {
     const { setup } = useStore.getState();
     useStore.setState({
       safety: 'open',
