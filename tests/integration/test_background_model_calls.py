@@ -135,7 +135,7 @@ def test_a_session_sends_its_background_calls_to_the_configured_provider(
     session.chat(f"Please remember this. {SECRET}")
     chosen.wait_for("short, specific title")
     chosen.wait_for("extract_memory_nodes")
-    for n in range(40):
+    for n in range(240):
         session.memory.add_message(Message(role=("user", "assistant")[n % 2], content=f"m{n}"))
     session.memory.prepare_for_turn()
     chosen.wait_for("Summarize this dropped conversation")
@@ -178,7 +178,7 @@ def test_a_session_on_anthropic_uses_the_small_model_for_background_calls(
     session.chat(f"Please remember this. {SECRET}")
     title = chosen.wait_for("short, specific title")
     facts = chosen.wait_for("extract_memory_nodes")
-    for n in range(40):
+    for n in range(240):
         session.memory.add_message(Message(role=("user", "assistant")[n % 2], content=f"m{n}"))
     session.memory.prepare_for_turn()
     summary = chosen.wait_for("Summarize this dropped conversation")
@@ -264,6 +264,22 @@ def test_background_calls_use_the_models_set_for_them(
     assert chosen.wait_for("short, specific title")["model"] == "tiny-titles"
     assert chosen.wait_for("extract_memory_nodes")["model"] == "tiny-memory"
     assert decoy.requests == []
+
+
+def test_an_empty_name_for_background_calls_is_ignored(
+    decoy: ModelServer, chosen: ModelServer
+) -> None:
+    """BB-559: the server was asked for a model that nobody had named."""
+    configure(
+        chosen,
+        "openai-compatible",
+        "own-model",
+        more='[routing.capabilities]\ncompaction = [""]\n',
+    )
+
+    handle_extract_fact(session_id="s1", text=EXCHANGE)
+
+    assert chosen.models == {"own-model"}
 
 
 def test_a_model_of_another_configured_provider_goes_to_that_provider(

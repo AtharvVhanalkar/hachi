@@ -1,8 +1,8 @@
 # settings.example.toml: Hachi configuration reference
 #
 # Copy to ~/.config/hachi/settings.toml (Linux/macOS) or
-#   %APPDATA%\hachi\settings.toml (Windows) for global settings, OR
-#   <project>/.hachi/settings.toml for project-local overrides.
+#   %APPDATA%\hachi\settings.toml (Windows).
+#   Hachi doesn't read a settings file in a project folder.
 #
 # Never commit the real settings.toml. It may contain API keys and is
 # listed in .gitignore. Commit this example file instead.
@@ -31,9 +31,9 @@ imported_from_legacy = false
 #          | "together" | "deepseek" | "ollama"
 kind = "anthropic"
 
-# type: str, default: "claude-haiku-4-5"
+# type: str, default: "claude-haiku-5-5"
 # effect: model id sent to the provider.
-model = "claude-haiku-4-5"
+model = "claude-haiku-5-5"
 
 # type: str | null, default: null
 # effect: base URL for OpenAI-compatible / self-hosted endpoints.
@@ -66,7 +66,7 @@ model = "claude-haiku-4-5"
 # Register extra providers here; reference them in [routing.capabilities].
 # [providers.openai]
 # kind = "openai-compatible"
-# model = "gpt-4.1-mini"
+# model = "gpt-6-luna"
 # api_key_env = "OPENAI_API_KEY"   # [SENSITIVE]
 
 # [providers.ollama]
@@ -121,17 +121,20 @@ temperature = 0.0
 # `hachi permissions --tier <tier>`.
 tier = "guided"
 
+# These add to what the tier asks about, in every tier. Turning one off allows nothing that
+# the tier asks about or refuses. When nobody can answer, Hachi refuses the action.
 [permissions.ask_before]
 # type: bool, default: true
-# effect: pause before a single task exceeds the per-task cost cap.
+# effect: none yet. A task always stops at its per-task cost cap.
 spend_over_threshold = true
 
 # type: bool, default: true
-# effect: pause before any tool sends data off-machine (network egress).
+# effect: ask before a tool or a command sends data off this machine. Opening a page or
+# searching the web doesn't count.
 network_egress = true
 
 # type: bool, default: true
-# effect: pause before deleting files.
+# effect: ask before a tool or a command deletes files.
 delete_files = true
 
 # ---------------------------------------------------------------------------
@@ -140,8 +143,8 @@ delete_files = true
 # agent.max_tokens of output) to what is already spent, and refuses the call if the
 # total would cross a cap. A cap smaller than one call refuses every call: with the
 # default agent.max_tokens, a first call can use about 18,000 tokens, which is about
-# $0.05 on claude-haiku-4-5 and $0.27 on claude-opus-4-8. The examples below suit
-# claude-haiku-4-5, so use higher cost caps for a model that costs more.
+# $0.01 on claude-haiku-5-5 and $0.27 on claude-opus-4-8. The examples below suit
+# claude-haiku-5-5, so use higher cost caps for a model that costs more.
 # Cost caps need a model with a known price. Use a token cap for any other model.
 # ---------------------------------------------------------------------------
 [limits]
@@ -171,7 +174,8 @@ delete_files = true
 # ---------------------------------------------------------------------------
 [memory]
 # type: bool, default: true
-# effect: persist conversation transcripts in SQLite (sessions.db).
+# effect: none. Hachi always saves conversations in SQLite (sessions.db), because it needs
+#   them to resume a chat, to search, and for the web UI.
 enable_session_history = true
 
 # type: bool, default: true
@@ -210,8 +214,9 @@ stt_model = "whisper-1"
 # stt_base_url = "https://api.openai.com/v1"
 
 # [SENSITIVE] type: str | null, default: null
-# effect: env var name holding the STT API key.
-stt_api_key_env = "OPENAI_API_KEY"
+# effect: env var name holding the STT API key. Setting it sends your recordings to that server.
+# Without it, speech uses your OpenAI-compatible chat provider, if you have one.
+# stt_api_key_env = "OPENAI_API_KEY"
 
 # type: str, default: "openai"
 # effect: STT provider selector. Currently only "openai" (OpenAI-compat) is supported.
@@ -226,8 +231,9 @@ tts_model = "tts-1"
 # tts_base_url = "https://api.openai.com/v1"
 
 # [SENSITIVE] type: str | null, default: null
-# effect: env var name holding the TTS API key.
-tts_api_key_env = "OPENAI_API_KEY"
+# effect: env var name holding the TTS API key. Setting it sends the text to that server.
+# Without it, speech uses your OpenAI-compatible chat provider, if you have one.
+# tts_api_key_env = "OPENAI_API_KEY"
 
 # type: str | null, default: null
 # effect: default TTS voice name (e.g. "alloy", "nova", "echo").
@@ -302,9 +308,9 @@ scan_hook = "noop"
 # [routing]: multi-model capability routing
 # ---------------------------------------------------------------------------
 [routing]
-# type: str, default: "claude-haiku-4-5"
+# type: str, default: "claude-haiku-5-5"
 # effect: fallback model id when no capability-specific override matches.
-default_model = "claude-haiku-4-5"
+default_model = "claude-haiku-5-5"
 
 # type: bool, default: false
 # effect: when true, derive smart-default capability routing from the model registry.

@@ -53,7 +53,7 @@ import {
   initialBudget,
   initialTaskSpent,
 } from '../data/fixtures';
-import type { SpendCap } from '../data/spendCap';
+import type { DailySpend, SpendCap } from '../data/spendCap';
 import type {
   Approval,
   HistoryItem,
@@ -94,6 +94,7 @@ import type {
   SafetyLevel,
   PendingAttachment,
   AgentInteraction,
+  GrantedAccess,
 } from '../data/types';
 
 // Alias used in consent overlay state
@@ -160,8 +161,12 @@ interface State extends ConversationHistory, ShellStatus {
   askRules: AskRule[];
   allowedFolders: string[];
   allowedCommands: string[];
+  /** Whether those two lists are all that is allowed, once the gateway has reported it. */
+  grantedAccess?: GrantedAccess;
   opTools: OpTool[];
   provider: Provider;
+  /** Why the gateway can't read the settings file, while that is so. */
+  settingsProblem?: string | null;
   /** True once loadConfig has received a real response (success or error-with-defaults). */
   configLoaded: boolean;
   /** Per-domain settled flags: true once the first load completes (success or error). */
@@ -191,8 +196,10 @@ interface State extends ConversationHistory, ShellStatus {
     channel: boolean;
     /** 'onboard' = full wizard; 'edit-provider' = provider/key step only */
     mode: 'onboard' | 'edit-provider';
-    /** True when the backend reports an API key is already configured in the environment */
+    /** True when the provider that setup would use already has the key it needs */
     keyAlreadySet: boolean;
+    /** The provider that is already set up; null while setup still has to pick one */
+    savedProvider?: { kind: string; model: string; needsKey: boolean } | null;
     /** Onboarding wizard tier; gates which setup steps + integrations appear. Distinct from `safety`. */
     tier: 'lightning' | 'recommended' | 'enhanced' | 'power';
     /** True once the wizard has been completed end-to-end; openSetup resets to step 0 when true. */
@@ -207,6 +214,8 @@ interface State extends ConversationHistory, ShellStatus {
   // spend caps (editable)
   taskCap: SpendCap;
   dailyCap: SpendCap;
+  /** The caps in force and where they come from, once the gateway has reported them. */
+  dailySpend?: DailySpend;
   // chat
   slashOpen: boolean;
   streaming: boolean;
@@ -292,7 +301,6 @@ interface Actions {
   startEditFact: (id: string) => void;
   cancelEdit: () => void;
   saveFact: (groupId: string, factId: string) => void;
-  delFact: (groupId: string, factId: string) => void;
   setEditText: (v: string) => void;
   approveProposed: () => void;
   rejectProposed: () => void;
@@ -329,6 +337,7 @@ interface Actions {
   /** Retry the last failed turn IN PLACE: re-sends the last prompt and reuses the
    *  failed assistant bubble instead of appending a duplicate "you" message. */
   retryLastMessage: () => void;
+  retryMessage: (messageId: number) => void;
   sendMessage: (text: string) => void;
   stopStreaming: () => void;
   setComposer: (v: string) => void;
@@ -428,7 +437,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   ogNodes: USE_MOCKS ? ogNodes : [],
   authTargets: USE_MOCKS ? authTargets : [],
   authSource: USE_MOCKS ? authSource : [],
-  authSel: 'deep_research.og',
+  authSel: USE_MOCKS ? 'deep_research.og' : '',
   authMode: 'diff',
   authAppliedTarget: null,
   ogSel: 'brain',
@@ -449,7 +458,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   allowedFolders: USE_MOCKS ? allowedFolders : [],
   allowedCommands: USE_MOCKS ? allowedCommands : [],
   opTools: USE_MOCKS ? opTools : [],
-  provider: { name: 'anthropic', model: 'claude-sonnet-4-5', key: '' },
+  provider: { name: 'anthropic', model: 'claude-haiku-5-5', key: '' },
   configLoaded: false,
   loaded: {
     approvals: false,
@@ -813,7 +822,7 @@ export const useStore = create<State & Actions>()(
                     ]
                   : s.routines;
               return {
-                setup: { ...s.setup, open: false, completed: true },
+                setup: { ...s.setup, open: false, completed: true, key: '' },
                 safety: su.safety,
                 routines: newRoutines,
               };
@@ -831,7 +840,13 @@ export const useStore = create<State & Actions>()(
         },
         alwaysApproval: (id) => {
           resolveApproval(id, 'always allowed', 'var(--hachi-success)');
-          toast("Saved. Hachi won't ask again for this", 'success');
+          const isLive = get().dataMode === 'live';
+          toast(
+            isLive
+              ? "Allowed. Hachi won't ask again for this in this session"
+              : "Saved. Hachi won't ask again for this",
+            'success',
+          );
         },
         declineApproval: (id) => {
           resolveApproval(id, 'declined', 'var(--hachi-danger)');
@@ -970,14 +985,6 @@ export const useStore = create<State & Actions>()(
             ),
           }));
           toast('Saved. Hachi remembers it', 'success');
-        },
-        delFact: (groupId, factId) => {
-          set((s) => ({
-            memGroups: s.memGroups.map((g) =>
-              g.id === groupId ? { ...g, facts: g.facts.filter((f) => f.id !== factId) } : g,
-            ),
-          }));
-          toast('Forgotten. Hachi removed that fact', 'success');
         },
         approveProposed: () => {
           set({ proposed: null });
@@ -1292,50 +1299,29 @@ export const useStore = create<State & Actions>()(
         },
 
         retryLastMessage: () => {
-          // Find the last user prompt and the trailing (failed) assistant bubble.
-          const msgs = get().messages;
-          let youText: string | null = null;
-          let rewindTo: string | undefined;
-          let hachiId: number | null = null;
-          for (let i = msgs.length - 1; i >= 0; i -= 1) {
-            if (hachiId === null && msgs[i].role === 'hachi') hachiId = msgs[i].id;
-            if (msgs[i].role === 'you') {
-              youText = msgs[i].text;
-              rewindTo = msgs[i].rewindTo;
-              break;
-            }
+          const last = [...get().messages].reverse().find((m) => m.role === 'hachi');
+          if (last) get().retryMessage(last.id);
+        },
+
+        // Send the question of a failed reply again. The same reply shows the new answer.
+        retryMessage: (messageId) => {
+          const { messages, dataMode } = get();
+          const index = messages.findIndex((m) => m.id === messageId);
+          const question = messages[index - 1];
+          if (question?.role !== 'you') return;
+          if (dataMode === 'live') {
+            set({ inContext: null });
+            const { text, rewindTo } = question;
+            const attachmentIds = messages[index].replyTurn?.attachmentIds;
+            void startTaskLive(text, messageId, attachmentIds, { rewindTo });
+            return;
           }
-          if (!youText || hachiId === null) return;
-          const retryHachiId = hachiId;
-          // Reset the failed assistant bubble IN PLACE. Appending a new you/hachi pair
-          // was the source of the duplicated user message on retry.
-          set((s) => ({
-            streaming: true,
-            inContext: null,
-            messages: s.messages.map((m) =>
-              m.id === retryHachiId ? { ...m, text: '', error: false, cards: [] } : m,
+          // Mock mode has no live gateway to resend against, so only clear the error.
+          set({
+            messages: messages.map((m) =>
+              m.id === messageId ? { ...m, text: '', error: false, cards: [] } : m,
             ),
-          }));
-          if (get().dataMode === 'live') {
-            startTaskLive(youText, retryHachiId, [], { rewindTo }).catch(() => {
-              set((s) => ({
-                streaming: false,
-                messages: s.messages.map((m) =>
-                  m.id === retryHachiId
-                    ? {
-                        ...m,
-                        text: m.text || 'Something went wrong. Please try again.',
-                        error: true,
-                      }
-                    : m,
-                ),
-              }));
-              toast('Send failed. Please try again', 'blocked');
-            });
-          } else {
-            // Mock mode has no live gateway to resend against, so only clear the error.
-            set({ streaming: false });
-          }
+          });
         },
 
         sendMessage: (text) => get().startTask(text),
@@ -1398,7 +1384,6 @@ export const useStore = create<State & Actions>()(
 
           if (get().dataMode === 'live') {
             void allowLeashLive(true);
-            toast("Allowed. Hachi won't ask again for this in this session", 'success');
             return;
           }
 
@@ -1411,7 +1396,6 @@ export const useStore = create<State & Actions>()(
           // Live mode: abort stream (user declined permission)
           if (get().dataMode === 'live') {
             void denyLeashLive();
-            toast('Stayed put. Hachi is resting', 'success');
             return;
           }
 
@@ -1642,7 +1626,6 @@ export const useStore = create<State & Actions>()(
               runLines: [...s.runLines, { text: '✓ allowed, continuing', tone: 'success' }],
             }));
             void allowLeashLive();
-            toast('On it. Hachi is working', 'working');
             return;
           }
 
@@ -1668,7 +1651,6 @@ export const useStore = create<State & Actions>()(
               ],
             }));
             void allowLeashLive(true);
-            toast("Allowed. Hachi won't ask again for this in this session", 'success');
             return;
           }
 
@@ -1699,7 +1681,6 @@ export const useStore = create<State & Actions>()(
               })),
             });
             void denyLeashLive();
-            toast('Stayed put. Hachi is resting', 'success');
             return;
           }
 

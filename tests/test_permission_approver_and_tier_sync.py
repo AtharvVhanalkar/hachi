@@ -37,7 +37,7 @@ class _StubMemory:
         self.active_skill: str | None = None
         self.completed: list[tuple[str, str]] = []
 
-    def add_message(self, msg: Message) -> None:
+    def add_message(self, msg: Message, *, may_shorten: bool = True) -> None:  # noqa: ARG002
         self.history.append(msg)
 
     def prepare_for_turn(self) -> Any:
