@@ -12,7 +12,8 @@ Algorithm:
   3. hard-filter: context_window, supports_tools, VISION capability, cost cap
   4. drop models whose provider breaker is OPEN
   5. order survivors: explicit config order wins; else by ``prefer``
-  6. primary = survivors[0]; fallbacks = survivors[1:K]
+  6. build a client for each survivor in turn, and drop models that can't have one (BB-566);
+     the first is the primary, and the next K are the fallbacks
   7. build ResilientClient(primary + fallback chain) → ResolvedModel
   8. NoRouteError if no survivors
 """
@@ -20,14 +21,17 @@ Algorithm:
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from hachi.core.llm._routing.snapshot import RoutingSnapshot
 
+import httpx
 from pydantic import BaseModel, ConfigDict
 
 from hachi.core.llm._client import BaseLLMClient
+from hachi.core.llm._pictures import PictureMemory
 from hachi.core.llm._routing._client_pool import RouterClientPool
 from hachi.core.llm._routing.capability import Capability
 from hachi.core.llm._routing.descriptor import ModelDescriptor
@@ -43,6 +47,9 @@ from hachi.core.resilience import HealthRecorder, ResilientClient, RetryPolicy
 logger = logging.getLogger(__name__)
 
 _MAX_FALLBACKS = 2  # Maximum number of fallback candidates behind the primary.
+
+# What building a client raises when a key is missing or the server's address is broken.
+CLIENT_ERRORS = (ValueError, httpx.InvalidURL)
 
 # What any chat model can do, so ``default_model`` serves these when no list names a model.
 _TEXT_CAPABILITIES = frozenset(
@@ -146,6 +153,8 @@ class ModelRouter:
         self._client_pool = RouterClientPool()
         # Health recorders keyed by provider name.
         self._recorders: dict[str, HealthRecorder] = {}
+        # A client lives for one turn, but the pictures stay in the chat.
+        self._pictures: defaultdict[str, PictureMemory] = defaultdict(PictureMemory)
 
     # ------------------------------------------------------------------
     # Turn lifecycle
@@ -290,36 +299,47 @@ class ModelRouter:
             ordered = _order_by_prefer(usable, constraints.prefer)
 
         # Step 6: primary + bounded fallbacks.
-        primary_desc = ordered[0]
-        fallback_descs = ordered[1 : 1 + _MAX_FALLBACKS]
+        built = self._build_first_clients(ordered)
+        if not built:
+            names = ", ".join(desc.id for desc in ordered)
+            raise NoRouteError(capability, f"no client can be built for {names}")
+        primary_desc, primary_client = built[0]
 
         # Step 7: build ResilientClient with fallback chain.
-        primary_recorder = self._get_recorder(primary_desc.provider)
-        primary_client = self._build_client(primary_desc)
-
-        fallback_chain: list[tuple[BaseLLMClient, HealthRecorder]] = []
-        for fb_desc in fallback_descs:
-            fb_recorder = self._get_recorder(fb_desc.provider)
-            fb_client = self._build_client(fb_desc)
-            fallback_chain.append((fb_client, fb_recorder))
-
         resilient = ResilientClient(
             inner=primary_client,
             policy=self._resilience,
-            recorder=primary_recorder,
-            fallbacks=fallback_chain,
+            recorder=self._get_recorder(primary_desc.provider),
+            fallbacks=[(client, self._get_recorder(desc.provider)) for desc, client in built[1:]],
         )
 
         logger.debug(
             "ModelRouter.select(%s): primary=%s fallbacks=%s",
             capability,
             primary_desc.id,
-            [d.id for d in fallback_descs],
+            [desc.id for desc, _client in built[1:]],
         )
 
         kinds = {provider.name: provider.kind for provider in self._configured_providers()}
         kind = kinds.get(primary_desc.provider, primary_desc.provider)
         return ResolvedModel(client=resilient, descriptor=primary_desc, provider_kind=kind)
+
+    def _build_first_clients(
+        self, ordered: list[ModelDescriptor]
+    ) -> list[tuple[ModelDescriptor, BaseLLMClient]]:
+        """Build the clients of the primary and its fallbacks.
+
+        A model without a client is left out, so the next one takes its place (BB-566).
+        """
+        built: list[tuple[ModelDescriptor, BaseLLMClient]] = []
+        for desc in ordered:
+            try:
+                built.append((desc, self._build_client(desc)))
+            except CLIENT_ERRORS as error:
+                logger.warning("%s is not used, because it has no client: %s", desc.id, error)
+            if len(built) > _MAX_FALLBACKS:
+                break
+        return built
 
     def _build_client(self, desc: ModelDescriptor) -> BaseLLMClient:
         """Build or reuse a pooled raw client for *desc* via its provider adapter."""
@@ -345,6 +365,7 @@ class ModelRouter:
         def _create() -> BaseLLMClient:
             if provider is not None:
                 client: BaseLLMClient = provider.build_llm_client(desc.id, **opts)
+                client.pictures = self._pictures[f"{desc.provider}/{desc.id}"]
                 return client
 
             # Only a router without any provider gets here, because _place drops the rest.
@@ -385,7 +406,7 @@ class ModelRouter:
             desc = _synthetic_descriptor(model_id, default_provider=primary)
         if not configured:
             return desc
-        provider = find_serving_provider(model_id, configured, desc.provider)
+        provider = find_serving_provider(model_id, configured, self._registry)
         return desc.model_copy(update={"provider": provider.name}) if provider else None
 
     def _report_unserved(self, models: list[str], setting: str) -> None:

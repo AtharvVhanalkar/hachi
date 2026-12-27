@@ -358,7 +358,7 @@ class TestTheTierInForce:
     def test_the_environment_decides_no_tier_for_a_missing_file(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """BB-369: the environment can only make the tier stricter."""
+        """BB-1427: the environment can only make the tier stricter."""
         _save_settings("[agent]\nmax_tokens = 4096\n")
         monkeypatch.setenv("HACHI_PERMISSION_TIER", "unrestricted")
 
@@ -474,8 +474,8 @@ class TestTheTierInForce:
 
     def test_a_tier_that_cannot_be_saved_is_an_error(self) -> None:
         _write_rules("guided")
-        # A folder where Hachi writes the new file makes the save fail.
-        get_hachi_paths().config_dir.joinpath("device-permissions.og.tmp").mkdir()
+        # A folder in place of the lock file makes the save fail.
+        get_hachi_paths().config_dir.joinpath("device-permissions.og.lock").mkdir()
 
         response = _gateway().put("/config/permissions", json={"permissions": {"tier": "sandbox"}})
 
