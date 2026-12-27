@@ -530,6 +530,7 @@ class AgentSession(TurnRewindMixin):
         # Resume support: prior-session turns replayed for TUI transcript rendering.
         # (role, content) pairs, oldest first; empty unless booted with resume.
         self._resumed_transcript: list[tuple[str, str]] = []
+        self._resumed_from: str | None = None
 
         # Scheduler reference, set by boot_agent.
         self._scheduler: Any = None
@@ -648,7 +649,7 @@ class AgentSession(TurnRewindMixin):
             seeded.append(Message(role=role, content=content))
             transcript.append((role, content))
 
-        self._resumed_transcript = transcript
+        self._resumed_transcript, self._resumed_from = transcript, source_session_id
         return self.memory.restore_conversation(separate_questions(without_declined(seeded)))
 
     # ==========================================
@@ -1764,7 +1765,15 @@ class AgentSession(TurnRewindMixin):
                         exc_info=True,
                     )
 
-        # Shut down the browser worker thread + headless browser if one was started.
+        self._close_browser()
+        self.integrations.shutdown()
+        if has_ended:  # Another agent that carries it on writes to the same event log (BB-580).
+            self._emit_event(
+                SESSION_SHUTDOWN, {"session_id": self._session_id, "timestamp": now_iso()}
+            )
+
+    def _close_browser(self) -> None:
+        """Shut down the browser worker thread and the headless browser if one was started."""
         browser = getattr(self, "_browser_controller", None)
         if browser is not None:
             try:
@@ -1772,12 +1781,6 @@ class AgentSession(TurnRewindMixin):
             except Exception:
                 # Log browser shutdown failures instead of swallowing them.
                 logger.warning("shutdown: failed to close browser controller", exc_info=True)
-
-        self.integrations.shutdown()
-        if has_ended:
-            self._emit_event(
-                SESSION_SHUTDOWN, {"session_id": self._session_id, "timestamp": now_iso()}
-            )
 
 
 # ==========================================
@@ -2406,6 +2409,15 @@ def _save_missing_episodes(provider: MemoryProvider, store: SessionStore) -> Non
         logger.warning("Could not save the digests of earlier conversations", exc_info=True)
 
 
+def _set_up_integrations(skill_engine: SkillEngine) -> tuple[IntegrationRuntime, int]:
+    """Return the direct integrations that the skill files declare, and how many are ready."""
+    integrations = IntegrationRuntime()
+    for node in skill_engine.get_nodes_by_role("env"):
+        integrations.load_env_node(node)
+    nodes = skill_engine.get_nodes_by_role("integration")
+    return integrations, sum(1 for node in nodes if integrations.setup_integration(node))
+
+
 def boot_agent(
     on_event: Callable[..., None] | None = None,
     on_permission_request: Callable[[PermissionRequest], PermissionDecision] | None = None,
@@ -2637,15 +2649,7 @@ def boot_agent(
     )
 
     # 3. Initialize the Integration Runtime (direct SMTP/HTTP connections)
-    integrations = IntegrationRuntime()
-    integration_count = 0
-
-    for node in skill_engine.get_nodes_by_role("env"):
-        integrations.load_env_node(node)
-
-    for node in skill_engine.get_nodes_by_role("integration"):
-        if integrations.setup_integration(node):
-            integration_count += 1
+    integrations, integration_count = _set_up_integrations(skill_engine)
 
     emit_runtime_event(
         BOOT_PROGRESS,

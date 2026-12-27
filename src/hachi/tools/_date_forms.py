@@ -73,6 +73,8 @@ _FORMS = tuple(
         # 26-02-28 is no date here, because the year can be the first part of it.
         rf"{_WEEKDAY}(?P<one>[0-9]{{1,2}})\s?(?P<sign>[./-])\s?(?P<two>[0-9]{{1,2}})\s?(?P=sign)"
         rf"(?:\s(?=[0-9]{{4}}))?(?<!-(?=[0-9]{{2}}(?![0-9]))){_YEAR}{_TIME}",
+        # In Sweden and Denmark, the day is first here.
+        rf"{_WEEKDAY}(?P<one>[0-9]{{1,2}})/(?P<two>[0-9]{{1,2}})[\s-]{_WHOLE_YEAR}{_TIME}",
         rf"{_WHOLE_YEAR}([./:-])\s?(?P<two>[0-9]{{1,2}})\2\s?(?P<one>[0-9]{{1,2}})\.?{_TIME}",
         rf"{_WEEKDAY}(?P<one>[0-9]{{1,2}}){_TH}[\s/-]*{_OF}{_MONTH},?[\s/-]*{_OF}{_YEAR}{_TIME}",
         rf"{_WEEKDAY}{_MONTH}[\s/-]*(?P<one>[0-9]{{1,2}}){_TH},?[\s/-]+{_YEAR}{_TIME}",
@@ -109,20 +111,25 @@ def _list_months() -> dict[str, int]:
 _MONTHS = _list_months()
 
 
+def find_month(name: str) -> int:
+    """Return the number of a month for its name, such as ``Mar`` and ``März``, or 0."""
+    return _MONTHS.get(_simplify(name).lower(), 0)
+
+
 class Reading(NamedTuple):
     """The two ways to read a date. One of them is empty if there is no such day.
 
     Attributes:
         day_first: The date if the day comes first, as ``2026-02-28`` or ``2026-02-28 14:30``.
         month_first: The date if the month comes first.
-        has_points: Whether it is like ``3.4.2026``. Then the day is first, if nothing tells.
+        sign: What is between the numbers of a date such as ``3.4.2026``, or empty.
         can_be_a_version: Whether it is like ``3.4.26``, but not like ``03.04.26``.
         offset: How far its time is from UTC, as ``+05:30``, or empty if it doesn't say so.
     """
 
     day_first: str
     month_first: str
-    has_points: bool = False
+    sign: str = ""
     can_be_a_version: bool = False
     offset: str = ""
 
@@ -175,10 +182,10 @@ def _read_day(parts: dict[str, str | None], time: str) -> Reading | None:
     day_first = _write(year, two, one, time)
     if "sign" not in parts:
         return Reading(day_first, day_first, offset=offset)
-    has_points = parts["sign"] == "."
-    is_padded = has_whole_year or "0" in (first[0], second[0])
+    sign = parts["sign"] or ""
+    can_be_a_version = sign == "." and not has_whole_year and "0" not in (first[0], second[0])
     month_first = _write(year, one, two, time)
-    return Reading(day_first, month_first, has_points, has_points and not is_padded, offset)
+    return Reading(day_first, month_first, sign, can_be_a_version, offset)
 
 
 def _read_time(parts: dict[str, str | None]) -> str | None:

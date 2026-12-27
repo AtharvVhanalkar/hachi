@@ -288,6 +288,18 @@ def test_an_endless_question_ends(files: _Files, monkeypatch: pytest.MonkeyPatch
     assert "took longer" in files.ask("sales.csv", _SALES, endless)
 
 
+def test_the_advice_for_a_slow_join_is_fast(files: _Files, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BB-960: a join by the numbers in 2 × 700 prices ended with "Ask for less at once"."""
+    monkeypatch.setattr(_table_questions, "MOST_SECONDS", 0.3)
+    content = "id,price\n" + "".join(f'{n},"{n + 1000:,}"\n' for n in range(700))
+    slow = "SELECT COUNT(*) FROM data a JOIN data b ON to_number(a.price) = to_number(b.price)"
+    values = "AS MATERIALIZED (SELECT to_number(price) AS p FROM data)"
+    fast = f"WITH a {values}, b {values} SELECT COUNT(*) FROM a JOIN b ON a.p = b.p"
+
+    assert "WITH a AS MATERIALIZED (SELECT" in files.ask("p.csv", content, slow)
+    assert _rows(files.ask("p.csv", content, fast))[1:] == ["700"]
+
+
 def test_a_huge_value_is_refused(files: _Files) -> None:
     answer = files.ask("sales.csv", _SALES, "SELECT length(zeroblob(2000000000))")
 
@@ -592,6 +604,37 @@ def test_other_questions_about_amounts_are_answered(files: _Files, sql: str, tot
     content = 'Amount,Note,Qty\n"1,200.00 Cr",5%,1\n200.00 Dr,zoo,2\n300.00 Cr,ape,3\n'
 
     assert _rows(files.ask("bank.csv", content, sql))[1] == total
+
+
+@pytest.mark.parametrize(
+    ("sql", "missing"),
+    [
+        ('SELECT customer FROM data ORDER BY "amout" DESC', "amout"),
+        ("SELECT customer FROM data WHERE \"custommer\" = 'Ann'", "custommer"),
+        ('SELECT customer FROM data WHERE customer = "Ann"', "Ann"),
+    ],
+)
+def test_a_mistyped_name_in_double_quotes_is_no_text(files: _Files, sql: str, missing: str) -> None:
+    """BB-983: with Python 3.11, the rows weren't sorted, or there were none."""
+    answer = files.ask("a.csv", "customer,amount\nAnn,5\nBob,7\n", sql)
+
+    assert answer.startswith("Error: no such column")
+    assert missing in answer.splitlines()[0]
+
+
+@pytest.mark.parametrize(
+    ("sql", "row"),
+    [
+        ('SELECT "customer name" FROM data ORDER BY "to pay" DESC LIMIT 1', "Bob"),
+        ('SELECT SUM("to pay") AS "a ""b"" `c`" FROM data ORDER BY "a ""b"" `c`"', "12"),
+        ('SELECT \'"x"\' FROM data LIMIT 1 -- the "x"', '"x"'),
+        ('SELECT d."to pay" FROM "data" AS "d" LIMIT 1', "5"),
+    ],
+)
+def test_names_in_double_quotes_are_found(files: _Files, sql: str, row: str) -> None:
+    content = "customer name,to pay\nAnn,5\nBob,7\n"
+
+    assert _rows(files.ask("a.csv", content, sql))[1] == row
 
 
 @pytest.mark.parametrize("sql", ["SUM(Dalia)", 'SUM("dalia")', "SUM(data.Dalia)"])

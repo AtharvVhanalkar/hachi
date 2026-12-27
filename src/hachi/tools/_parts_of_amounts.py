@@ -18,11 +18,21 @@ if TYPE_CHECKING:
 _CLOCK = re.compile(
     r"(?P<minus>[-\u2212]?)(?P<whole>[0-9]{1,3}):(?P<minutes>[0-5][0-9])"
     r"(?::(?P<seconds>[0-5][0-9](?:\.[0-9]{1,6})?))?(?:\s?(?P<half>[AaPp])\.?[Mm]\.?)?"
+    r"(?:\s?(?:min)?\s?/\s?(?:km|mi|mile))?"  # In a race, that is how fast somebody was.
+    r"(?P<word>\s?(?i:uhr|hrs|hs|h|wib|wita|wit))?"
 )
+_NAMES_A_CLOCK = re.compile(  # What makes 7.30 a time, and not a number.
+    r"(?P<hour>[0-9]{1,2})(?:(?:\.(?P<minutes>[0-5][0-9]))?(?P<word>\s?(?:uhr|wib|wita|wit))"
+    r"|\.(?P<past>[0-5][0-9])(?P<half>\s?[ap]\.?m\.?))",
+    re.IGNORECASE,
+)
+_HAS_A_POINT = re.compile(r"([0-9]{1,3})(?:\.([0-5][0-9]))?(?:\s?(?:h|hrs|hs))?", re.IGNORECASE)
+_HOURS_WITH_MINUTES = re.compile(r"([-\u2212]?)([0-9]{1,3})\s?[hH]\s?([0-5][0-9])")  # 8h30
 _PART = re.compile(r"([0-9]{1,9}(?:\.[0-9]{1,6})?)\s?([^\W\d_]+)")
 _PARTS = re.compile(rf"(?P<minus>[-\u2212]?)(?P<parts>{_PART.pattern}(?:,?\s?{_PART.pattern})+)")
 _RATIO = re.compile(r"[0-9]+:[0-9]+")
 _HOURS_OF_HALF_A_DAY = 12
+_PARTS_OF_AN_HOUR = frozenset({"00", "25", "50", "75"})
 HOURS_FIRST = "h:mm"
 MINUTES_FIRST = "m:ss"
 _TAKES_PARTS = re.compile(r"\bsplit_part\s*\(\s*([^(),]+?)\s*,\s*':'", re.IGNORECASE)
@@ -64,10 +74,34 @@ def convert_clock(cell: str, form: str) -> float | None:
         form: ``h:mm`` for the hours in it, or ``m:ss`` for the minutes. It only says what a time
             with two parts means, because ``1:02:45`` always begins with the hours.
     """
-    whole = read_whole(cell.strip())
+    text = cell.strip()
+    if pointed := _HAS_A_POINT.fullmatch(text):
+        text = f"{pointed[1]}:{pointed[2] or '00'}"
+    whole = read_whole(text)
     if whole is None or whole.unit:
         return None
     return whole.number * (1 if whole.is_open or form == HOURS_FIRST else 60)
+
+
+def seems_a_clock(number: str) -> bool:
+    """Return whether a number beside times, such as ``10.15``, is more likely one of them.
+
+    With 7.5 or 7.50, hours can be meant.
+    """
+    minutes = number.partition(".")[2]
+    is_minutes = len(minutes) == len("30") and minutes < "60"
+    return is_minutes and minutes not in _PARTS_OF_AN_HOUR
+
+
+def loses_gaps(column: Column) -> bool:
+    """Return whether a cell such as ``n/a`` is empty in the table.
+
+    It is among numbers and amounts.
+    ``1:30`` beside ``45 min`` is an amount, too, and only a text because nothing tells whether it
+    begins with hours.
+    """
+    is_unclear = column.has_unlike_amounts and column.writing.has_unclear_times
+    return column.is_number or column.is_amount or is_unclear
 
 
 def describe_clock(name: str, cell: str) -> str:
@@ -111,6 +145,12 @@ def read_whole(cell: str) -> Whole | None:
     """
     if ":" in cell:
         return _read_clock(cell)
+    if clock := _NAMES_A_CLOCK.fullmatch(cell):
+        minutes, word = clock["minutes"] or clock["past"] or "00", clock["word"] or clock["half"]
+        return _read_clock(f"{clock['hour']}:{minutes}{word}")
+    if hours := _HOURS_WITH_MINUTES.fullmatch(cell):
+        number = (int(hours[2]) * 60 + int(hours[3])) / 60
+        return Whole(-number if hours[1] else number, find_unit("h"))
     found = _PARTS.fullmatch(cell)
     if not found:
         return None
@@ -137,6 +177,7 @@ def _read_clock(cell: str) -> Whole | None:
             return None
         whole %= _HOURS_OF_HALF_A_DAY
         whole += _HOURS_OF_HALF_A_DAY if found["half"] in "Pp" else 0
-    number = whole + int(found["minutes"]) / 60 + float(found["seconds"] or 0) / 3600
-    is_open = not found["seconds"] and not found["half"]
+    minutes = whole * 60 + int(found["minutes"])  # So that 1:55 is the same as 115 / 60.
+    number = (minutes * 60 + float(found["seconds"] or 0)) / 3600
+    is_open = not (found["seconds"] or found["half"] or found["word"])
     return Whole(-number if found["minus"] else number, is_open=is_open)

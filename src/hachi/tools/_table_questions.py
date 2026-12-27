@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import sys
@@ -13,26 +14,27 @@ from typing import TYPE_CHECKING
 
 from hachi.core.errors import HachiError
 from hachi.tools._amounts import AmountReader
+from hachi.tools._answer_checks import CHECKS
+from hachi.tools._cell_notes import find_asked_units, note_cells
 from hachi.tools._compound_questions import find_compounds
-from hachi.tools._date_questions import find_misread_dates
 from hachi.tools._dates import DateReader
-from hachi.tools._empty_cells_first import find_empty_cells_first
+from hachi.tools._dotted_numbers import compare_parts
 from hachi.tools._file_table import (
     choose_kind,
     find_tables,
     quote,
-    read_cells,
     read_lines,
     show_name,
     write_value,
 )
 from hachi.tools._line_questions import find_table_with
 from hachi.tools._misread_amounts import keeps_units_apart
-from hachi.tools._question_mistakes import LINES, find_mistake
-from hachi.tools._second_answer import find_lost_values
+from hachi.tools._pointed_clocks import find_times_in_numbers
+from hachi.tools._question_mistakes import ASK_FOR_LESS, LINES, find_mistake
+from hachi.tools._select_items import write_backticks
 from hachi.tools._stopped_clock import stop_the_clock
+from hachi.tools._text_functions import add_text_functions
 from hachi.tools._unit_sums import only_adds_up
-from hachi.tools._words_among_dates import find_words_among_dates
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
@@ -44,6 +46,8 @@ if TYPE_CHECKING:
     FindOther = Callable[[str], "Source | None"]
     Limit = Callable[[], object]
     Check = Callable[[sqlite3.Connection, sqlite3.Connection, "Finding", Limit], str]
+
+logger = logging.getLogger(__name__)
 
 MOST_SECONDS = 20.0
 _SECONDS_FOR_A_CHECK = 3.0
@@ -73,9 +77,6 @@ _GROUPS_BY_LINE = re.compile(r"\bgroup\s+by\s+(?:\w+\()?text\b", re.IGNORECASE)
 _UNION = re.compile(r"\b(?:union|except|intersect)\b", re.IGNORECASE)
 _COUNTS = re.compile(r"\bcount\s*\(", re.IGNORECASE)
 _COMPARES = re.compile(r"\b(?:where|having|order\s+by)\b.*", re.IGNORECASE | re.DOTALL)
-_DECIMALS = re.compile(
-    r"[0-9]\.[0-9]|\b(?:real|float)\b|\b(?:avg|total)\s*\(|[0-9]e[0-9]", re.IGNORECASE
-)
 _MISSING_TABLE = "no such table: "
 _UNKNOWN_DATE_FUNCTION = re.compile(
     r"no such function: \w*(?:date|time|strp|parse|year|month|day|week)", re.IGNORECASE
@@ -190,11 +191,6 @@ class Finding:
         if remark := self._warn_about_words():
             return remark
         code = _NOT_CODE.sub("''", self.sql)
-        if "/" in code and not _DECIMALS.search(code):
-            return (
-                " A division of two whole numbers drops the rest, so 1 / 2 is 0. "
-                "Multiply by 1.0 first to keep the decimals."
-            )
         if self.mixes_columns:
             return f" {MIXED_COLUMNS}"
         if (
@@ -275,7 +271,7 @@ def open_question(
         QueryError: If the statement has a mistake, takes too long, or would do more than read.
     """
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
-        desk = _Desk(db)
+        desk = _Desk(db, sql)
         desk.add_first(source, needs_lines=LINES in sql.lower())
         try:
             cursor, sql, used = desk.execute(sql, find_other)
@@ -307,19 +303,22 @@ class _Desk:
     """The database for one question, with the files that it reads."""
 
     db: sqlite3.Connection
+    sql: str = ""
     tables: list[Table] = field(default_factory=list)
     line_tables: list[str] = field(default_factory=list)
     names: set[str] = field(default_factory=set)
     unreadable: set[str] = field(default_factory=set)  # Names of files that should be tables.
     size: int = 0
+    is_ascii: bool = True  # Whether the files only have the letters from A to Z.
     amounts: AmountReader = field(default_factory=AmountReader)
     dates: DateReader = field(default_factory=DateReader)
 
     def __post_init__(self) -> None:
         self.dates.add_to(self.db)
         self.db.create_collation("amount", self.amounts.compare)
-        self.db.create_function("to_number", 1, self.amounts.to_number)
-        self.db.create_function("to_number", 2, self.amounts.to_number)
+        self.db.create_collation("parts", compare_parts)
+        for count in (1, 2, 3):
+            self.db.create_function("to_number", count, self.amounts.to_number)
         self.db.create_function("unit_of", 1, self.amounts.unit_of)
 
     def add_first(self, source: Source, *, needs_lines: bool) -> None:
@@ -374,9 +373,11 @@ class _Desk:
     def _add_tables(self, text: str, kind: str, name: str) -> list[Table]:
         tables = find_tables(text, kind, name)
         for table in tables:
-            _fill(self.db, table, self.amounts, self.dates)
+            _fill(self.db, table, self.sql, self.amounts, self.dates)
         self.tables += tables
+        self.amounts.asked_units = find_asked_units(self.sql, self.tables)
         self.size += len(text)
+        self.is_ascii &= text.isascii()
         return tables
 
     def _add_lines(self, name: str, lines: Iterator[str]) -> None:
@@ -401,8 +402,10 @@ class _Desk:
         self.amounts.quoted = frozenset(_QUOTED.findall(sql))
         tried: set[str] = set()
         while True:
-            used = _limit(self.db, self.size)
+            used = _limit(self.db, self.size, is_ascii=self.is_ascii and sql.isascii())
             try:
+                if sys.version_info < (3, 12):  # See _limit.
+                    self.db.execute(f"EXPLAIN {write_backticks(sql)}")
                 return self.db.execute(sql), sql, used
             except sqlite3.OperationalError as exc:
                 _, is_missing, name = str(exc).partition(_MISSING_TABLE)
@@ -421,32 +424,34 @@ class _Desk:
 
     def compare_answers(self, finding: Finding) -> str:
         """Return what to change if SQLite compares amounts or dates letter by letter."""
-        checks = (
-            find_lost_values,
-            find_misread_dates,
-            find_words_among_dates,
-            find_empty_cells_first,
-        )
         finding = replace(finding, sql=stop_the_clock(finding.sql, datetime.now(UTC)))
-        return next(filter(None, (self._compare(finding, find) for find in checks)), "")
+        return next(filter(None, (self._compare(finding, find) for find in CHECKS)), "")
 
     def _compare(self, finding: Finding, find: Check) -> str:
-        """Return what one of the checks finds, or nothing if it takes too long."""
+        """Return what one of the checks finds, or nothing if it takes too long.
+
+        A check can change the question, so SQLite may not run it, although it runs the question.
+        It can also change the cells, so what it can't read there isn't in the file.
+        """
+        unread = set(self.amounts.unread), set(self.dates.unread)
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as other:
             desk = _Desk(other, amounts=self.amounts, dates=self.dates)
 
             def _begin() -> None:
-                _limit(desk.db, self.size)
+                _limit(desk.db, self.size, is_ascii=self.is_ascii and finding.sql.isascii())
                 _stop_after(_SECONDS_FOR_A_CHECK, desk.db, self.db)
 
             try:
                 return find(self.db, other, finding, _begin)
             except sqlite3.OperationalError as exc:
+                if "user-defined function" in str(exc):
+                    raise  # Such as to_date, which can't tell what a date of the file means.
                 if "interrupted" not in str(exc):
-                    raise
+                    logger.warning("%s couldn't check a question: %s", find.__name__, exc)
                 return ""  # Too much work for a check. The question itself can be a quick one.
             finally:
                 _stop_after(MOST_SECONDS, self.db)
+                self.amounts.unread, self.dates.unread = unread
 
     def describe(self) -> str:
         others = (f"{show_name(name)} (number, text)" for name in self.line_tables)
@@ -463,53 +468,42 @@ def _put_in_quotes(sql: str, name: str) -> str:
     return re.sub(pattern, _replace, sql, flags=re.IGNORECASE) if "." in name else sql
 
 
-def _fill(db: sqlite3.Connection, table: Table, amounts: AmountReader, dates: DateReader) -> None:
+def _fill(
+    db: sqlite3.Connection, table: Table, question: str, amounts: AmountReader, dates: DateReader
+) -> None:
     kinds = ", ".join(f"{quote(column.name)} {choose_kind(column)}" for column in table.columns)
     db.execute(f"CREATE TABLE {quote(table.name)} ({kinds})")
     for column in table.columns:
-        amounts.learn_units(show_name(column.name), column.writing.known_units)
-        if column.is_date and column.dates.order:
-            dates.learn_order(column.dates.order)
+        amounts.learn_units(show_name(column.name), column.writing)
+        if column.is_date:
+            dates.learn_orders(column.dates)
         dates.offsets |= column.dates.offsets
     places = ", ".join("?" * len(table.columns))
     sql = f"INSERT INTO {quote(table.name)} VALUES ({places})"  # noqa: S608 (quoted)
-    db.executemany(sql, _note_cells(table, amounts, dates))
+    db.executemany(sql, note_cells(table, question, amounts, dates))
+    if ":" in question:  # As in to_number(ende, 'h:mm').
+        for column in filter(lambda each: each.is_number, table.columns):
+            cells = db.execute(f"SELECT DISTINCT {quote(column.name)} FROM {quote(table.name)}")  # noqa: S608 (quoted)
+            amounts.pointed_times |= find_times_in_numbers(column, {cell for (cell,) in cells})
 
 
-def _note_cells(
-    table: Table, amounts: AmountReader, dates: DateReader
-) -> Iterator[list[str | None]]:
-    """Yield the cells of each row, and tell *amounts* and *dates* how each column writes them."""
-    dated = [(n, column) for n, column in enumerate(table.columns) if column.is_date]
-    places = [(n, column) for n, column in enumerate(table.columns) if column.amount]
-    for row in read_cells(table):
-        for place, column in places:
-            if (cell := row[place]) and column.writing.mixes_clocks:
-                amounts.leave_open(cell)
-            elif cell:
-                amounts.learn(cell, column.decimal)
-        for place, column in dated:
-            if (cell := row[place]) and column.dates.opened:
-                dates.learn(cell, column.dates.order)
-        yield row
-
-
-def _limit(db: sqlite3.Connection, size: int) -> set[str]:
+def _limit(db: sqlite3.Connection, size: int, *, is_ascii: bool) -> set[str]:
     """Allow nothing but reading the tables, for a limited time.
 
     Args:
         db: The database with the tables.
         size: How many characters the files have. A value can't be much larger than that.
+        is_ascii: Whether they only have the letters from A to Z.
 
     Returns:
         A set that gets the name of each table that a question reads.
     """
     used: set[str] = set()
-    db.create_function("split_part", 3, _split_part, deterministic=True)
+    add_text_functions(db, is_ascii=is_ascii)
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max(_LEAST_VALUE_BYTES, 4 * size))
     db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
     if sys.version_info >= (3, 12):
-        # Otherwise a mistyped name in double quotes is a text, and its sum is 0.
+        # Otherwise a mistyped name in double quotes is a text, and its sum is 0 (BB-983).
         db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
     _stop_after(MOST_SECONDS, db)
 
@@ -538,16 +532,6 @@ def _lift_limits(db: sqlite3.Connection) -> None:
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MOST_VALUE_BYTES)
 
 
-def _split_part(text: object, separator: object, number: object) -> str | None:
-    """Return the part with a *number* from 1 on, or from the end if negative."""
-    if text is None or not separator:
-        return None
-    parts = str(text).split(str(separator))
-    place = int(str(number))
-    index = place - 1 if place > 0 else len(parts) + place
-    return parts[index] if place and 0 <= index < len(parts) else ""
-
-
 def _show(finding: Finding) -> str:
     lines = [" | ".join(finding.columns)]
     size = 0
@@ -574,7 +558,7 @@ def _show_cell(value: object) -> str:
 def _explain(exc: Exception) -> str:
     detail = str(exc)
     if "interrupted" in detail:
-        return f"The question took longer than {MOST_SECONDS:g} seconds. Ask for less at once."
+        return f"The question took longer than {MOST_SECONDS:g} seconds. {ASK_FOR_LESS}"
     if "not authorized" in detail or "prohibited" in detail:
         return "Only a SELECT that reads the tables works here. This tool changes nothing."
     if "user-defined function" in detail:

@@ -2586,7 +2586,7 @@ The "Episodic recall offloaded from inline turn path" entry (2026-06-28) accepte
 
 Proposed.
 Search the original messages and the saved facts for the current message, and show them with their dates.
-[ADR-0011](architecture/adr/0012-recall-what-was-said.md) has the reasons and the alternatives, and replaces the 2026-06-28 entry once a maintainer accepts it.
+[ADR-0012](architecture/adr/0012-recall-what-was-said.md) has the reasons and the alternatives, and replaces the 2026-06-28 entry once a maintainer accepts it.
 ## Tell page loads from API calls in the gateway (2026-12-23)
 
 Found.

@@ -1901,6 +1901,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Root cause: the vault passes every search result through `_redact_results`, but the file providers in `src/hachi/core/memory/_file_providers.py` returned the index's rows and the logged delegations as stored.
 - Avoid: a memory search returns text through the vault's redaction, whatever the backend; the file providers apply `_redact_results` to keyword, vector, and profile results and `_redact_text` to logged delegations.
 - Locked by: `tests/unit/core/test_memory_redaction.py`.
+
 ### BB-148: Fact extraction wrote to the memory files without the memory guard
 
 - Symptom: typed fact extraction saved whatever the model extracted from a conversation to the `.og` memory files, so an instruction in the exchange, such as one the assistant quoted from a web page, could become a rule in `agent.og` or a fact that recall returns.
@@ -3565,6 +3566,7 @@ for (const logo of logos) {
 - Fix: `EmbeddingModelNotDownloadedError` is caught separately and logs one concise warning with the opt-in command, without a traceback, then uses keyword search for the provider's lifetime.
 - Avoid: Do not log a traceback for an expected state the user can resolve.
 - Locked by: `tests/unit/core/test_memory_provider.py::test_a_missing_model_warns_once_without_a_traceback`.
+
 ### BB-340: Built-in provider kinds ignored their conventional API key env var when `api_key_env` was unset
 
 - Symptom: Setting `[provider] kind = "openrouter"` (or `groq`, `together`, `deepseek`) without `api_key_env` or `api_key_ref` built the LLM client with `api_key=None` even when `OPENROUTER_API_KEY` was exported or saved in the keyring, causing 401 errors while Settings "Test connection" reported OK.
@@ -3714,6 +3716,7 @@ for (const logo of logos) {
 - Fix: added `build_action_approver`, `sync_permissions_og_tier`, `read_explicit_settings_tier`, `reconcile_permissions_gate`, `AskBeforePolicy`, `check_tool_ask_before`, and `confirm_spend_over_threshold` in `src/hachi/core/security/_policy_wiring.py`, wired `AskBeforeGuard` into `src/hachi/core/agent/_safety_guards.py` and `src/hachi/core/agent/_loop.py`, updated `boot_agent` in `src/hachi/gateway/orchestrator.py`, and called `sync_permissions_og_tier` from both `src/hachi/cli/gateway_runtime/_config.py` and `src/hachi/cli/commands/config.py`.
 - Avoid: select `RegistryApprover` whenever `session_id` is present without an in-process handler, enforce persisted permission toggles in the execution loop, and rewrite `device-permissions.og` atomically whenever an explicit `settings.toml` tier changes or drifts.
 - Locked by: `tests/test_permission_approver_and_tier_sync.py`.
+
 ### BB-358: Returning users were welcomed as new while their conversations loaded
 
 - Symptom: with the gateway, the first-run welcome and its setup prompt showed to someone who already had conversations, for as long as the list took to load, and for the whole visit when the gateway was unreachable.
@@ -3804,6 +3807,7 @@ for (const logo of logos) {
 - Fix: read the child's post-`execve` `VmHWM` from `/proc/self/status` in `test_runaway_output_does_not_exhaust_parent_memory`, and run full-suite pytest in `.github/workflows/ci.yml` and `scripts/preflight.py` with `-n auto --maxprocesses=6`.
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
+
 ### BB-369: The CLI saved one-shot schedules that were already due
 
 - Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
@@ -3887,6 +3891,7 @@ for (const logo of logos) {
 - Avoid: Never give a setting that protects the user a made-up default for display.
   Keep "not set" and "not loaded" apart, and send only the fields the user edited.
 - Locked by: `spend-caps.test.tsx` in `frontend/tests`, `tests/unit/tui/cockpit/test_spend_cap_display.py`.
+
 ### BB-1404: The guided tier ran arbitrary code through allowlisted commands
 
 - Symptom: In the default `guided` tier, an agent wrote a `package.json` in an allowed folder, ran `npm run <script>`, and read a file in `~/.ssh`.
@@ -3900,6 +3905,7 @@ for (const logo of logos) {
 - Avoid: Never allow a program by name alone when it can run other programs.
   List the forms that are safe, and assume the agent wrote every config file the program reads.
 - Locked by: `tests/unit/tools/test_guided_command_execution.py`, `tests/unit/core/security/test_command_policy.py`.
+
 ### BB-1405: A guided session refused instead of asking for approval
 
 - Symptom: In the guided tier, the web UI and the terminal UI never showed an approval request.
@@ -3969,6 +3975,7 @@ for (const logo of logos) {
 - Avoid: When a model ignores unknown fields, compare the input with the model's fields and report the rest.
   Never put a rejected setting value in a message, because it can be a secret.
 - Locked by: `tests/integration/test_settings_file_problems.py`, `tests/unit/core/test_settings_problems.py`.
+
 ### BB-373: A negative or infinite spending cap was accepted, so Hachi ran without one
 
 - Symptom: With `max_session_cost_usd = -1` or `inf` in `settings.toml`, Hachi started and spent without a limit.
@@ -3983,6 +3990,7 @@ for (const logo of logos) {
   `hachi config-set session_cost_cap_usd` still replaces a bad cap that an earlier version saved.
 - Avoid: Put a rule for a setting on its settings model, so that every way in passes it, and never skip a safety limit that can't be parsed.
 - Locked by: `tests/integration/test_unusable_spending_caps.py`, `tests/integration/test_background_spending.py`, `tests/unit/gateway/test_unusable_settings_reply.py`, `frontend/src/lib/data/domains/config.unusableSettings.test.ts`.
+
 ### BB-376: A connection that broke in the middle of an answer lost the text
 
 - Symptom: When the connection to the model broke after half an answer, `hachi run` printed only the error, and the conversation forgot the half that had arrived.
@@ -3996,6 +4004,7 @@ for (const logo of logos) {
 - Avoid: Treat the end of a stream as the end of a reply only when the protocol's end mark arrived.
   When something fails after output has reached the user, keep that output and say that it is incomplete.
 - Locked by: `tests/integration/test_run_exit_status.py`, `tests/unit/core/agent/test_broken_reply.py`, `tests/unit/core/agent/test_turn_outcome.py`.
+
 ### BB-374: A turn without an answer was blank in the web UI and the TUI
 
 - Symptom: When the model sent nothing, the web UI showed an empty bubble, and the TUI showed a line whose cursor never went away.
@@ -4012,6 +4021,7 @@ for (const logo of logos) {
   `followTurn` in the web UI and `follow_events` in `src/hachi/client/sse.py` open the stream again until the turn is over.
 - Avoid: When a function reports a failure in its return value, send it to the clients as a field, and check what a client that only follows the stream sees.
 - Locked by: `tests/unit/gateway/test_unanswered_turn_fields.py`, `tests/unit/tui/cockpit/test_chat_unanswered_turn.py`, `tests/unit/core/agent/test_broken_reply.py`, `frontend/src/lib/data/domains/chat_unansweredTurn.test.ts`.
+
 ### BB-375: Stop did nothing until the current wait ended
 
 - Symptom: After Stop, a turn went on until the model sent something: up to 60 seconds, or 600 once the answer was open.
@@ -4028,6 +4038,7 @@ for (const logo of logos) {
   Let the thread that waits look for the signal.
   A stream that carries one turn after another needs a clear start for each turn.
 - Locked by: `tests/integration/test_stop_during_a_model_wait.py`, `tests/unit/core/llm/test_stoppable_connections.py`, `tests/unit/tui/cockpit/test_chat_stop.py`, `frontend/src/lib/data/domains/chat_stop.test.ts`.
+
 ### BB-377: `hachi session list` crashed on a damaged database, and two settings were dropped
 
 - Symptom: With a damaged `sessions.db`, `hachi session list` and the other commands that read it ended in a traceback.
@@ -4104,6 +4115,7 @@ for (const logo of logos) {
   The loop repairs the history in place before each model request, so a damaged session recovers on its next message.
 - Avoid: Pass text from outside Hachi through `repair_text` before you store it, send it, or return it.
 - Locked by: `tests/integration/test_lone_surrogates.py`, `tests/unit/core/llm/test_well_formed_text.py`, `tests/unit/core/agent/test_tool_result_text.py`, `tests/unit/core/runtime/test_file_text_extraction.py`, `tests/unit/gateway/test_json_text_middleware.py`.
+
 ### BB-1415: "Always allow" in the web chat saved a rule that nothing reads
 
 - Symptom: The chat's "Always allow" wrote an `always_allow` entry to `settings.toml` and promised never to ask again, but Hachi asked again in the next session.
@@ -4225,6 +4237,7 @@ for (const logo of logos) {
 - Fix: The insert marks a message as not the user's, and only `record_origin` can change that.
 - Avoid: When a mark means that text can be trusted, start without it, and set it only once you know.
 - Locked by: `tests/unit/core/sessions/test_turn_search.py::test_a_message_is_not_the_users_until_its_origin_is_recorded`, `tests/integration/test_past_conversation_recall.py::test_an_apps_message_is_not_the_users_when_saving_its_answer_fails`.
+
 ### BB-372: Hachi described its permission tiers wrongly
 
 - Symptom: The web UI said that the read-only level "asks before almost everything", and `hachi permissions` showed MCP tools as enabled in `sandbox`.
@@ -4574,7 +4587,6 @@ for (const logo of logos) {
   Try several wordings on recorded requests and count the outcomes, because one good run proves little.
 - Locked by: `tests/unit/core/memory/test_history_window.py`, `tests/unit/core/agent/test_long_turns.py`.
 
-<!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
 -->
@@ -4762,6 +4774,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Test what people install, which isn't what the lock file says.
   Give a dependency an upper bound when you pass it objects of another library, or use its private parts.
 - Locked by: `scripts/smoke_installed.py`, in `ci.yml` and `release.yml`.
+
 ### BB-401: Memory search found nothing in text without spaces between words
 
 - Symptom: Without the embedding model, a question in Chinese, Japanese, Thai, Lao, Khmer, or Burmese found no saved fact and no past message, even when it repeated a word of one.
@@ -5297,6 +5310,7 @@ The agent pays far more attention to a comment beside the function than to a doc
   Between Latin or Cyrillic letters, or several in a row, they are still refused, and the search for instructions still ignores all of them.
 - Avoid: Before you refuse a character, check which languages are written with it.
 - Locked by: `tests/test_memory_guard.py`.
+
 ### BB-433: The terminal UI showed each answer one turn late
 
 - Symptom: From the second message on, the chat showed the answer of the turn before.
@@ -5510,6 +5524,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The answer names both facts and `hachi daemon install`.
 - Avoid: When a tool's effect depends on something that the model can't see, say so in the tool's answer.
 - Locked by: `tests/unit/tools/test_schedule_answers.py`.
+
 ### BB-481: Started in the home folder, Hachi couldn't use the terminal at all
 
 - Symptom: "What's in my Downloads folder?" failed in 3 of 3 tries with `hachi run`, although Downloads was allowed.
@@ -6532,6 +6547,7 @@ The agent pays far more attention to a comment beside the function than to a doc
   Programs that a test starts aren't covered.
 - Avoid: Make the test suite refuse what no test may do, instead of asking each test to remember it.
 - Locked by: `tests/unit/test_network_guard.py`.
+
 ### BB-590: A Gemini provider at another address got Google's key
 
 - Symptom: With `kind = "gemini"`, your own server in `base_url`, and no key for it, each request carried the key from `GEMINI_API_KEY` or `GOOGLE_AI_API_KEY` to that server.
@@ -6655,6 +6671,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The first session of a process saves the missing digests of the 20 newest conversations that never ended.
 - Avoid: Work that happens at the end needs a catch-up at the next start, because the end can fail to come.
 - Locked by: `tests/integration/test_digests_after_a_kill.py`.
+
 ### BB-580: A saved setting hid the turn that ran from everything that ends or follows a session
 
 - Symptom: After a provider or a permission setting was saved during an answer, Stop and closing the session didn't reach that answer.
@@ -6774,6 +6791,7 @@ The agent pays far more attention to a comment beside the function than to a doc
   A conversation that is opened again gets the same notes.
 - Avoid: Keep a rule about the history where messages enter it, not at each place that can break it.
 - Locked by: `tests/integration/test_unanswered_questions.py`.
+
 ### BB-620: A new provider's key went to the old provider's server
 
 - Symptom: In the settings page, you edited a provider at your own server, picked Groq, OpenRouter, DeepSeek, or Anthropic, and typed its key.
@@ -6981,6 +6999,7 @@ The agent pays far more attention to a comment beside the function than to a doc
   The routes for allowed folders and commands refuse too, because a change there starts the open chats again, and without the file these moved to another provider.
 - Avoid: Never show a default as if it were the user's setting, and never start a chat again from settings that can't be read.
 - Locked by: `tests/integration/test_unreadable_settings_pages.py`, `Settings.test.tsx`, `config.unusableSettings.test.ts`.
+
 ### BB-602: Two saves at the same time broke `settings.toml` or lost a change
 
 - Symptom: With `hachi config-set` next to a running gateway, or two switches in the web UI, one of the two changes was missing afterward.
@@ -7265,6 +7284,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: Both keep the same text, and erasing also finds the whole text that older versions logged.
 - Avoid: When two tables keep the same text, cut it in the same way.
 - Locked by: `test_no_digest_holds_a_declined_message` and `test_erasing_a_long_message_finds_the_log_of_an_older_version`.
+
 ### BB-660: A tool server was deleted although the request was refused
 
 - Symptom: With a typo in `settings.toml`, removing a tool server in the web UI answered with an error.
@@ -7380,6 +7400,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The one function that answers for a failed turn takes them out for the log and the client alike.
 - Avoid: Clean a message where it leaves the process, not in each place that writes one.
 - Locked by: `test_a_key_that_hachi_did_not_send_is_not_shown_either`.
+
 ### BB-670: Turns that ran at once could each spend the whole daily cap
 
 - Symptom: With a daily cap of $5, one chat stopped at $3.85, four chats of one gateway spent $15.42, and three `hachi run` processes $11.44.
@@ -7484,6 +7505,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: That answer counts as one of a model that declines (BB-650), with the filter's reason.
 - Avoid: Read the code of an error before you treat all errors with one status alike.
 - Locked by: the `filter` cases in `tests/integration/test_declined_answers.py`.
+
 ### BB-680: A setting that was saved during a resumed task left half of the old agent running
 
 - Symptom: After you saved a setting or closed the chat while a resumed task ran, the log said `Agent shutdown failed` and `cannot join current thread`.
@@ -10012,6 +10034,1381 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Whatever stands before the conversation must not change during it.
   Measure the share from the cache with real answers, turn by turn, because a simulation only knows the changes that you thought of.
 - Locked by: `test_a_fact_that_is_saved_during_a_chat_leaves_the_cached_prompt_alone` in `tests/test_memory_tools_queue.py`, and `test_a_new_fact_leaves_the_block_of_a_chat_as_it_was`, `test_a_fact_that_newer_ones_push_out_still_counts_as_saved`, and `test_a_fact_that_is_forgotten_or_changed_leaves_the_block` in `tests/unit/core/test_memory_snapshot.py`.
+When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
+The agent pays far more attention to a comment beside the function than to a doc three directories away.
+-->
+
+### BB-927: A corrected address stayed in the chat, because it was on a second line
+
+- Symptom: A fact had several lines, and one without a dash was corrected during a chat.
+  The model still got the old address, and a new fact of this kind was shown up to its first line.
+- Root cause: `continue_snapshot` compared the lines of the memory block that began with a dash, and took each one for a fact.
+- Fix: The further lines of a fact are indented in the block, and a fact is compared with all of its lines.
+- Avoid: If a text is taken apart again later, write it so that its parts can be told apart.
+- Locked by: `test_a_fact_with_several_lines_that_changed_leaves_the_block` and `test_a_new_fact_with_several_lines_is_shown_whole` in `tests/unit/core/test_memory_snapshot.py`.
+
+### BB-928: A model said that it isn't allowed to delete a reminder
+
+- Symptom: "Drop the one for the plants" was refused in about one of three tries of the same chat.
+  The model named the device permissions as the reason, without calling a tool.
+- Root cause: The system prompt said "Delete Operations: DISABLED" if files can't be deleted.
+  Haiku 5.5 took that for a ban on deleting anything.
+- Fix: The line speaks of deleting files, and says that reminders and memories can still be deleted.
+- Avoid: Name what a ban is about in its first words, and what it isn't about.
+  Send a request that went wrong again, 30 times with each wording, before you choose one.
+- Locked by: `test_the_ban_on_deleting_files_is_about_files_only` in `tests/test_permission_gate_hardening.py`.
+
+### BB-929: A question for empty cells was told that it goes letter by letter
+
+- Symptom: `COALESCE(price, '') = ''` was refused for a column of amounts, with advice about their order.
+- Root cause: For its second answer, `query_file` writes the lowest number for each empty text beside an amount.
+  That is right behind `<` and `>`, but behind `=` the text stands for a missing value.
+- Fix: The empty text becomes a number only where it is a limit.
+- Avoid: Before a check replaces a value, look at what the question does with it.
+- Locked by: `test_an_empty_text_is_not_always_a_limit` in `tests/unit/tools/test_unknown_units.py`.
+
+### BB-930: The rows without a price left out those with TBC
+
+- Symptom: "How many trips have no cost?" was answered with 1, although a second one had TBC there.
+  In 800 questions about files that a model invented, this was the cause of 25 of 44 wrong answers.
+- Root cause: `cost IS NULL OR TRIM(cost) = ''` finds the empty cells, and `COUNT(cost)` counts the word.
+  `query_file` said nothing about it, because the numbers in the answer weren't wrong for SQLite.
+- Fix: A question that counts such a column, or asks whether a value is missing, also runs on tables without these words.
+  If that changes the answer, and the answer doesn't show the word, the question is sent back with `to_number(cost)` or `to_date(back)`.
+  Among whole numbers a word has to be rare, because among sizes it is a value.
+- Avoid: Test with files and questions that somebody else wrote, and with a model that answers in words.
+  My own questions never asked for what is missing.
+- Locked by: `test_a_word_for_no_value_is_not_overlooked` and `test_the_words_among_sizes_are_values` in `tests/unit/tools/test_words_for_no_value.py`.
+
+### BB-931: The average of invoices in TL was 12.56 instead of 12,559
+
+- Symptom: In 27 of 160 columns of numbers that a model invented, `query_file` didn't know the unit: TL, R, 1.200:-, Fl., pzas, uds, gg, dk.
+  SQLite read `12.450,00 TL` as 12.45, and nothing in the answer said so.
+- Root cause: The list of units was English and German, with a few currencies.
+- Fix: The list has the units of time, weight, and volume and the words for pieces, boxes, bottles, people, and nights in the most frequent languages, as people write them.
+  `R1`, `R2`, and `R12` stay names, but `R 500,00` and `R1200` are amounts in rand.
+- Avoid: Collect such a list from texts that others write, and count what is missing.
+  Look at each short spelling for a second meaning: SEK is no second, and Box can be a name.
+- Locked by: `test_the_amounts_of_many_languages_are_read` and `test_names_with_a_number_stay_texts` in `tests/unit/tools/test_units_of_many_languages.py`.
+
+### BB-932: One odd cell switched off the checks of a column
+
+- Symptom: The event with the most tickets sold was one with 96, although another one had 400.
+  One of 20 cells was `180 bol.`, and that isn't a number that `query_file` can read.
+- Root cause: A column with a cell that has digits, but no amount, counted as a column of names such as the room 12a.
+  So SQLite compared its numbers letter by letter, and nothing said so.
+- Fix: Up to a tenth of the cells can be like that.
+  They are treated like TBD in a calculation, and `to_number` names them.
+  When a question counts the values, they count.
+- Avoid: Don't let one cell decide about a column.
+  Real tables have a note in a cell here and there.
+- Locked by: `test_an_odd_cell_does_not_change_the_order` and `test_an_odd_cell_is_a_value` in `tests/unit/tools/test_odd_cells_among_numbers.py`.
+
+### BB-933: The heaviest delivery had 950 kg beside one of 1.2 ton
+
+- Symptom: `MAX(kg)` was 950 for a column with `950` and `1,2 ton`.
+  In the same way, `₹1,200/` and `3,200 yen` were texts, and jobs of 9/3 2026 were missing in March.
+- Root cause: A ton was a unit of its own, because an American one has 2,000 lb.
+  The other forms were unknown.
+- Fix: A ton is a tonne, except beside pounds and ounces, where it can't be converted.
+  Yen, a price that ends with a slash, and the Scandinavian `9/3 2026` and `9/3-2026` are read.
+- Avoid: If a unit has two meanings, look at the units beside it before you give up.
+- Locked by: `test_words_for_the_same_measure_are_converted` and `test_an_american_ton_is_not_converted` in `tests/unit/tools/test_units_of_many_languages.py`, and `test_a_date_is_read_as_people_write_it` in `tests/unit/tools/test_ways_to_write_a_date.py`.
+
+### BB-934: The largest flat had 95 m2, although one had 120
+
+- Symptom: `MAX(area)` for `95 m2` and `120 m2` was `95 m2`, and `950 sq ft` was a text, too.
+- Root cause: The digit behind the letter made a name of it, such as the room 12a, and a unit was one word.
+- Fix: `m2`, `m3`, `km2`, and `sq ft` are read like `m²`, `m³`, `km²`, and `ft²`.
+- Avoid: Try units as people type them, not as a standard writes them.
+- Locked by: `test_the_amounts_of_many_languages_are_read` in `tests/unit/tools/test_units_of_many_languages.py`.
+
+### BB-935: A question for the month 2026-03 was sent back
+
+- Symptom: `strftime('%Y-%m', to_date(due)) = '2026-03'` was refused with the advice to write `'2026-03-01'`, which finds nothing.
+  That is the most natural way to ask for a month.
+- Root cause: Since BB-918, `2026-03` counts as a date, the first day of the month.
+  The check took each date beside `strftime` for a whole day.
+- Fix: Beside `'%Y-%m'`, a date in the question is compared by its month, so `2026-03` is right and `03/2026` is sent back.
+- Avoid: Follow each advice literally in a test, with the question that a person would ask most often.
+- Locked by: `test_a_month_is_compared_with_a_month` and `test_a_month_in_another_form_is_not_overlooked` in `tests/unit/tools/test_months_in_questions.py`.
+
+### BB-936: The five newest orders were the first five of the file
+
+- Symptom: sarvam-105b saved "the 5 most recent orders" as a file, and they were the first five rows.
+- Root cause: It sorted by `datetime(..., 'yyyy-mm-dd')`.
+  SQLite takes a second value for a modifier such as `'+7 days'`, and gives no value at all for one that it doesn't know.
+  So nothing was sorted, and nothing said so.
+- Fix: `query_file` tries each modifier once, and refuses one that gives no value.
+- Avoid: Where a function answers a mistake with a missing value, look for the mistake before the question runs.
+- Locked by: `test_a_form_is_no_modifier` and `test_modifiers_are_no_mistake` in `tests/unit/tools/test_unknown_modifiers.py`.
+
+### BB-937: The orders of a month were those from the third of each month
+
+- Symptom: "How many orders are from March 2026?" was answered with 5 instead of 20.
+  The model sarvam-105b had asked for `date LIKE '03/%' AND date LIKE '%2026'`, and in this file the day comes first.
+  In the same way, `split_part(datum, '-', 2)` left out the dates in another form.
+- Root cause: `query_file` compared whole dates in two ways, but took each question for a part of a date as one for texts.
+- Fix: What a question cuts out of a column of dates has to be the same part of each date, and a pattern has to find all dates of a day, a month, or a year.
+  Otherwise the question is sent back with a date for which that isn't so.
+  If it cuts nothing but the day, it's sent back, too, because it mostly wants the month.
+- Avoid: Check what a part means in each row, not how the question is written.
+  In 7,300 recorded calls, 20 are refused now: 14 of them were wrong, and the other 6 sorted out each form by hand.
+- Locked by: `test_a_part_that_is_no_month_is_not_taken_for_one` and `test_a_part_that_is_the_same_in_each_date_can_be_cut_out` in `tests/unit/tools/test_cut_dates.py`.
+
+### BB-938: A participant without a result was above 80%
+
+- Symptom: `WHERE percent >= 80` also gave the rows with `n/a`, and `WHERE percent < 50` those with `-`.
+  In another file, `WHERE kg > 61` gave `61.0 kg`.
+- Root cause: The files had `64,5%` beside `92.5%`, so the column couldn't be compared by its value and went by letters.
+  The check that answers a question a second time with numbers only looked at columns that are readable as a whole, or that have words.
+- Fix: It also looks at columns with both signs before the decimals.
+- Avoid: What makes a column hard to read is a reason to check more, not less.
+- Locked by: `test_two_signs_before_decimals_are_no_reason_to_go_by_letters` and `test_other_questions_about_them_are_answered` in `tests/unit/tools/test_unlike_amounts.py`.
+
+### BB-939: All amounts in rupiah were below zero
+
+- Symptom: The number of `IDR 1.480.000` was -1480000, so the dearest item came last and each sum was wrong.
+- Root cause: An amount with "DR" behind it was paid, so its number is below zero.
+  The check only looked at the last two letters beside the number, and the code of the rupiah ends in them.
+- Fix: A currency never counts as that mark.
+- Avoid: Compare a whole word, and run each rule about a word on the list of all words that are known.
+- Locked by: `test_an_amount_in_any_currency_is_above_zero` in `tests/unit/tools/test_amounts_with_units.py`.
+
+### BB-940: A car with 39k was the one with the most kilometers
+
+- Symptom: Beside `58,000 km` and `112000`, a car with `39k` came first, and `MAX(sugar)` over cells such as `5.4 mmol/L` was the word "pending".
+  In 80 files that a model had invented, 12 of 192 columns of numbers had cells that `to_number` couldn't read.
+- Root cause: Short forms for thousands and millions weren't known, and neither were rates such as `mmol/L` and `€/h`.
+  A column with too many unknown cells goes by letters.
+- Fix: `39k`, `$1.2M`, `195rb`, and `3.5 lakh` are read as whole numbers.
+  Two parts with a slash are a unit if one of them is known.
+  A letter counts only where nothing else can be meant, so `5 K`, `38M`, and `1.250k` stay texts.
+- Avoid: Test with files that somebody else has made up, from other countries and trades.
+- Locked by: `test_short_forms_and_rates_are_read` and `test_other_letters_stand_for_no_zeros` in `tests/unit/tools/test_units_by_their_column.py`.
+
+### BB-941: The longest break wasn't the longest
+
+- Symptom: With `30 min`, `45m`, and `1 hr` in a column, `AVG(break)` was 25.9 instead of 34.4, without a word.
+  The same happened to warranties of `24m` beside `1 yr`, and to pages in a list with `96 s.` and `150 str.`.
+- Root cause: An `m` was always a meter.
+  A column with a length and times has no common measure, so it counted as text, and nothing looked at it.
+- Fix: A column says what its units mean.
+  An `m` is a minute beside minutes and hours, and a month beside months and years.
+  Where most cells are plain numbers, units that don't go together are only remarks.
+- Avoid: Read a short word together with its neighbors.
+- Locked by: `test_an_m_is_a_minute_or_a_month_beside_others`, `test_a_break_of_45m_is_not_overlooked`, `test_an_m_stays_a_meter_where_another_column_has_meters`, and `test_stray_units_among_numbers_are_only_remarks`.
+
+### BB-942: 9 of an unknown unit were more than 130
+
+- Symptom: `ORDER BY x DESC LIMIT 1` over `9 sofás` and `130 sofás` gave the 9, without a word.
+- Root cause: Only units on a list count, and no list has all of them.
+  A column with others was compared by letters.
+- Fix: If there is one word behind the number in all odd cells of a column, it's the unit there.
+  `to_number` reads such cells, and a question that goes by their letters is sent back if that changes the answer.
+  Several words, as in `7 Samurai` and `12 Monkeys`, and single letters, as in the room `12 B`, are no unit.
+- Avoid: Test a rule that leans on a list with the list taken away.
+  With 14 units left on it, 53 of 2,460 answers were wrong without a word instead of 82.
+- Locked by: `test_a_column_has_a_unit_that_nobody_listed` and `test_a_unit_is_the_only_word_behind_the_numbers` in `tests/unit/tools/test_units_by_their_column.py`.
+
+### BB-943: A question about overdue tools ended with "no such column: date"
+
+- Symptom: `WHERE due > date(lent, '+30 days')` failed with a message about a column that nobody had named, if a cell of `due` was TBD.
+  With `strftime` among the columns, the TBD was listed as late, without a word.
+- Root cause: The check for words among dates looks at the question without its calls of date functions.
+  It found the end of the question there, and used that position to cut the original, which is longer.
+- Fix: The calls are blanked out, so each position is the same in both.
+- Avoid: A position belongs to one text.
+  Don't use it in another one that was made shorter.
+- Locked by: `test_a_date_function_elsewhere_changes_nothing` in `tests/unit/tools/test_words_among_dates.py`.
+
+### BB-944: A gross price was too low, without a word
+
+- Symptom: `price / pack * 1.19` gave 39.27 for 100.00 and a pack of 3, and the right price is 39.67.
+  The remark that a division of whole numbers drops the rest was missing.
+- Root cause: The remark went by the text of the question, and any number with a point counted as a sign that somebody had seen to the decimals.
+  It also stood below answers that were right, because the values weren't whole numbers.
+- Fix: The question also runs with exact divisions.
+  If that changes the answer, it's sent back.
+  A question that wants whole numbers is answered: one with `CAST(... AS INTEGER)`, with `%`, or with `/ 10 * 10`.
+- Avoid: Compare results instead of guessing from the text of a question.
+- Locked by: `test_a_division_keeps_its_rest` and `test_other_divisions_are_answered` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-945: The last day of the month was missing
+
+- Symptom: The sum of the payments `BETWEEN '2026-01-01' AND '2026-01-31'` left out one at `2026-01-31 14:30`.
+- Root cause: A date without a time is the beginning of that day, and SQLite compares texts.
+- Fix: The question also runs with the end of the last day.
+  If that changes the answer, it's sent back with two ways to say what is meant: `date(...)` for whole days, or a time.
+- Avoid: Test each comparison of dates with a time in the afternoon of the first and the last day.
+- Locked by: `test_the_last_day_is_a_whole_day`, `test_after_a_day_is_after_its_end`, and `test_other_periods_are_answered` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-946: Three days of work had 8.5 hours
+
+- Symptom: `SUM((julianday(end) - julianday(begin)) * 24)` over a time sheet gave the hours of one day of three.
+- Root cause: SQLite reads `08:15`, but has no value for `8:15`, and a sum leaves out what has no value.
+  The same goes for a date such as `20240215`.
+- Fix: For each call of a date function, `query_file` looks for a cell with digits that gives no value there.
+  If there is one, the question is sent back with a function that reads it.
+- Avoid: A missing value from a function is a mistake to report, not a gap in the file.
+- Locked by: `test_a_row_without_a_value_is_not_left_out` and `test_what_sqlite_reads_is_answered` in `tests/unit/tools/test_dates_for_sqlite.py`.
+
+### BB-947: An order from half past midnight counted for the month before
+
+- Symptom: In an export of a shop with `+01:00` in winter and `+02:00` in summer, `strftime('%Y-%m', created)` put an order from 0:30 into the month before.
+- Root cause: SQLite turns a time with a zone into UTC.
+  With one zone in a column, `to_date` drops it, but with two it stays, and the remark about it only came with `to_date` in the question.
+- Fix: The question also runs with the times as they are written.
+  If that changes the answer, it's sent back with a way for each meaning.
+- Avoid: Test times near midnight, on both sides of a clock change.
+- Locked by: `test_an_order_at_night_stays_in_its_month` and `test_zones_that_change_nothing_are_no_reason_to_refuse` in `tests/unit/tools/test_dates_for_sqlite.py`.
+
+### BB-948: Two refused questions sent each other's way
+
+- Symptom: For weights such as `1.250 kg` and `800 g`, `to_number(weight, 'kg')` was refused with the advice to write `to_number(weight, '.')`.
+  That one was refused with the advice to write the first.
+- Root cause: The second value was either the sign before the decimals or the unit, and such a column needs both.
+- Fix: `to_number` takes both, in any order, and the advice of each message has what the question already said.
+- Avoid: Put the advice of a message through the same check.
+- Locked by: `test_the_advice_about_an_unclear_weight_leads_to_the_answer`, `test_the_sign_and_the_unit_can_have_any_order`, and `test_two_values_of_one_kind_are_refused` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-949: There seemed to be no fare in dollars
+
+- Symptom: `WHERE unit_of(fare) = 'USD'` found nothing in a file full of `100 USD`.
+- Root cause: `unit_of` gives one name for each unit, here `$`, and only the answer to another question showed that.
+- Fix: If a question compares `unit_of` with another name of a unit that the amounts have, it's sent back with the right one.
+  A unit that no amount has is still answered with nothing.
+- Avoid: Where a function gives one of several names, accept or correct the others.
+- Locked by: `test_another_name_of_a_unit_is_corrected`, `test_the_name_is_corrected_before_the_sum`, and `test_a_unit_that_no_amount_has_is_answered` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-950: Prices with a sign and a code weren't amounts
+
+- Symptom: `$950.00 USD` came before `$1,200.50 USD` in a list by price, and a sum left out both.
+- Root cause: The text beside a number was looked up as a whole, and no currency is called `$USD`.
+- Fix: A sign and a code are read as one currency if they go together.
+  The code decides which dollar it is, and `$5 EUR` stays a text.
+- Avoid: Try each form of an amount that shops and banks export, not only the short ones.
+- Locked by: `test_a_price_can_have_a_sign_and_a_code` and `test_the_code_says_which_dollar_it_is` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-951: A total with a given exchange rate was refused
+
+- Symptom: With a rate from the user, `SUM(to_number(fare) * CASE WHEN unit_of(fare) = '€' THEN 1.1 ELSE 1 END)` was refused, because euros and dollars can't be added up.
+- Root cause: The check looked at the units of the amounts in a sum, and not at what the question did with them.
+- Fix: It compares each value with its amount.
+  If the question names a unit and each unit has its own constant factor, the sum is a conversion.
+- Avoid: For each refusal, write down a question that is right and looks almost the same.
+- Locked by: `test_a_sum_with_a_given_rate_is_answered`, `test_a_table_of_rates_is_a_conversion`, and `test_a_sum_without_a_rate_for_each_currency_is_refused` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-952: Lower case only worked for English letters
+
+- Symptom: `LOWER(city) = 'köln'` and `city LIKE 'köln'` found `Köln`, but not `KÖLN`, and a search for a Russian name missed the one in capitals.
+- Root cause: SQLite's own `LOWER`, `UPPER`, `LIKE`, and `NOCASE` only know the letters from A to Z.
+- Fix: If a file or the question has other letters, `query_file` gives the database functions that know them.
+  Other files keep the faster ones.
+- Avoid: Test texts with umlauts and in another alphabet wherever case matters.
+- Locked by: `test_letters_outside_a_to_z_have_two_sizes` and `test_like_finds_what_it_finds_in_sqlite` in `tests/unit/tools/test_spellings.py`.
+
+### BB-953: There were no sales in a city, because of one capital letter
+
+- Symptom: `WHERE city = 'paris'` had an empty total for a file with `Paris`, and `WHERE city = 'Paris'` left out the rows with `paris`.
+- Root cause: SQLite compares the letters, and an empty or a smaller total doesn't show that.
+- Fix: If a cell has the text in another spelling and that changes the answer, the question is sent back with the spellings from the file.
+  `COLLATE BINARY` asks for one spelling only.
+- Avoid: A question that finds nothing needs a reason that the user can check.
+- Locked by: `test_a_text_in_another_spelling_is_not_missed`, `test_an_accent_that_is_left_out_is_named`, and `test_what_a_question_spells_out_is_answered` in `tests/unit/tools/test_spellings.py`.
+
+### BB-954: The city with the largest total was the wrong one
+
+- Symptom: With `Paris` and `paris` in a file, the best city was another one, `COUNT(DISTINCT city)` was one too many, and a join by name lost rows.
+- Root cause: SQLite takes two spellings for two values, and nobody saw that behind a `LIMIT` or a count.
+- Fix: The question also runs with one spelling for each text.
+  If that changes the answer, it's sent back with `LOWER(...)` to count them as one and `COLLATE BINARY` to keep them apart.
+  This also changed `test_texts_with_a_number_stay_texts`, which counted `iPhone 15` and `IPHONE 15` as two: it has the same numbers, and now says `COLLATE BINARY`.
+- Avoid: Put one row in another spelling into each test about groups.
+- Locked by: `test_two_spellings_are_not_two_cities`, `test_groups_that_say_what_they_mean_are_answered`, and `test_a_join_finds_a_name_in_another_spelling` in `tests/unit/tools/test_spellings.py`.
+
+### BB-955: No task was done, although half of them were
+
+- Symptom: For a check box from a spreadsheet, `WHERE done`, `done = TRUE`, and `SUM(done)` found nothing, and `NOT done` found every row.
+- Root cause: The file has the texts `TRUE` and `FALSE`, and SQLite takes no text for true.
+- Fix: A question that takes such a column for a truth value is sent back with the text to compare it with, such as `done = 'TRUE'` or `paid = 'yes'`.
+  Columns with 1 and 0 are answered as before.
+- Avoid: Try each type that a spreadsheet can export, also those that aren't numbers, texts, or dates.
+- Locked by: `test_a_text_is_no_truth_value` and `test_other_uses_of_such_a_column_are_answered` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-956: Last year had no sales
+
+- Symptom: `strftime('%Y', day) = strftime('%Y', 'now') - 1` found nothing, and with `>=` it found every year.
+- Root cause: The left side is a text and the right one a number, and for SQLite each text is larger than each number.
+  The check for this only knew numbers that are written out, and it refused `strftime(...) + 0`, which is right.
+- Fix: A calculation counts as a number on both sides.
+- Avoid: For a check on a comparison, test literals, functions, and calculations on each side.
+- Locked by: `test_a_calculated_year_is_no_text` and `test_a_year_that_is_a_number_on_both_sides_is_answered` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-957: A question by month was refused if the month had a name
+
+- Symptom: `strftime('%Y-%m', day) AS m` with `HAVING m = '2025-04'` was sent back with the advice to write `'2025-04-01'`, which finds nothing.
+- Root cause: BB-935 allowed a month beside `strftime`, but not beside the name that a question gives to it, nor behind `CASE ... WHEN`.
+- Fix: The name stands for its form.
+- Avoid: Test each rule about an expression with its name in an outer question, in `HAVING`, and in `CASE`.
+- Locked by: `test_a_month_can_have_a_name` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-958: The newest version was an old one, and two positions were one
+
+- Symptom: In a list of releases, 3.9 was newer than 3.11.
+  In a bill of quantities, `GROUP BY pos` added up the costs of 1.1 and 1.10, and `pos = '1.10'` found both.
+- Root cause: Versions were sorted letter by letter, and a column of positions counted as numbers, in which 1.1 and 1.10 are the same.
+- Fix: Such columns go by the parts between their points.
+  A column holds versions by its name, and positions by its name or by its order, for example if 1.10 follows on 1.9.
+  `pos = 1.10` without quotes is sent back, because SQLite reads 1.1 there.
+  A name such as `item price` or `position (m)` speaks of a measure, so that column stays one of numbers.
+  This also changed two cases of `test_what_is_no_column_of_other_dates_is_sorted_as_text`, which had versions in the order of their letters: `test_versions_are_not_sorted_as_dates` has them in the right one.
+- Avoid: When a value isn't a number or a date, ask what its order is before it becomes a text.
+- Locked by: `test_the_parts_of_a_code_give_its_order`, `test_a_code_without_quotes_is_no_code`, `test_prices_stay_numbers`, `test_a_measure_of_a_place_is_a_number`, and `test_the_order_of_codes` in `tests/unit/tools/test_dotted_numbers.py`, and `test_versions_are_not_sorted_as_dates` in `tests/unit/tools/test_dates_in_files.py`.
+
+### BB-959: Half past seven was 18 minutes after seven
+
+- Symptom: For a time sheet with `7.30 Uhr` and `15.15 Uhr`, `to_number` gave 7.3, and three days had 24.15 hours instead of 24.25.
+  `replace(beginn, '.', ':')`, which is right, was refused with the advice to use 7.3.
+  `7:30 Uhr` and `7h30` had no number at all.
+- Root cause: A time was only known with a colon, and anything else with a point was a number.
+- Fix: `7.30 Uhr`, `7.30am`, `7:30 Uhr`, and `7h30` are read as times.
+  `07.30` and `7.30` alone stay the numbers that the file has, so comparisons and the order are right.
+  If the name of the column and its cells speak for times of day, a question that calculates with them is asked which of the two is meant: `to_number(beginn, 'h:mm')` or `to_number(beginn, '.')`.
+  The first version of this fix took one sign as enough, and turned `7.50 h`, prices below `open`, and seconds below `time` into times.
+  The second one asked for more signs, but still wrote `7:30` into the table: `beginn > 7.30` compared it with 7.5, and only one of two columns could have become times.
+  The third one looked for calculations in the text of the question, and missed many of them (BB-980).
+- Avoid: Don't change a value that can mean two things.
+  Keep it as it is, and ask back only where the answer depends on it, with a way out for each meaning.
+  Before a fix reads a value in a new way, collect the values that look the same and mean something else.
+  A comparison on files without them shows no harm, and proves nothing.
+- Locked by: `test_a_time_with_a_word_is_read`, `test_a_question_says_whether_these_are_times`, `test_each_way_to_calculate_with_times_is_found`, `test_times_are_compared_as_the_file_writes_them`, `test_a_number_beside_hours_is_no_time`, `test_other_numbers_stay_numbers`, `test_money_and_seconds_beside_a_time`, and `test_gaps_and_words_among_times` in `tests/unit/tools/test_pointed_clocks.py`.
+
+### BB-960: A join of two price lists only ended with "ask for less"
+
+- Symptom: A join by `to_number(price)` over 2,000 and 3,000 rows ended after 20 seconds with "Ask for less at once", and there was no smaller question that answers it.
+- Root cause: SQLite calculates both numbers again for each of the six million pairs, and the message didn't know a way around that.
+- Fix: The message names it: `WITH ... AS MATERIALIZED`, which calculates each number once and takes 0.1 seconds here.
+- Avoid: A message about a limit names a way to stay within it, and a test follows that way.
+- Locked by: `test_the_advice_for_a_slow_join_is_fast` in `tests/unit/tools/test_file_query.py`.
+
+### BB-961: A sum counted the total, too
+
+- Symptom: For sales of 100, 250, and 50 with a row `Total,,400` below them, `SUM(sales)` was 800, the largest sale was the total, and there were four rows.
+- Root cause: A row with a total was one like each other.
+- Fix: Hachi looks for rows whose number is the sum or the mean of those above, and which also say so, or have no name at the end of the table.
+  If a question has another answer without them, it is sent back with the condition that leaves them out.
+  A list that shows the row with its name stays.
+- Avoid: Test with files as programs export them, with totals, titles, and notes around the rows.
+- Locked by: `test_a_total_is_not_counted_again`, `test_an_answer_that_shows_the_total_stays`, `test_other_rows_are_no_totals`, and `test_a_label_that_is_also_a_value_needs_the_place` in `tests/unit/tools/test_total_rows.py`.
+
+### BB-962: Blood group O- was taken for O+
+
+- Symptom: `WHERE blood = 'O-'` was refused, with the advice to use `blood = 'O+'`, if no cell had `O-`.
+  The same happened with the grades `A+` and `A-`, with `C++` and `C#`, the level `-1` and `1`, room `112` and `1.12`, and with words in Hindi and Japanese.
+  `UPPER(SUBSTR(s, 1, 1)) || LOWER(SUBSTR(s, 2)) = 'Open'` was refused, too, because `LOWER` alone never gives a capital letter.
+- Root cause: To find `Kredit-Karte` for `Kreditkarte`, the check for other spellings left out each sign that isn't a letter or a digit.
+  In many scripts, that includes the signs for vowels.
+- Fix: Signs that can have a meaning stay: a plus, a number sign, a hyphen at the beginning or the end, separators in short numbers, and vowel signs.
+  The message also says how to keep the text of the question, and names `<>` and `NOT IN` where the question has them.
+- Avoid: Advice that changes what a question asks for must name the way to keep it.
+  Try a rule about texts with those in which a single sign makes the difference.
+- Locked by: `test_a_sign_is_not_left_out_of_a_text`, `test_a_text_without_its_hyphen_is_found`, `test_the_advice_for_all_but_one_says_so`, and `test_a_text_that_is_put_together_has_both_sizes` in `tests/unit/tools/test_signs_in_texts.py`.
+
+### BB-963: A pattern in capitals missed words with a sigma
+
+- Symptom: `city LIKE 'ΘΕΣ%'` didn't find `Θεσσαλονίκη`, and `UPPER(street) LIKE '%STRAßE%'` didn't find `Hauptstraße`.
+- Root cause: In small letters, a sigma at the end of a word is another letter, and Python also writes it at the end of a pattern.
+  A `ß` has no capital letter, so `UPPER` gives `SS`, as people write it.
+- Fix: `LIKE` takes both forms of the small sigma for the same, and a `ß` in the pattern for `ss` in a text that is all in capitals.
+- Avoid: Test functions for letters with those that have two small forms, or none for the capital one.
+- Locked by: `test_a_pattern_finds_sigma_and_sharp_s` in `tests/unit/tools/test_signs_in_texts.py`.
+
+### BB-964: An m for the sex and an M for the size were one text
+
+- Symptom: `SELECT sex, COUNT(*) FROM shirts WHERE size = 'M' GROUP BY sex` was refused, because `size` had the same text in two spellings.
+  It had one, and the other was in the column `sex`.
+- Root cause: The check for texts in several spellings kept one list for all columns.
+- Fix: Each column has its own list, unless the question can compare columns, as a join does.
+  Then the texts in the question get the same spelling as those in the table.
+  The message also says that capital letters can have a meaning, as in `mW` and `MW`.
+- Avoid: What is known about one column says nothing about another one.
+- Locked by: `test_two_columns_can_have_their_own_spelling`, `test_two_columns_that_are_compared_have_the_same_one`, and `test_units_with_capital_letters_have_a_way_to_stay_apart` in `tests/unit/tools/test_signs_in_texts.py`.
+
+### BB-965: A unit could not have two names in one question
+
+- Symptom: `unit_of(fare) IN ('$', 'USD')` and `unit_of(weight) IN ('kg', 'KG')` were refused, because one of the names is no value of `unit_of`.
+  For `unit_of(fee) = 'CHF'` in a file with pounds, the advice was to write `£`.
+- Root cause: Each name was checked alone.
+  A sign and a code counted as one currency if both could stand at one amount, and a pound sign can stand beside any code there.
+- Fix: A name does no harm if the question also has the one that `unit_of` gives.
+  A dollar sign can only be another dollar if it is the only currency of the file, and a yen sign only a yen or a yuan.
+- Avoid: Before a check calls a part of a question wrong, look at what stands beside it.
+- Locked by: `test_a_second_name_of_a_currency_does_no_harm`, `test_a_unit_in_two_ways_does_no_harm`, and `test_a_sign_alone_can_be_another_dollar` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-966: A tax counted as an exchange rate
+
+- Symptom: `SUM(CASE WHEN country = 'DE' THEN to_number(price) * 1.19 ELSE to_number(price) END)` added up dollars and euros without a word, if `WHERE` named both currencies.
+- Root cause: A sum over two currencies is answered if the question gives each its own factor.
+  Whether it does was read from the factors and from any place in the question that names a currency.
+- Fix: The currency must be named where the factor is chosen: in a `CASE`, an `IIF`, or a join with a table of rates.
+- Avoid: If a check trusts a question because of a word, the word has to stand where it matters.
+- Locked by: `test_a_tax_is_no_exchange_rate` and `test_a_rate_by_currency_is_a_conversion` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-967: A count of paid bills was refused
+
+- Symptom: `WITH t AS (SELECT CASE WHEN paid = 'Yes' THEN 1 ELSE 0 END AS paid FROM bills) SELECT SUM(paid) FROM t` was refused, because `paid` has texts.
+- Root cause: The check for texts that are taken for truth values only knew the name of the column, and here the question gives the same name to 0 and 1.
+- Fix: A name that an inner `SELECT` gives to a calculation no longer counts as the column.
+- Avoid: In a question with several `SELECT`, a name can stand for something else in each.
+- Locked by: `test_a_new_name_can_be_a_truth_value` and `test_a_text_that_is_passed_on_is_no_truth_value` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-968: Dates that a question writes were sorted as texts
+
+- Symptom: `SELECT strftime('%d.%m.%Y', due) AS day ... ORDER BY day` put 24.12.2024 behind 02.04.2025, and `WHERE day >= '20.03.2025'` left out April.
+  With `AS due` instead, `WHERE due = '05.03.2025'` found nothing without a word.
+- Root cause: `strftime` gives texts, and only a form that begins with the year has the order of the days.
+  The check for dates in another form took a new name for the written date everywhere, but `WHERE` only knows the column if both have the same name.
+- Fix: A question that sorts, compares, or takes the largest of such texts is sent back with `date(due)` as the way to do it.
+  At first, the words of the question decided whether it does that (see BB-981).
+- Avoid: Check what a question does with the values that it makes itself, and not only with those of the file.
+- Locked by: `test_written_dates_are_not_sorted`, `test_written_dates_are_not_compared`, `test_the_last_written_date_is_not_asked_for`, `test_a_condition_beside_the_new_name_is_about_the_column`, `test_written_dates_can_be_shown_and_found`, and `test_the_advice_is_right_for_dates_that_have_that_form_in_the_file` in `tests/unit/tools/test_written_dates.py`.
+
+### BB-969: One mistyped price made versions of all prices
+
+- Symptom: In a column with `12.75`, `3.50`, `3.25`, and `1.234.50`, the largest price was `12.75`, and `SUM` counted the last one as 1.234 without a word.
+  A column `Oz` with ounces and a column `Step` with `0.5`, `0.25`, and `0.125` were sorted as places in a list.
+- Root cause: One cell with two points was enough for a column of codes, and `Oz` and `Step` counted as names for places.
+- Fix: Without a name for versions or places, at least half of the cells with a point need two of them, or the cells rise from place to place.
+  `Oz` and `Step` are no such names anymore, and cells below 1 only count as places in a list that goes on step by step.
+  BB-1054 took all of this back, because later repairs of it did more damage.
+- Avoid: Don't let one cell decide about a column.
+- Locked by: `test_a_list_with_deeper_places_keeps_its_order` in `tests/unit/tools/test_dotted_numbers.py`.
+
+### BB-970: The newest version was compared as a text
+
+- Symptom: `HAVING MAX(version) >= '3.9'` left out the team with version 3.10, and `ORDER BY latest DESC` put 3.9 above it.
+  In 6,000 random questions about versions, 822 answers were wrong without a word.
+  `pos IN (1.10)` and `CASE pos WHEN 1.10` found the row of 1.1, and `CAST(version AS REAL)` made 3.1 of 3.10.
+- Root cause: The order by parts belongs to the column, and SQLite forgets it behind a function.
+  The check for numbers without quotes only knew the signs for comparing.
+- Fix: Hachi runs the question again with the order by parts behind each value that is sorted or compared.
+  If the answer is another one, the question is sent back with the place where that is missing.
+  At first, that only covered names and the results of `MAX` and `MIN` (see BB-981).
+  Numbers without quotes are also found in `IN` and `CASE`, and `CAST` as a number where the order matters.
+- Avoid: If a column has a rule of its own, try it behind functions, new names, and inner `SELECT`.
+  An independent calculation on random questions finds what examples miss.
+- Locked by: `test_the_order_of_versions_is_kept`, `test_other_questions_about_versions_are_answered`, `test_a_version_is_no_number`, and `test_a_place_in_a_list_needs_quotes` in `tests/unit/tools/test_order_of_codes.py`.
+
+### BB-971: A title above a table was taken for the names of the columns
+
+- Symptom: In a bank statement whose first lines name the account and the period, Hachi said that there is no column `Betrag`.
+  Below a title, or below `sep=;`, the line with the names counted as a row, and its numbers were texts.
+- Root cause: The first line that isn't empty always gave the names and the number of columns.
+  The separator was chosen by the width of that line, too, so a title without one made the whole file a single column.
+- Fix: `count_lines_above` in `_lines_above.py` looks for the first row that is wider than all rows above it, holds only names, and has values below it.
+  What is above it must be titles, comments, or labels with their values, or end with an empty line.
+  The answer shows the first of these lines, and all of them stay in the table `lines`.
+- Avoid: Don't take the first line of a file for its names without a look at the rows below.
+  Names that are narrower than their rows, and a heading over several columns, stay as they were.
+- Locked by: `tests/unit/tools/test_lines_above_the_names.py`.
+
+### BB-972: A break of 45 minutes was added to one of 0:45 as if both were hours
+
+- Symptom: In a time sheet with the breaks `45`, `0:45`, and `1:00`, the sum was 46.75, and the longest break was 45.
+  `7h 50min` beside `470`, and `0:45` beside `45 min`, were added up in the same way.
+  Haiku 5.5 told somebody that the longest break was 45 minutes, although there was one of an hour.
+- Root cause: `to_number` read each cell by itself, `0:45` in hours and `45` as it is.
+  The check for different units didn't know the times with a colon, because they have no unit.
+- Fix: `find_unlike_number` in `_mixed_times.py` compares the plain numbers of a column with its times.
+  If they are far too large for hours, the question is sent back, and `to_number(pause, 'h:mm', 'min')` says what both are.
+  With `'h:mm'` and `'m:ss'`, amounts such as `45 min` are converted, too.
+  Beside 7:30, 7.25 stays a decimal if one of these numbers can't be a time, such as 7.75, and `14.45` beside `16h00` is a time.
+- Avoid: A number without a unit has one in the head of the person who wrote it.
+  Compare its size with the cells around it before you add them up.
+- Locked by: `test_minutes_are_not_added_to_hours`, `test_the_question_says_what_the_numbers_are`, `test_minutes_with_their_unit_are_converted`, and `test_times_with_seconds_beside_minutes_are_converted` in `tests/unit/tools/test_minutes_beside_times.py`.
+
+### BB-973: Beside 500 g, the number 750 counted as 750 kg
+
+- Symptom: `SUM(to_number(weight, 'kg'))` over `500 g`, `750`, and `250 g` gave 750.75.
+- Root cause: A number without a unit was taken to be in the unit that the question asks for, and not in the one of its column.
+- Fix: `AmountReader.learn_plain` notes the unit that all other amounts of the column have, and the number is converted from it.
+- Avoid: If a value gets its meaning from its column, note that while the column is read.
+- Locked by: `test_a_number_without_a_unit_has_that_of_its_column` in `tests/unit/tools/test_minutes_beside_times.py`.
+
+### BB-974: The highest version of Python was 3.9 again
+
+- Symptom: In a column `python` with 3.9, 3.10, 3.8, 3.11.2, and 3.12, `MAX` gave 3.9.
+  In a bill of quantities, `OZ = '1.10'` also found 1.1, and a list from 0.1 to 1.10 below `Section` was sorted as numbers.
+- Root cause: The fix of BB-969 asked for two points in half of the cells, and took any cell below 1 as a sign of numbers.
+  Of 1,461 random columns of versions, 1,237 were taken for numbers or texts.
+  The tests of BB-969 looked for a remark in a text that never holds it, so they passed on the wrong code, too.
+- Fix: One cell with two points is enough again, unless the others look like prices or the name is a measure.
+  A 1.10 beside a 1.9 in a column that rises from place to place is a sign of a list, also below 1.
+  BB-1054 took this back, too, so without a third part the highest version is 3.9 again.
+- Avoid: Before you tighten a rule, count on random columns of both kinds how often it is right.
+  See each new test fail for the reason that its name gives.
+- Locked by: `test_a_list_with_deeper_places_keeps_its_order` in `tests/unit/tools/test_dotted_numbers.py`.
+
+### BB-975: Nobody was between 18-24, because the file has a longer dash
+
+- Symptom: `age = '18-24'` counted 0 without a word where the cells have `18–24`, and `age <> '18-24'` counted everybody.
+  The same happened with `2023-24` for `2023/24`, `Köln-Bonn` for `Köln - Bonn`, `2,5 mm` for `2.5 mm`, and `Team 1` for `Team #1`.
+  For `status NOT IN ('done', 'in progress')`, the advice was `status IN ('In Progress', 'in-progress')`, which asks for the opposite and leaves out `'done'`.
+- Root cause: The fix of BB-962 kept each sign that can have a meaning, also between two letters or two digits, where it only separates them.
+  It also looked for a text that is put together in the whole question, so one such text anywhere allowed `LOWER(status) = 'Open'`, which is never true.
+- Fix: All dashes are the same sign, and so are all separators between digits.
+  A hyphen only has a meaning at the beginning or the end.
+  In a list, the advice is what to write there, and for a second spelling it names `NOT IN` where the question has a negation.
+- Avoid: When you make a check quieter, run the questions that it refused rightly before, too.
+  Ask about the place in question, and not whether the question has such a thing somewhere.
+- Locked by: `test_a_text_without_its_hyphen_is_found`, `test_all_dashes_are_named`, `test_the_advice_keeps_the_rest_of_a_list`, `test_the_advice_for_a_second_spelling_fits_the_question`, and `test_lower_alone_never_gives_a_capital_letter` in `tests/unit/tools/test_signs_in_texts.py`.
+
+### BB-976: Nobody had paid as soon as a question had a second part
+
+- Symptom: `SELECT member, SUM(active) AS active FROM data WHERE fee >= (SELECT AVG(fee) FROM data) GROUP BY member` gave 0 for everybody, where the cells of `active` are `yes` and `no`.
+  The same happened with `WITH t AS (SELECT * FROM data)` in front, with `UPPER(paid) AS paid` in an inner `SELECT`, and with a new name such as `paid AS p`.
+- Root cause: The fix of BB-967 read from the wording which names are calculated.
+  It took the names of the outer `SELECT` for those of an inner one, and `UPPER(paid)` for a number.
+- Fix: The question runs a second time with a function around each place that needs a truth value, and that function sees which values are there.
+  Only a text is refused, and the advice names the texts that arrive there.
+- Avoid: What a name stands for in a question with several parts is for SQLite to say.
+  Look at the values in the place in question instead of reading the wording.
+- Locked by: `test_a_text_that_is_passed_on_is_no_truth_value`, `test_a_new_name_can_be_a_truth_value`, `test_the_advice_names_the_texts_that_are_there`, and `test_the_advice_asks_for_yes_if_there_are_only_other_texts` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-977: A search for ß found every SS
+
+- Symptom: `street LIKE '%ß%'` also found `MESSEL` and `KASSEL`, and `NOT LIKE '%ß%'` left them out.
+- Root cause: The fix of BB-963 takes a `ß` in a pattern for `ss` in a text that is all in capitals, also if the pattern has nothing else.
+- Fix: That only happens for a pattern with at least three letters in a row, as in `%straße%`.
+- Avoid: A pattern with a single letter asks about that letter, so try each rule about letters with one of them alone.
+- Locked by: `test_a_pattern_finds_sigma_and_sharp_s` in `tests/unit/tools/test_signs_in_texts.py`.
+
+### BB-978: No home team had won, because the winner is written in capitals
+
+- Symptom: `SELECT home, SUM(winner = home) FROM games GROUP BY home` gave 0 for each team, where `home` has `Bern` and `winner` has `BERN`.
+  `WHERE winner = home` and `winner IN (home, away)` also missed these rows without a word.
+- Root cause: The fix of BB-964 gave each column its own spelling, unless the question compares columns.
+  It recognized a join and `= d.home`, but not two names side by side.
+- Fix: A comparison of two columns of texts is recognized from their names.
+  The advice names both columns, because `LOWER` around one of them finds nothing.
+- Avoid: When a check gets an exception to its exception, list the ways to write it, and try the shortest one first.
+- Locked by: `test_two_columns_side_by_side_are_compared` in `tests/unit/tools/test_signs_in_texts.py`.
+
+### BB-979: There were two prices in $ and none in USD
+
+- Symptom: `COUNT(*) FILTER (WHERE unit_of(price) = '$')` beside the same count for `'USD'` gave 2 and 0, although both mean the same prices.
+- Root cause: The fix of BB-965 let a second name for a unit pass as soon as the question had the right one anywhere.
+- Fix: The second name only passes in the same list, in the same `CASE`, or in a condition that `OR` connects with the right one.
+- Avoid: An exception for two things that stand side by side has to check that they do.
+- Locked by: `test_two_counts_for_one_currency_are_a_mistake` and `test_a_second_name_of_a_currency_does_no_harm` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-980: Every shift began before eight, and four days had 31.15 hours
+
+- Symptom: For a time sheet with `7.30` and `15.15`, `WHERE beginn < '8:00'` gave every row, and `beginn = '7:30'` none.
+  `WITH t(b, e) AS (...) SELECT SUM(e - b)`, `ROUND(ende, 2) - ROUND(beginn, 2)`, `CASE ... THEN ende END`, and `time(beginn)` calculated with 15.15 hours, without a word.
+  With `7.30 Uhr`, `beginn = '7.30'` found nothing, and `to_number(ende) - to_number(beginn) > 7.40` was refused, although it was right.
+- Root cause: To decide whether the times matter, the check of BB-959 looked for calculations and comparisons in the text of the question.
+  Each way to write one that was missing from its list was a wrong answer.
+- Fix: `find_misread_clocks` runs the question a second time, on a copy that has 7.5 hours in place of `7.30`, and reads the times of the question in the way in which the cells beside them are written.
+  If both answers are the same, there is nothing to say.
+  Otherwise, the message names the form that the cells have, or the two ways to read them.
+  In 8,400 random questions about times, 1,634 answers were wrong without a word before, and 2 are now.
+- Avoid: Don't decide from the text of a question whether a doubt matters.
+  Answer it in both ways, and ask only if the answers differ.
+- Locked by: `test_each_way_to_calculate_with_times_is_found`, `test_a_time_in_another_form_is_compared`, `test_a_word_in_some_cells_counts_for_all`, `test_a_question_that_is_right_with_a_word_is_answered`, `test_the_letters_of_a_time_are_those_of_the_file`, `test_a_time_is_compared_with_the_planned_one`, `test_a_column_can_be_called_end`, `test_few_cells_can_be_enough`, and `test_prices_of_a_day_stay_prices` in `tests/unit/tools/test_pointed_clocks.py`.
+
+### BB-981: Behind CASE, version 3.9 was above 3.10
+
+- Symptom: `MAX(CASE WHEN team = 'red' THEN version END)`, `MAX(REPLACE(version, 'v', ''))`, and `(SELECT MAX(version) ...) > '3.9'` went by letters, without a word.
+  So did dates that a question puts together, as in `strftime('%d.%m', due) || '.' || strftime('%Y', due)`.
+  For `WITH t AS (SELECT ..., strftime('%d.%m.%Y', due) AS due ...)`, the advice was to sort by `date(due)`, which is empty for such a text, so the order was that of the file.
+  `ORDER BY MAX(version) OVER (PARTITION BY team)` was refused because of a mistake that only the question of the check had.
+  `strftime('%d.%m.%Y', d.due) AS d ... ORDER BY d.due` was refused, although it sorts by the column.
+- Root cause: The checks of BB-968 and BB-970 looked in the text of the question for the ways to lose an order that they knew.
+- Fix: `find_lost_orders` runs the question again with a function of its own at each place where SQLite sorts or compares.
+  The function sees the two texts that arrive there, and knows the order of versions and of written dates.
+  A place counts for versions only if each text there is a version of the file or a part of one, because a room can be 1.10, too.
+  SQLite's functions for dates are watched in the same way, so `date(due)` for a written date is found.
+  In 5,400 random questions with a version or a written date, 1,761 answers were wrong without a word before, and none is now.
+- Avoid: Look at the values where they are used instead of guessing from the text of a question where they come from.
+  Try the advice of a message with the question that caused it.
+- Locked by: `test_each_place_where_the_order_matters_is_found`, `test_other_texts_with_points_are_no_versions`, and `test_the_column_with_the_lost_order_is_named` in `tests/unit/tools/test_order_of_codes.py`, and `test_dates_that_are_put_together_are_not_sorted`, `test_the_advice_for_an_inner_select_is_right`, `test_the_column_itself_can_be_sorted_beside_a_written_date`, and `test_the_days_of_two_columns_can_be_sorted` in `tests/unit/tools/test_written_dates.py`.
+
+### BB-982: On a busy computer, an arrow key did nothing in a menu
+
+- Symptom: In the menus of the setup, an arrow key moved nothing if the program had to wait for the processor at the wrong moment.
+  With Ctrl and an arrow, the `1` inside the key's code chose the first row.
+- Root cause: An arrow key arrives as Escape and two more bytes, for which the menu waits 50 ms.
+  It looked at the clock before it looked at the terminal, so after a longer pause it took the bytes that were already there for other keys.
+- Fix: `_read_escape_tail` looks at the terminal at least once, also after its deadline.
+- Avoid: A deadline limits how long to wait for something, and doesn't say that nothing has arrived.
+  Look first, then give up.
+- Locked by: `test_a_key_that_is_there_is_read_after_a_wait` in `tests/unit/cli/test_menu_keys.py`.
+
+### BB-983: With Python 3.11, a mistyped column was a text
+
+- Symptom: With Python 3.11, `SUM("dalia")` was 0, `ORDER BY "amout"` sorted nothing, and `WHERE "custommer" = 'Ann'` found no row, all without a word.
+  With newer versions, the answer names the missing column.
+- Root cause: SQLite takes an unknown name in double quotes for a text.
+  Hachi switches that off, but Python can only do so from version 3.12 on.
+- Fix: With Python 3.11, `query_file` first lets SQLite explain the question with its names in backticks, which are never texts.
+- Avoid: If a line of code only runs from some version of Python on, find out what users of the older ones get.
+  Run the full suite with the oldest version, too.
+- Locked by: `test_a_mistyped_name_in_double_quotes_is_no_text`, `test_names_in_double_quotes_are_found`, and `test_a_value_that_is_taken_for_a_column_is_named` in `tests/unit/tools/test_file_query.py`.
+
+### BB-984: Beside 03/14/2026, a date with points got the wrong month
+
+- Symptom: In a column of American dates, `to_date` read `12.03.2026` as the third of December, without a word, so the fees of March were too low.
+  With `03/14/2026` and `25.03.2026` in one column, the message asked what `03/09/2026` is, although nothing was open.
+  The order that it proposed then counted for all dates of the column, also for the clear ones.
+- Root cause: Hachi learned one order for a whole column.
+  But people who write 03/14/2026 don't write 03.14.2026, so a date with slashes says little about one with points.
+- Fix: `DateFinder.find_order` counts the dates by the sign between their numbers.
+  The ones with the same sign tell what comes first, or else the others.
+  A date with points beside American ones is asked for, and the order in the question counts only for the dates that are open.
+- Avoid: Before the cells of a column decide about another one, ask whether they were written in the same way.
+- Locked by: `test_the_dates_with_the_same_sign_tell_what_comes_first`, `test_a_date_with_points_beside_american_ones_is_asked_for`, `test_a_date_with_points_in_the_question_is_asked_for_too`, and `test_a_wrong_order_is_still_refused_if_all_dates_are_clear` in `tests/unit/tools/test_dates_with_two_signs.py`.
+
+### BB-985: Three tests of the setup menu failed only in the full gate
+
+- Symptom: `test_read_key_decodes_single_keypresses` and `test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu` failed in the gate, and passed in the same suite without coverage.
+- Root cause: `select` refuses a file whose number is 1,024 or higher, and the menu takes that for a key that isn't there.
+  So many files were open because pytest keeps every warning until the end, and a warning about a database that nobody closed keeps the database.
+  Python only shows these warnings with coverage on, because `pytest-cov` asks for them.
+- Fix: `pytest_warning_recorded` in `tests/conftest.py` lets go of the object that a warning is about.
+- Avoid: If a test only fails in a long run, measure what grows during the run before you explain it.
+  Two explanations of this one were wrong, and a fix for the second one would have changed nothing.
+- Locked by: `test_a_warning_does_not_keep_a_database_open` in `tests/test_unclosed_databases.py`.
+
+### BB-986: The best sale of each region was an SQL error
+
+- Symptom: `SELECT t.region, t.seller FROM (SELECT *, ROW_NUMBER() OVER (...) AS rn FROM data) t WHERE t.rn = 1` gave `near "ee_truth": syntax error`, although SQLite runs it.
+  Of 4,480 ordinary questions about clean files, 194 failed like this.
+- Root cause: The check for texts such as `TRUE` (BB-976) puts a function around each name that is compared with 1.
+  It found `t.rn`, and `rn` in it once more, and wrote one function into the other.
+  An SQL error of a check reached the user as if it were one of the question.
+- Fix: `_find_uses` returns a name only once, with that of its table.
+  A check that SQLite can't run finds nothing, and Hachi logs a warning.
+- Avoid: A question that has run is never at fault for what a check makes of it.
+  Try a new check on many questions that are right, on files without any mistake.
+- Locked by: `tests/unit/tools/test_answers_despite_checks.py`.
+
+### BB-987: A shopping list lost its first rows, and 4,50 was split into two cells
+
+- Symptom: In a list without names, `flour,some,organic` below `milk,2` and `eggs,12` gave the names of the columns, and the rows above it didn't count.
+  A file with semicolons and prices such as `4,50` was divided at the commas, as soon as one or two rows were short.
+- Root cause: The fix of BB-971 took any row that is wider than all rows above it for the names, if numbers are below it.
+  It never looked whether the rows below are as wide, and one odd row is enough to pass.
+  With that, the comma also had a row of names, `Kaffee;4` and `50;bio`, and it fitted more rows than the semicolon.
+- Fix: `count_lines_above` asks that most rows below are wider than all rows above.
+  In `_find_separator`, a name that holds an earlier separator doesn't count.
+- Avoid: Before you leave out rows of a file, look for a sign in both parts, the one that goes and the one that stays.
+- Locked by: `test_one_wide_row_gives_no_names` and `test_an_empty_last_cell_counts_below_the_names` in `tests/unit/tools/test_lines_above_the_names.py`.
+
+### BB-988: The advice for a date in another form named the wrong date, or lost its time
+
+- Symptom: For the latest login in the form `%d.%m.%Y %H:%M`, the advice was to sort by `date(created_at)`, which gave the first login of that day.
+  With two dates in one question, it named the first one, also where the question sorted by the second.
+  For a comparison of `%m.%Y` with `'02.2026'`, it gave all rows, and `date(birthday)` led to `date(date(birthday))`.
+  Positions such as `01.02.0030` and versions beside a date counted as dates that the question writes, and `REPLACE(version, 'v', '') COLLATE parts` was refused.
+  A name such as `"Date (UTC)"`, or a minus sign behind `>=`, broke the check of BB-981 with an SQL error.
+- Root cause: The advice was one text for all forms, and nobody followed it on random questions.
+  Whether a text is a date was decided by its look alone, also for cells of the file.
+- Fix: The advice has the same parts as the form of the question, from the year on, such as `strftime('%Y-%m', created_at)`, and shows what that gives.
+  It names the date that the question uses at that place, or none if two can be meant.
+  Texts that are all cells of a column without dates aren't written by the question.
+- Avoid: Advice is an answer, too.
+  Follow it literally on random questions, and compare the result with an independent calculation.
+- Locked by: `tests/unit/tools/test_advice_for_written_dates.py`.
+
+### BB-989: A shift from 8.00 to 18.30 took 10.3 hours, if somebody began at 10.30
+
+- Symptom: `SELECT Bis - Von` for one day gave 10.3 without a word, and not 10.5, as soon as `10.30` was a time in the file.
+  Below `Von` and `Bis`, times such as `08.10` and `16.35` were added up as numbers, although the same cells below `Beginn` and `Ende` are asked about.
+  `HAVING MIN(to_number(Beginn, 'h:mm')) < '7.30 Uhr'` was true for everybody.
+- Root cause: In the second answer, each time is a number a few steps above its hours, so that Hachi knows it again.
+  18.5 less 8 is exactly as many steps above 10.5 as the time `10.30`.
+  `Von` and `Bis` needed minutes that are all at a quarter of an hour, also if an hour begins with a zero.
+- Fix: How far the number is above the hours grows with their square, so no sum and no difference of two times is a third one.
+  A zero in front is enough for `Von`, `Bis`, and names like them, and it counts for the other half of the span, too.
+  `MIN` and `MAX` of a number are numbers, and beside `'h:mm'`, the advice for `'7.30'` is 7.5.
+- Avoid: If you mark values with small differences, prove that calculating with two of them can't give a third.
+- Locked by: `tests/unit/tools/test_lengths_of_shifts.py`.
+
+### BB-990: Shares and prices below the name of a product were sorted as versions
+
+- Symptom: Below names such as `iOS`, `PHP`, or `node`, shares and prices were sorted as versions, so 38.5 was above 38.95 and `PHP BETWEEN 100 AND 101.5` missed 101.35.
+  Below `OZ` and `Step`, the places 1.1, 1.3, 1.9, 2.2, and 2.11 were sorted as numbers.
+- Root cause: The names of products counted like the word "version", whatever the cells were.
+  `OZ` and `Step` had been taken off the names of places, because they can also be ounces and the step of a number.
+- Fix: Under a name that can mean both, the cells decide.
+  They are versions if few different numbers stand in front of the point, and those behind it are at most 30 and don't begin with a zero.
+  They are places if they rise by their parts and fall as numbers.
+  BB-1054 took the range of versions back, so plain numbers below such a name are numbers.
+- Avoid: If a name can stand for two things, let it open the question, and let the cells answer it.
+- Locked by: `tests/unit/tools/test_columns_named_after_products.py`.
+
+### BB-991: Nobody lived at postal code 11455, because the file writes 114 55
+
+- Symptom: `postcode = '11455'`, `part = 'AB1234'`, and `country = 'Germany'` found nothing without a word, although the file has `114 55`, `AB-12-34`, and `Germany*`.
+  `LIKE '%Straße 1%'` missed a street in capitals with a capital sharp s.
+  `LOWER(first) || ' ' || LOWER(last) = 'Ann Lee'` found nobody, and no remark said why.
+- Root cause: Since BB-962, a sign between digits counts in codes with less than seven digits, so that `1-12` isn't `112`.
+  A star behind a name got a meaning, too, because one behind a letter is a grade.
+- Fix: With five digits, or four and a letter, a code without any space or hyphen is the same as one with some.
+  Stars and plus signs behind a word of three letters or more don't count.
+  A text beside several `LOWER(...)` has to be in small letters, unless a part of it can have capital ones.
+- Avoid: If you make a comparison stricter, count what it doesn't find anymore, and not only what it no longer mixes up.
+- Locked by: `tests/unit/tools/test_codes_without_separators.py`.
+
+### BB-992: The advice for IS NOT left out the rows without a city
+
+- Symptom: For `city IS NOT 'Paris'`, the advice was `city NOT IN ('Paris', 'paris')`, which drops each row without a city.
+  For `winner IN (home, away)`, it named `LOWER` for two of the three columns, and following it counted two games instead of three.
+- Root cause: `IS NOT` was treated like `<>`, although only one of them is true for an empty cell.
+  The advice took the first column with a second spelling, and the one before it.
+- Fix: The advice for `IS NOT` is `(city IS NOT 'Paris' AND city IS NOT 'paris')`.
+  Each column that has one of the split texts is named.
+- Avoid: Follow each new advice in a test, on a table with an empty cell and with three columns.
+- Locked by: `tests/unit/tools/test_advice_for_spellings.py`.
+
+### BB-993: An exchange rate for crowns or zloty was refused
+
+- Symptom: `SUM(to_number(price) * CASE WHEN price LIKE '%PLN' THEN 0.23 ELSE 1 END)` was refused, because the amounts have two currencies.
+  With `unit_of(price)` in place of `LIKE`, the same question was answered.
+- Root cause: The question was read in small letters.
+  There, `pln` is no currency, and `sek` are seconds.
+- Fix: The texts keep their letters, and one in small letters is also looked up in capitals.
+- Avoid: If letters have a meaning, as in units and codes, don't make them small for the convenience of a pattern.
+- Locked by: `tests/unit/tools/test_exchange_rates.py`.
+
+### BB-994: The 2 below weight couldn't be converted to grams, because a price was 2, too
+
+- Symptom: `SUM(to_number(weight, 'g'))` was refused as soon as a number without a unit was also in another column with units.
+- Root cause: What a plain number means was kept by its text, for all columns of the file together.
+- Fix: Only the columns that the question names count, and among them those with the same kind of unit.
+  If a number is still minutes in one and hours in the other, the question is refused with a reason.
+- Avoid: What a cell means depends on its column, so don't look it up by its text alone.
+- Locked by: `tests/unit/tools/test_plain_numbers_in_two_columns.py`.
+
+### BB-995: The share of the tasks that are done was 0 percent
+
+- Symptom: `SELECT (SELECT COUNT(*) FROM data WHERE done) * 100.0 / COUNT(*) FROM data` gave 0 without a word, if `done` has the texts TRUE and FALSE.
+  Without the outer question, Hachi says how to compare the text.
+- Root cause: The pattern for a bare condition knows what can follow on it, such as `GROUP BY`.
+  A closing bracket with a calculation or a `FROM` behind it was missing.
+- Fix: A bracket that closes right behind the name ends the condition, whatever follows.
+  The `AND` of a `BETWEEN` isn't the beginning of a condition anymore.
+- Avoid: Put each new pattern for a question also into an inner one, with a calculation behind it.
+- Locked by: `tests/unit/tools/test_truth_in_an_inner_question.py`.
+
+### BB-996: A shift that ends at 18.30 ended at 18.3
+
+- Symptom: `SELECT Beginn, Ende FROM data` shows 9 and 18.3 for the cells `9.00` and `18.30`, and nothing said that these can be times.
+- Root cause: The columns stay numbers since BB-959, because the same cells can be prices.
+  Their description was only "number".
+- Fix: The description of such a column names a time as it is in the file, and how to get hours.
+- Avoid: If Hachi can't tell what a value means, say so where the value is described, and not only when a question goes wrong.
+- Locked by: `test_the_description_says_that_these_can_be_times` in `tests/unit/tools/test_lengths_of_shifts.py`.
+
+### BB-997: The advice about spellings named a column that the question only had in quotes
+
+- Symptom: For `CASE WHEN winner = home THEN 'home' ELSE 'away' END`, the advice was to use `LOWER` for `away`, too.
+- Root cause: Whether a question has a column was looked up in its whole text, with the texts in quotes.
+- Fix: The texts in quotes are left out first.
+- Avoid: Look for names in the code of a question, not in its texts.
+- Locked by: `test_a_column_that_is_only_a_text_is_not_named` in `tests/unit/tools/test_advice_for_spellings.py`.
+
+### BB-998: Nobody could count the wins at home in a cup of three teams
+
+- Symptom: `CASE winner WHEN home THEN 'home' END` was refused with the reason that no text is true.
+  It took a column with at most three different texts.
+- Root cause: What stands behind `WHEN` was always read as a condition.
+  Behind a `CASE` with a value, it is another value.
+- Fix: The `WHEN` of such a `CASE` is left out before the search, and one inside another counts by itself.
+- Avoid: `CASE` has two forms, so test each rule about it with both of them.
+- Locked by: `tests/unit/tools/test_case_with_a_value.py`.
+
+### BB-999: The hours of all finished tasks were 0
+
+- Symptom: `SUM(hours * done)` and `SUM(CAST(done AS INTEGER))` gave 0 without a word, if `done` has the texts TRUE and FALSE.
+- Root cause: Hachi only looked at conditions and at `SUM(done)`.
+  SQLite counts a text without a number as 0 in each calculation.
+- Fix: A column with two or three such texts is found as a part of a calculation and in a `CAST`, also under a new name.
+- Avoid: If a text has no value as a condition, it has none as a number either, so look for both.
+- Locked by: `tests/unit/tools/test_texts_as_factors.py`.
+
+### BB-1000: The latest shift couldn't be asked for, because the breaks were in minutes
+
+- Symptom: `SELECT Worker, to_number(Start) AS h FROM data ORDER BY h` was refused with the advice to use `to_number(Start)`.
+  It took times such as `6:30am` or `2.5 h`, and another column with hours and minutes.
+- Root cause: The second answer comes from a copy with a number for each amount.
+  If a file has several units of a kind, these numbers count in the smallest one, and `to_number` gave them as they are.
+- Fix: In the copy, `to_number` returns the number of the cell that a number stands for.
+  If two cells such as `1 kg` and `1000 g` have the same size, the check finds nothing.
+- Avoid: Ask with the expression that Hachi itself recommends, for each column of all test files, after each change to a check.
+- Locked by: `tests/unit/tools/test_numbers_of_sizes.py`.
+
+### BB-1001: A time such as 08.30 was a text with a point, and strftime found nothing in it
+
+- Symptom: In a plan with `08.30` below `Beginn`, `strftime('%H', Beginn) = '08'` and `time(Ende) >= '15:00'` found no row, without a word.
+  `Beginn <= '08:30'` was refused up to three times, and the last advice had the rounded number 9.66666666666667, which misses 9:40.
+  `to_number(Hours, 'h:mm')` read a calculated 15.5 as 15:50, and 7.5 beside 8.25 as 7:50.
+- Root cause: BB-959 kept every time with a point as the file writes it, because `7.30` can also be a price.
+  That also covered the times that can be nothing else.
+  The copy that checks a question about times also had no exact length of a shift, so `Ende - Beginn = 8.5` found nothing in both answers.
+- Fix: A column gets a colon in the table if its cells have a word such as `Uhr`, or if they are like `08.10` in steps of five minutes, or if it is one half of a pair such as `Beginn` and `Ende` in which each hour has two digits.
+  Days such as `08.10` and `22.12` stay as they are.
+  A question that writes a point beside such a column gets the right form as advice.
+  For the other columns, a second copy with exact lengths checks the question too, and `strftime` gets a real time there.
+  `'h:mm'` only turns a number into a time if the number is in the file and can be a time.
+  Where a rounded number would miss the time, the advice is `to_number('9:40', 'h:mm')`.
+- Avoid: Don't treat what is certain like what is unclear, only because both look alike in some files.
+  Look at what a change takes away before you extend it.
+- Locked by: `tests/unit/tools/test_certain_times.py`, `test_a_certain_time_is_read`.
+
+### BB-1002: Rates in pesos were taken for versions of PHP
+
+- Symptom: In a column `PHP` with 55.12, 55.3, and 55.27, `MAX(PHP)` was 55.27, and `PHP > 55.2` was refused.
+  Shares in a column `iOS` and ounces in a column `Oz` were ordered in the same way.
+  Under a new name, `v = 3.10` found nothing, because it is the number 3.1.
+- Root cause: Numbers that are close to each other, with two digits behind the point, counted as versions if the column had the name of a product.
+  Rates are just as close to each other.
+- Fix: Each product had a range of versions that exist, until BB-1054 took that back.
+  The check for versions without quotes follows new names.
+  The check for times no longer reads a function in a name such as `"Lead time (days)"`.
+- Avoid: If a name can stand for two things, try the cells of both, also on short lists.
+- Locked by: `tests/unit/tools/test_versions_or_measures.py`, `test_a_name_with_a_function_in_it_is_a_name`.
+
+### BB-1003: A plain number had no unit because of a column nobody asked for
+
+- Symptom: In a table with `weight` in kilograms and `weight_gross` in grams, `SUM(to_number(weight_gross, 'g'))` was refused if a plain 15 was in both columns.
+  A sum of distances in kilometers beside a sum of climbs in meters was refused in the same way.
+- Root cause: The names of the columns were searched for as parts of the question, so `weight` was found in `weight_gross`.
+  If a question used two columns, nothing told which one a call of `to_number` reads.
+- Fix: A column counts as asked for only by its whole name.
+  Each unit in a question belongs to the columns that the question turns into that unit, unless a new name, a compound question, or another call leaves that open.
+- Avoid: Don't search for a name as a part of a text, and refuse only what the question really leaves open.
+- Locked by: `tests/unit/tools/test_units_of_the_asked_columns.py`.
+
+### BB-1004: An upper limit in quotes was no limit for a number
+
+- Symptom: `to_number(dauer, 'h:mm') BETWEEN 0.5 AND '1:00'` found every shift from half an hour on, and `IN (0.75, '1:30')` missed the one of an hour and a half.
+  On the other hand, `printf('%d', COUNT(*)) = '2'` and `SUBSTR(code, LENGTH(code)) = '1'` were refused, although both sides are texts.
+- Root cause: Only the first value behind `BETWEEN` and `IN` was looked at.
+  A bracket that closes another function counted as the one that closes `MIN` or `MAX`.
+- Fix: The second limit and each value of a list are looked at, too.
+  A closing bracket counts only if its opening one was found.
+- Avoid: In a pattern, tie an optional closing bracket to the opening one.
+- Locked by: `tests/unit/tools/test_numbers_beside_texts.py`.
+
+### BB-1005: A first and a last name in small letters were not found
+
+- Symptom: `LOWER(TRIM(first)) || ' ' || LOWER(TRIM(last)) = 'Ann Abel'` found nothing and said nothing.
+  The same was true with the name on the left side, and behind `WHEN` in a `CASE`.
+- Root cause: A pattern had to recognize that every part goes through `LOWER`.
+  It didn't know a function inside of another one, or the other order of the two sides.
+- Fix: The question also runs with the name in small letters, and with a name that is nowhere.
+  If the name of the question finds as little as the second one, and small letters find something, the answer says so.
+  If only a part goes through `LOWER`, the advice is `COLLATE NOCASE`.
+- Avoid: Whether a condition can be true is something to try, and not to read from its form.
+- Locked by: `test_names_that_are_put_together_in_small_letters` in `tests/unit/tools/test_codes_without_separators.py`.
+
+### BB-1006: A city in an inner question was not checked for other spellings
+
+- Symptom: `customer IN (SELECT customer FROM data WHERE city = 'berlin')` left out the customers from `Berlin` and said nothing.
+  Only the log had a line that the check failed.
+- Root cause: The bracket behind `IN` counted as a list of texts, also if a question was in it.
+  So the check put a second text beside the first one, which SQLite can't read.
+- Fix: A bracket that begins with `SELECT` is no list.
+- Avoid: A check that fails is a bug of its own, so a test of a check looks at the log, too.
+- Locked by: `tests/unit/tools/test_spellings_in_inner_questions.py`.
+
+### BB-1007: The advice about spellings was refused itself
+
+- Symptom: If a file had a city in eight spellings, the advice listed six of them, and the question with these six was refused again.
+- Root cause: The advice was cut to the same length as the list that shows what was found.
+- Fix: The advice has every spelling, and the list in front of it says how many more there are.
+- Avoid: Follow every advice literally in a test, also with more cases than it shows.
+- Locked by: `test_advice_has_every_spelling` in `tests/unit/tools/test_advice_for_spellings.py`.
+
+### BB-1008: A win at home was missing if the winner was in capital letters
+
+- Symptom: `SUM(CASE winner WHEN home THEN 1 ELSE 0 END)` left out the rows in which one column has another spelling than the other, and said nothing.
+  `CASE TRUE WHEN paid THEN 1 ELSE 0 END` was 0 in each row if `paid` has texts.
+- Root cause: BB-998 took `WHEN` in a `CASE` with a value for no condition, which let both questions through.
+  The check for spellings only knew `winner = home` as a comparison of two columns.
+- Fix: `CASE winner WHEN home` counts as a comparison of two columns.
+  Behind `CASE TRUE`, `CASE FALSE`, `CASE 1`, and `CASE 0`, `WHEN` has a condition.
+- Avoid: If a check stops refusing a question, look at which other checks have to see it now.
+- Locked by: `test_two_columns_in_a_case_can_have_other_spellings` and `test_a_condition_behind_when_is_no_text` in `tests/unit/tools/test_case_with_a_value.py`.
+
+### BB-1009: The advice was to use LOWER, which the question already did
+
+- Symptom: `GROUP BY LOWER(Von), Nach` was refused with the advice to use `LOWER(Von)`, so nobody could follow it.
+  The groups fell apart because of `Nach`.
+- Root cause: The message names the first column that has a text in two spellings, whether they matter or not.
+- Fix: A column that is only used in `LOWER` or `UPPER` is left out, unless the question compares two columns.
+- Avoid: Advice has to change the question, so test it on a question that already follows a part of it.
+- Locked by: `test_a_column_in_small_letters_is_not_blamed` in `tests/unit/tools/test_advice_for_spellings.py`.
+
+### BB-1010: A question with >= and a text left a failed check in the log
+
+- Symptom: For `departure >= '08.05'`, the log had the line that a check failed with a syntax error.
+  The answer was right.
+- Root cause: The check for other spellings looks for an equals sign in front of a text, and `>=` ends with one.
+- Fix: A text behind `>=` or `<=` is a limit, and no other spelling of it is looked for.
+- Avoid: When a pattern looks for a sign, think of the longer signs that contain it.
+- Locked by: `test_a_text_as_a_limit_has_no_other_spellings` in `tests/unit/tools/test_spellings.py`.
+
+### BB-1011: The advice for a CASE left out the column behind the second WHEN
+
+- Symptom: For `CASE winner WHEN home THEN 1 WHEN away THEN 100 END`, the advice was `LOWER` around `winner` and `home`.
+  With that, no win of the second team counted.
+- Root cause: The advice named the columns with a text in several spellings, and `away` had only one spelling of each.
+  But small letters on one side need small letters on the other side.
+- Fix: The advice names each column that the question compares with one of these, also behind `WHEN` and in `IN (home, away)`.
+- Avoid: Follow the advice on a question with three columns, not only with two.
+- Locked by: `test_advice_names_each_compared_column` in `tests/unit/tools/test_advice_for_spellings.py`.
+
+### BB-1012: A note named a text that is not in the file
+
+- Symptom: With the word unknown among versions, `ORDER BY to_number(version)` had the note that no number was found in `'\U0010ffff'`.
+- Root cause: A check runs the question on a copy in which another text stands for the word.
+  The functions note what they can't read, and they are the same ones for the question and for its copies.
+- Fix: What a check adds to these notes is taken out again.
+- Avoid: A check must leave no trace in the answer, so look at the whole answer in its tests, and not only at the rows.
+- Locked by: `test_a_note_names_only_what_the_file_has` in `tests/unit/tools/test_versions_or_measures.py`.
+
+### BB-1013: One run took 1.25 minutes, because its sum was in hours
+
+- Symptom: In a list of exercises with `25 min` and `1 h 15 min`, `SUM(to_number(Duration))` for each exercise gave 1.25 for the run and 53 for the squats.
+- Root cause: The check for sums over two units looks at each group alone, and here each one had a single unit.
+  Another check had refused such questions by accident, until BB-1000 repaired it.
+- Fix: The sums of all groups are compared, unless the question also reads the cells themselves, as with `unit_of(Duration)`.
+- Avoid: If a check is repaired, look at what it refused for the wrong reason, and at who refuses it now.
+- Locked by: `tests/unit/tools/test_groups_in_two_units.py`.
+
+### BB-1014: The advice for nine past ten was a quarter past ten
+
+- Symptom: For `"From" <= 10.09`, the tool said to write 10.15, which is this time in hours.
+  Then it took 10.15 for a time as well, and said to write 10.25.
+- Root cause: A number beside times counts as one of them if its last two digits can be minutes.
+  The hours in the advice can look like that too, for example 10.15, 11.05, and 9.45.
+- Fix: For such a time, the advice is `to_number('10:09', 'h:mm')`, which can't be read in two ways.
+- Avoid: Ask the question again with the advice in it, for every value that the advice can have.
+- Locked by: `tests/unit/tools/test_advice_for_times.py`.
+
+### BB-1015: The shift that began at 11.25 wasn't found
+
+- Symptom: `Von = 11.25` found the shift from 11.15 in a list of shifts, and not the one from 11.25.
+- Root cause: Beside a column of times, a number with .25 or .50 always counted as hours, so 11.25 was a quarter past eleven.
+- Fix: If the two meanings give different answers, the tool asks, and names the text for each of them.
+- Avoid: If a number can mean two things and the answers differ, don't choose one of them silently.
+- Locked by: `tests/unit/tools/test_a_quarter_or_a_time.py`.
+
+### BB-1016: The length of every shift was empty
+
+- Symptom: `julianday(replace(Bis, '.', ':')) - julianday(replace(Von, '.', ':'))` had no value in any row, and the answer didn't say why.
+- Root cause: 11.30 is the number 11.3 in the table, so the text became 11:3, which SQLite can't read.
+  The second answer, which is there to find such mistakes, had the hours in the text, so it was empty as well.
+- Fix: In the second answer, a time inside `replace` in a function for dates is the time with its colon.
+- Avoid: If two answers are compared, make sure that the second one can have a value.
+- Locked by: `tests/unit/tools/test_points_made_colons.py`.
+
+### BB-1017: The total of an invoice was refused
+
+- Symptom: `SUM(Qty * "Unit Price")` was refused with the reason that Unit has texts such as pcs, and there was nothing that the question could change.
+- Root cause: The pattern for a column's name also matched a word inside a longer name in quotes.
+- Fix: A name in quotes has to match as a whole, and a word between two quotes isn't the name of a column.
+- Avoid: Test a pattern for names with names that contain each other.
+- Locked by: `tests/unit/tools/test_names_in_longer_names.py`.
+
+### BB-1018: A share of the paid amount was refused
+
+- Symptom: `100.0 * paid.n / total.n` was refused with the reason that no text is true, and so was `paid * 2` for a new number with the name of a column.
+- Root cause: The check looked only for the name of a column of texts beside a sign.
+  A table, an alias, and a new number can have the same name.
+- Fix: The question runs once more with a function around these places, and the tool refuses only if a text arrives there.
+  Each look has a function of its own, because SQLite can't replace one while a question is open.
+- Avoid: Don't take a name for a column because the words fit.
+  Look at the values in that place.
+- Locked by: `tests/unit/tools/test_factors_with_the_name_of_texts.py`.
+
+### BB-1019: A share above 0.5 was taken for a version
+
+- Symptom: `AVG(version = '3.9') AS share` with `HAVING share > 0.5` was refused, and with the advised text `'0.5'` no group was found.
+- Root cause: The check for versions without quotes also took each name that is calculated from a version for a version.
+- Fix: For a new name, the question runs once more, and the tool refuses only if a text arrives beside the number.
+- Avoid: A name that is calculated from a column doesn't have its kind.
+- Locked by: `tests/unit/tools/test_numbers_calculated_from_codes.py`.
+
+### BB-1020: A question for names that differ only in capital letters was refused
+
+- Symptom: `LOWER(a) = LOWER(b) AND a <> b` was refused, and with the first advice, `LOWER` around both names everywhere, nothing was found.
+- Root cause: The check for two columns with other spellings didn't see that the question compares them in both ways.
+- Fix: If a question also compares two columns with `LOWER`, `UPPER`, or `COLLATE NOCASE`, the check leaves this pair out.
+- Avoid: Don't explain a difference to a question that asks for it.
+- Locked by: `tests/unit/tools/test_differences_in_letters.py`.
+
+### BB-1021: The oldest version of each group was n/a
+
+- Symptom: `ROW_NUMBER() OVER (PARTITION BY env ORDER BY version) AS rn` with `rn <= 1` gave the hosts without a version, and a version `LIKE '%n/a%'` was found or not from one state to the next.
+- Root cause: BB-1002 made n/a an empty cell among versions, and a later change put it below all of them as a text.
+  Checks for the questions that this changes looked at words such as `DESC`, and missed most ways to ask.
+- Fix: Both changes were taken back.
+  In a column named after versions, n/a and unknown are texts above all versions, as before, so the highest one can be such a word.
+  In a column such as `python`, n/a is an empty cell only beside plain numbers.
+- Avoid: Don't change what a cell is because some questions about it go wrong.
+- Locked by: `tests/unit/tools/test_versions_or_measures.py`.
+
+### BB-1022: One sum was in grams, and the one beside it in kilograms
+
+- Symptom: `SUM(CASE WHEN Kind = 'A' THEN to_number(Weight) END)` beside the same sum for B gave 750 and 7, for 750 g and 7 kg, and the difference of two such sums was -743.
+  The same happened with `FILTER`, `UNION ALL`, and an inner `SELECT` that only passes the column on.
+- Root cause: The check of BB-1013 compared the groups of each sum, but not one sum with the next.
+  It also took every other use of the column for one that shows the unit, even a plain `SELECT Kind, Weight` inside a `WITH`.
+- Fix: All sums over one column share their units, and a column that is only passed on shows nothing.
+  If the factors in a question fit the sizes of the units, such as `/ 1000` for the group in grams, it is answered.
+- Avoid: If two numbers stand in one answer, somebody compares them, so check them together.
+- Locked by: `tests/unit/tools/test_sums_side_by_side.py`.
+
+### BB-1023: Fourteen minutes past eight was shown as 8.14 hours
+
+- Symptom: `to_number(Beginn)` gave 8.14 for `08.14`, and `MIN(to_number(Start))` gave 7.45 for a quarter to eight in a column where `8:15` is 8.25.
+- Root cause: The check for times takes a time that is only shown for the same in both answers.
+  That is right for the cell itself, but `to_number` without a form gives a number that looks like hours.
+- Fix: If this number isn't the time in hours, showing it counts as a difference, too, and the question has to say which one it means.
+- Avoid: A value is harmless in an answer only if it looks as it does in the file.
+- Locked by: `tests/unit/tools/test_shown_times_with_a_point.py`.
+
+### BB-1024: A task without an effort had one
+
+- Symptom: In a column with `1:30`, `45 min`, and a dash, `Effort IS NULL` found nothing, and `COUNT(Effort)` counted the dash.
+- Root cause: Such a column became a text, so that a question has to say whether `1:30` begins with hours.
+  With that, its dash and n/a became texts, too, as in a column of names.
+- Fix: If only the hours are unclear, these cells are empty, as among other amounts.
+- Avoid: When a column gets another kind, go through everything that asks for its kind.
+- Locked by: `tests/unit/tools/test_gaps_among_times.py`.
+
+### BB-1025: A shift that begins at 11:30 wasn't among those until 11.30
+
+- Symptom: `Start <= '11.30'` left out 11:30 without a word, and `to_number(Start) < 8.25` found 8:15 in a column with `08.15`, although 8.25 was the number that the tool itself had named for a quarter past eight.
+- Root cause: The check for a point beside times looked only at columns whose point becomes a colon in the table, and not at those with a colon in the file.
+  A number such as 8.25 beside `08.15` always counted as 25 past eight.
+- Fix: Every column of times with a colon is checked if the question writes a point.
+  In a column with both signs, a text such as `'10.30'` is a time.
+  If 8.25 can be a time or hours, and the answers differ, the question has to say which.
+- Avoid: Put each number that the tool recommends into the question, and look at what it finds.
+- Locked by: `tests/unit/tools/test_a_point_beside_times.py`.
+
+### BB-1026: The advice for times with a point led back to where it began
+
+- Symptom: The description of a column with `08.14` said to use `to_number(Beginn)`, "which is 8.14", and the next question with it was refused.
+  In a column with `5.30` and `5:45`, the tool said to write `'5.45'` for `'5:45'`, and for that one to use something else.
+- Root cause: The description and the check each had their own idea of these columns.
+  No single text finds a time that is written in two ways.
+- Fix: For a column that seems to have times with a point, the description names `to_number(Beginn, 'h:mm')`.
+  If a column has both signs, the advice is to compare the hours.
+- Avoid: Take the first advice, put it into the question, and see that it is answered.
+- Locked by: `tests/unit/tools/test_a_point_beside_times.py`.
+
+### BB-1027: A wage of 12.50 was half past twelve
+
+- Symptom: `SUM(CASE WHEN Lohn < 12.41 THEN to_number(Ende) - to_number(Beginn) END)` was refused with the advice to write 12:41, in a table where a shift begins at `12.30 Uhr`.
+- Root cause: The check knows the hours that `to_number` gave by their value, and a wage of 12.50 is the same number as these hours.
+- Fix: The comparison also passes the name of the column, and one without times is never taken for one.
+- Avoid: A value doesn't tell where it comes from.
+- Locked by: `tests/unit/tools/test_wages_beside_times.py`.
+
+### BB-1028: The tool said to write 2 for 2 kg beside grams
+
+- Symptom: For `to_number(Qty, 'g') BETWEEN 100 AND '2 kg'`, the advice was to write 2 without quotes, which finds nothing.
+- Root cause: The advice took the number in the text and dropped its unit.
+- Fix: The number is converted to the unit that `to_number` gives, which is the one in the call, or the only one of the column.
+  If it is a long one, the advice converts it in the question, as in `to_number('300 g', 'lb')`.
+- Avoid: Put the number of an advice into the question, and compare the answer with the right one.
+- Locked by: `tests/unit/tools/test_units_in_quotes.py`.
+
+### BB-1029: The advice for ten past eight led to 16:00
+
+- Symptom: For `strftime('%H', Departs)`, the advice was to use `to_number(Departs, 'h:mm')`.
+  Put into the question as it stands, that gave the hours of a day in the year 4713 before Christ, such as 16:00 for `08.10`.
+- Root cause: To a date function, a number is a day.
+  The advice named the new value and not that the function around it has to go.
+- Fix: The advice says to leave the function out.
+  A check that refused every number of hours in a date function was taken back, because it also refused parts of a day such as `time(hours / 24.0 + 0.5)`, with advice that was wrong for minutes.
+- Avoid: Follow an advice literally in the question that it is for.
+- Locked by: `tests/unit/tools/test_hours_in_date_functions.py`.
+
+### BB-1041: An inch sign in a text switched checks off
+
+- Symptom: `WHERE vat > 0.15 AND item <> 'Monitor 27"'` answered with wrong rows, although `vat > 0.15` alone is refused with the right number.
+- Root cause: To see whether a column stands in a longer name such as `"Unit Price"`, BB-1017 counted the quotes behind it, and also the one in `'27"'`.
+- Fix: A quote in a text or in a comment doesn't count.
+- Avoid: Whatever counts signs in a question leaves out its texts first.
+- Locked by: `tests/unit/tools/test_inch_signs.py`.
+
+### BB-1042: The advice for a calculated weight was 1,000 times too high
+
+- Symptom: `WHERE to_number(Net) / 1000.0 > '1 kg'` over grams was refused with the advice to write 1000, which finds no rows.
+- Root cause: BB-1028 converts the text to the unit of the column.
+  It didn't see that the question converts the column itself.
+- Fix: The number is only converted if nothing is calculated beside `to_number`.
+- Avoid: The unit of a column says nothing about a number that was calculated from it.
+- Locked by: `tests/unit/tools/test_units_in_quotes.py`.
+
+### BB-1043: 7 kg and 500 g were added up as 507
+
+- Symptom: `SELECT Kind, SUM(to_number(Weight)) AS weight FROM data GROUP BY Kind` answered with 1500 for one kind in grams and 7 for another one in kilograms.
+  `SUM(DISTINCT to_number(Weight))` gave 1507.
+- Root cause: BB-1000 made the second answer count `to_number(Weight)` as it is written.
+  That was meant for a column of hours beside another one with minutes, and it also hid several units in one column.
+  The other check for sums reads the question, and doesn't see each way to write one.
+- Fix: For a column with more than one unit, the second answer has the sizes again.
+  A sum over cells that happen to have one unit is then converted, too.
+- Avoid: A change for one kind of column has to leave the other kinds as they were.
+- Locked by: `tests/unit/tools/test_mixed_units_stay_sizes.py`, `tests/unit/tools/test_groups_in_two_units.py`, and `tests/unit/tools/test_sums_side_by_side.py`.
+
+### BB-1044: 7.20 counted as 7.2 hours beside 8:10
+
+- Symptom: In a column `Von` with 8:10, 7.20, and 9:05, `SUM(to_number(Bis) - to_number(Von))` was off by a few minutes for each row with a point.
+- Root cause: BB-964 stopped changing such cells, because a point alone doesn't tell that something is a time.
+  Beside cells with a colon, it does.
+- Fix: If a column named like a time has both signs, the point becomes a colon in the table, also in the other columns named like it.
+  This was so before BB-964.
+- Avoid: When a rule is made narrower, keep the cases that it had right for another reason.
+- Locked by: `tests/unit/tools/test_mixed_signs_in_times.py`.
+
+### BB-1045: A day joined with 8.15 gave empty cells
+
+- Symptom: `SELECT datetime(Day || ' ' || Start) FROM data` gave a row without a value for each day, if `Start` has times such as 8.15 or 08.12.
+- Root cause: The check for cells that SQLite can't read had advice only for dates and for times with a colon, and said nothing without advice.
+- Fix: It also knows the columns whose numbers seem to be times, and names the calculation that gives a day with its time.
+- Avoid: A check that finds something and has no advice for it still has to say what it found.
+- Locked by: `test_a_day_with_a_pointed_time_is_no_silent_gap`.
+
+### BB-1046: LIONS wasn't the home team beside an UPPER
+
+- Symptom: `CASE winner WHEN home THEN 'home' ELSE 'away' END` counted LIONS as away, if the question also has `UPPER(winner) = UPPER(home)`.
+- Root cause: BB-1020 took such a comparison for a sign that the question knows about the letters, also in its other parts.
+- Fix: That only holds for other comparisons of the same two columns, such as `winner <> home`, and not for `CASE` with a value.
+- Avoid: What one part of a question says about a column needn't hold for the next one.
+- Locked by: `test_a_case_with_a_value_still_compares_the_letters`.
+
+### BB-1047: A wage of 11.30 became 11.5 under a new name
+
+- Symptom: With `Lohn AS rate`, `rate > 11.30` was refused with the advice to write 11.5, which leaves out a wage of 11.50.
+  It took a time of 11:30 in another column, whose hours are the same number.
+- Root cause: The check for numbers beside hours knows the columns without times by their names, and `rate` isn't one.
+- Fix: A new name counts as one of them if no column of times is in it.
+- Avoid: What a check knows about a column has to hold for its new names, too.
+- Locked by: `test_a_wage_under_a_new_name_is_no_time`.
+
+### BB-1048: to_number(Start, 'h:mm') was refused beside a column of wages
+
+- Symptom: In a column with 5.45 and 9:30, `SELECT to_number(Start, 'h:mm') FROM data` was refused with the advice to use `to_number(Start)`, if the file also has a column of plain numbers.
+- Root cause: The second answer comes from a copy with a number for each amount, and there `to_number(..., 'h:mm')` read 9.5 hours as ten to ten.
+- Fix: With the form of a time, it reads the cell that the number stands for, if that cell has a colon.
+  Without this condition, a wage of 11,50 was read for the time 11:30.
+- Avoid: In a copy with other values, each function has to know which value it gets.
+- Locked by: `test_the_form_of_a_time_can_be_named` and `test_a_wage_with_the_number_of_a_time_is_no_time`.
+
+### BB-1049: Advice about versions put a dash above each version
+
+- Symptom: With a dash among the versions, `GROUP BY team HAVING MAX(version) < 'v1.2.0'` was refused, and with the advice `COLLATE parts`, teams with a dash were missing.
+- Root cause: The check counted each pair in another order than that of the letters as a lost order, also a version beside a dash.
+- Fix: Only two texts with numbers can lose their order.
+- Avoid: Follow each piece of advice with cells that have no value.
+- Locked by: `test_a_dash_among_versions_is_no_lost_order` and `test_versions_beside_a_dash_still_lose_their_order`.
+
+### BB-1050: A price from 12.50 to 18.20 was read as a time
+
+- Symptom: In a file with `Start time`, `End time`, `Start price`, and `End price`, the end price 18.20 counted as 18.333.
+  `End km`, `Lead time`, `Price from`, and `Stop` changed in the same way.
+- Root cause: BB-1044 took numbers with a point for times if the name of their column has a word such as start, end, or from.
+- Fix: The name must have no other words than those for a time.
+- Avoid: One known word in a name says nothing about the other words.
+- Locked by: `tests/unit/tools/test_prices_beside_times.py`.
+
+### BB-1051: The team that began at 10:30 had begun before 9:00
+
+- Symptom: With `8:15 AM` below `Start` and `45 min` below `Break`, `HAVING MIN(Start) < '09:00'` gave the wrong team, and `WHERE Start < '09:00'` was refused with advice that led nowhere.
+- Root cause: BB-972 gave each time with a colon the unit hour, so that `0:45` can be added to `45 min`.
+  It did so in the whole file, and also for times of day.
+- Fix: A time with a colon has that unit only in a column that also has another unit of time, or if the question asks for no column with times of day.
+- Avoid: What a cell means in one column says nothing about the same cell in another one.
+- Locked by: `tests/unit/tools/test_times_beside_lengths.py`.
+
+### BB-1052: 1.25 h counted as 1 hour and 25 minutes
+
+- Symptom: `to_number(Dauer, 'h:mm')` gave 1.4167 for `1.25 h` beside `0.75 h`, or beside `0.5 h` and `80 min`.
+- Root cause: BB-972 made `to_number` read amounts with a unit in the form of a time.
+  Before, it found no number in them, and said so.
+- Fix: If one cell of the column can't be a time, such as `0.75 h` and `0.5 h`, its hours are decimal.
+  Beside `45 min`, and if no cell tells, it finds no number again.
+- Avoid: If nothing tells what a cell means, say that instead of choosing.
+- Locked by: `test_decimal_hours_are_no_minutes` and `test_hours_that_can_be_both_are_named` in `tests/unit/tools/test_times_beside_lengths.py`.
+
+### BB-1053: Advice about dates and times led to the next refusal
+
+- Symptom: For `to_number(Break, 'h:mm', 'min') > '0:45'`, there was no advice and no row.
+  A question that grouped by `strftime('%w', Datum)` was told to leave out `strftime`, which had nothing to do with the times.
+  For a day and a time in one text, the advice named the column that was right already.
+- Root cause: The advice looked for the first column of a kind in the question, and not for the one that the check had found.
+  The pattern for the form of a time didn't know its third argument.
+- Fix: The advice names the column that the check found, and mentions a function only if that reads a column of times.
+- Avoid: Follow each piece of advice literally in the test.
+- Locked by: `tests/unit/tools/test_advice_about_times.py`.
+
+### BB-1054: Addresses and seconds were taken for versions, and versions for thousands
+
+- Symptom: In a column of addresses such as `192.168.178.9`, the highest one was wrong, because each was read as thousands.
+  Seconds below `python` and `node` were sorted as versions, `Firmware MB` too, and `n/a` below `python` was an empty cell.
+- Root cause: BB-969, BB-974, BB-990, BB-1002, and BB-1021 changed one after the other how a column of versions is recognized.
+  Each one repaired the damage of the one before it, and each did new damage.
+- Fix: All of these changes to the recognition were taken back.
+  Below a name such as `python`, 3.9 and 3.10 are numbers again if no cell has three parts, so the highest one is 3.9.
+  That was so before, too.
+- Avoid: If the third repair of a guess does damage again, take the guess back.
+- Locked by: `test_the_name_of_a_product_changes_no_cell` in `tests/unit/tools/test_versions_or_measures.py`.
+
+### BB-1055: One number in two columns switched the second answer off
+
+- Symptom: `SELECT Team, SUM(to_number(Planned)) AS planned, SUM(to_number(Actual)) FROM data GROUP BY Team` gave 3.5 hours for one team and 75 minutes for the other one, without a word.
+- Root cause: BB-1000 made the second answer give `to_number` the number of the cell, and gave up if a number stood in two columns, such as 50.
+  Beside a column with several units, it also compared the numbers of the cells with sizes.
+- Fix: If a number has two meanings, the check tries both, and finds nothing only if the answer stays the same with one of them.
+  `to_number` gives the number of the cell only if the question uses no column with several units without a function.
+- Avoid: A check that gives up has to be as rare as a check that is wrong, so count how often it does.
+- Locked by: `tests/unit/tools/test_one_number_in_two_columns.py`.
+
+### BB-1056: An inch sign in the name of a column switched checks off
+
+- Symptom: `WHERE VAT > 0.15 AND [Size (")] > 20` answered, although 20% is 20 here and not 0.2.
+- Root cause: BB-1041 left out the quotes in texts and comments, but not the one in a name in square brackets or backticks.
+- Fix: A quote in such a name doesn't count.
+- Avoid: SQLite has four ways to quote, so a pattern for quotes needs each of them.
+- Locked by: `test_an_inch_sign_in_a_name_leaves_the_checks_on` in `tests/unit/tools/test_inch_signs.py`.
+
+### BB-1057: The euros of one shop were missing in a sum
+
+- Symptom: `(unit_of(price) = '€' AND shop = 'A') OR (unit_of(price) = 'EUR' AND shop = 'B')` left out shop B without a word.
+- Root cause: BB-965 and BB-979 accept a second name of a unit beside the first one if both are in conditions side by side.
+  Here, each of them has a condition of its own.
+- Fix: The question runs once more with the right name in both places, and the second name is only accepted if the answer is the same.
+- Avoid: Don't read from the wording what a second run can tell.
+- Locked by: `test_a_second_name_with_its_own_condition_loses_rows` in `tests/unit/tools/test_units_in_questions.py`.
+
+### BB-1058: Nobody had paid, and the advice was to count those who had not
+
+- Symptom: In a column `paid` with only `No`, `COUNT(*) FILTER (WHERE paid)` was 0, which is right.
+  Then it was refused with the advice `paid = 'No'`.
+- Root cause: BB-996 checks each condition for texts, and the advice names the first text if there is no word for yes.
+- Fix: If a column has only words for no, a condition takes them for false, as the question means it.
+  A comparison such as `paid = 0` is still refused.
+- Avoid: Before a check refuses a question, look at whether its answer is wrong.
+- Locked by: `test_a_column_with_only_no_is_false` in `tests/unit/tools/test_other_meanings.py`.
+
+### BB-1059: The advice for the highest version put a dash above 3.10
+
+- Symptom: With a dash and 3.9 for one team, `HAVING MAX(version) < '3.10'` found that team.
+  Then it was refused, and with the advice `COLLATE parts` it found none.
+- Root cause: The check writes the right order behind `version` and compares the answers.
+  In SQLite, an order inside of `MAX(...)` also counts outside of it, so the comparison with 3.10 changed as well.
+- Fix: The check keeps the order of a comparison around the place that it tests.
+- Avoid: After you change one place of a question, look at whether another one changes with it.
+- Locked by: `test_a_dash_is_compared_as_before_beside_the_highest_version` in `tests/unit/tools/test_order_of_codes.py`.
+
+### BB-1060: An edited message came back after a change of the settings
+
+- Symptom: After a new provider or permission tier was saved, editing an earlier message sent the old one to the model too, together with everything before it a second time.
+  A message that the model had declined also came back, so the model declined the edited one as well.
+- Root cause: The new agent carries on in the same saved conversation, and an edit builds the history from what the agent had resumed and from the saved messages.
+  Both held the same messages.
+  The rebuild also skipped the step that leaves out declined messages.
+- Fix: What the agent resumed counts only if it came from another saved conversation, and the rebuild prepares the messages as a resume does.
+- Avoid: When you join two sources of a history, check whether one already contains the other.
+- Locked by: `test_an_edited_message_is_gone_also_after_a_change` in `tests/integration/test_provider_change.py` and `test_an_edited_message_does_not_bring_a_declined_one_back` in `tests/integration/test_declined_answers.py`.
+
+### BB-1061: The reason of a provider behind a router was lost
+
+- Symptom: OpenRouter answered with the status 400, and the chat, `gateway.log`, and `hachi run` said only "Provider returned error".
+  When another model answered instead, the log named no reason at all.
+- Root cause: Hachi read only `error.message`.
+  A router puts the name of the provider and what it said into `error.metadata`.
+  The step to the next model logged only the type of the exception.
+- Fix: `read_error` in `core/llm/_provider_reply.py` adds both to the message, with secrets removed, and each refused request is logged with its status and reason.
+  The fix comes from pull request #820.
+- Avoid: Before you show or log an error of a provider, look at what else its body says, and remove secrets before you cut a text.
+- Locked by: `test_the_chat_and_the_log_name_the_cause_behind_a_router` and `test_the_log_says_why_a_provider_failed_when_another_one_answers` in `tests/integration/test_calls_between_providers.py`.
+
+### BB-1062: Claude refused the tool calls of another provider
+
+- Symptom: After Gemini or another provider had called a tool and then failed, the step to a Claude model failed too, with the status 400.
+- Root cause: The request to Claude had the tool call as the first provider wrote it.
+  Claude refuses a field that it doesn't know, such as `extra_content`, and an ID with characters such as `.` or `:`.
+- Fix: `to_claude_tool_calls` leaves out the field and writes `_` for these characters, in the call and in its result.
+  The history keeps the original for the first provider.
+  The idea comes from pull request #856.
+- Avoid: What one provider wrote goes to another one only in a form that both accept.
+- Locked by: `test_claude_accepts_the_tool_calls_of_another_provider` in `tests/integration/test_calls_between_providers.py`.
+
+### BB-1063: The cost of a stopped call was lost when its session closed at that moment
+
+- Symptom: After a stop while a sub-agent waited for its model, the session and the day sometimes lacked the cost of that call.
+  It happened once in CI, and never in 60 runs on a faster computer.
+- Root cause: A session that ends closes its connections.
+  When that came between the look for a Stop and the read, the read failed with "Bad file descriptor".
+  That counted as a network error, and a request without an answer costs nothing then.
+- Fix: `StoppableStream.read` looks for a Stop again after a read that failed.
+- Avoid: When something can be closed by another thread, ask why it was closed before you report its error.
+- Locked by: `test_a_connection_that_closes_after_a_stop_does_not_hide_it` in `tests/unit/core/llm/test_stoppable_connections.py`.
+
+### BB-1064: A question found FEB.csv only on some file systems
+
+- Symptom: On Linux, a question about `"FEB.csv"` said that there is no such table, although `feb.csv` was in the folder.
+  `FEB` found it, and macOS found both.
+- Root cause: Only the name without its ending was compared without regard to case.
+  For the whole name, the file system decided.
+- Fix: `_Files._guess_paths` compares the whole name in the same way, and before the name without its ending.
+- Avoid: macOS and Windows ignore the case of a file name, and Linux doesn't.
+  Compare names in the code if the answer must not depend on that.
+- Locked by: `test_another_file_is_found_by_its_name` in `tests/unit/tools/test_questions_about_several_files.py`, on Linux.
+
+### BB-1065: With an older SQLite, 17:35 wasn't equal to its own number
+
+- Symptom: On Linux, `WHERE ende = to_number('17:35', 'h:mm')` was refused with the advice to use `to_number(ende)`.
+- Root cause: The column holds texts, so SQLite turns the number into a text before it compares.
+  SQLite 3.46 writes 15 digits (17.5833333333333), and 3.53 writes 17.
+  The 15 digits weren't equal to the number of the cell.
+- Fix: `AmountReader.compare` looks at 15 digits of a number with a long fraction, such as 17.58333.
+  Other numbers stay exact, so that two long IDs that differ in their last digit don't count as one.
+- Avoid: Python uses the SQLite of the system on Linux.
+  Don't rely on how one version writes a number.
+- Locked by: `test_a_time_equals_its_number_with_the_digits_of_each_sqlite` and `test_long_numbers_that_differ_at_their_end_stay_apart` in `tests/unit/tools/test_certain_times.py`.
+
+### BB-1130: A signal in the moment in which Hachi began to end skipped the end
+
+- Symptom: `test_a_terminal_that_closes_ends_the_session[lines-0]` failed once in CI, because the conversation had no digest.
+- Root cause: A terminal that closes gives a chat the end of its input, and then a signal.
+  If the chat noticed the end of the input first, it called `ignore_repeats` and then saved the session.
+  A signal that came before `ignore_repeats` was through still raised `KeyboardInterrupt`, which skipped the saving.
+- Fix: `_interrupt` raises nothing when the signal comes while `ignore_repeats` runs, because Hachi is ending already.
+- Avoid: In a `finally` block, the first step can be interrupted too, so test a signal at exactly that moment.
+- Locked by: `test_a_signal_that_comes_as_the_end_begins_does_not_cut_it_short` in `tests/integration/test_stop_signals.py`.
+
+### BB-1131: Two stop signals at once could leave a service running for a minute
+
+- Symptom: `hachi serve` didn't end within 30 seconds after Ctrl+C and SIGTERM half a millisecond apart, in three CI runs on Linux.
+- Root cause: Linux wakes the main thread for the first signal, and another thread for the second one.
+  If the other thread runs first, it takes both signals, and the main thread goes on sleeping.
+  Python raises `KeyboardInterrupt` only in the main thread, whose `time.sleep` lasted 60 seconds.
+- Fix: `_wait_until_interrupted` sleeps for one second at a time.
+- Avoid: Don't rely on a signal to interrupt a long sleep or wait, because another thread can get it.
+- Locked by: `test_signals_that_another_thread_gets_end_the_wait_soon` in `tests/integration/test_stop_signals.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import tempfile
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -50,6 +51,11 @@ os.environ.setdefault("HACHI_GATEWAY_ALLOW_UNAUTHENTICATED", "1")
 # the default so a developer who exported it does not change which store the suite
 # exercises; a test that wants the .env backend sets it with monkeypatch.setenv.
 os.environ["HACHI_SECRET_STORE"] = ""
+
+# Test hermeticity: Rich reads COLUMNS when a module creates its console, and then ignores
+# the width that a test sets. The parallel workers in CI start with COLUMNS=80.
+for _name in ("COLUMNS", "LINES"):
+    os.environ.pop(_name, None)
 
 
 class _MemoryKeyring(KeyringBackend):
@@ -109,6 +115,15 @@ _HACHI_HOME_WINDOWS_ENV_DIRS: tuple[tuple[str, str | None], ...] = (
     ("WIN_PD_OVERRIDE_APPDATA", os.path.join("AppData", "Roaming")),
     ("WIN_PD_OVERRIDE_LOCAL_APPDATA", os.path.join("AppData", "Local")),
 )
+
+
+def pytest_warning_recorded(warning_message: warnings.WarningMessage) -> None:
+    """Let go of the object that a warning is about (BB-985).
+
+    pytest keeps every warning until the end. One about a database that nobody closed would keep
+    that database too, so its files would stay open during all later tests.
+    """
+    warning_message.source = None
 
 
 def _hachi_home_env_pairs(home: str) -> list[tuple[str, str]]:
@@ -187,15 +202,17 @@ def anthropic_test_key(monkeypatch) -> str:
 
 @pytest.fixture(autouse=True)
 def _reset_process_shared_services() -> None:  # type: ignore[return]
-    """Clear the ProcessSharedServices singleton cache before each test.
+    """Clear the shared services and the active gateway of an earlier test before each test.
 
     Runs before the test body (setup phase). Each test that boots a runtime shuts
     it down in its own teardown (runtime.shutdown() + server.stop()).
     """
     try:
+        from hachi.cli.gateway_runtime import set_active_runtime
         from hachi.gateway.shared_services import ProcessSharedServices
 
         ProcessSharedServices.clear()
+        set_active_runtime(None)  # A gateway that is still open would carry on this test's tasks.
     except ImportError:
         # Package not yet importable (e.g. missing dependency in partial CI env).
         pass

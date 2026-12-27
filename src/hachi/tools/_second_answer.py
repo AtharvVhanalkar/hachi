@@ -12,22 +12,21 @@ question is answered, because a needless refusal leads a model to a worse questi
 from __future__ import annotations
 
 import re
-import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
-from itertools import zip_longest
+from itertools import product, zip_longest
 from typing import TYPE_CHECKING
 
 from hachi.tools._amount_conditions import asks_for_words, write_pattern
-from hachi.tools._amounts import is_amount
 from hachi.tools._column_uses import find_meanings, find_uses
 from hachi.tools._file_table import choose_kind, quote, show_name
 from hachi.tools._parts_of_amounts import read_whole
 from hachi.tools._quoted_texts import read_quoted_texts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    import sqlite3
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from hachi.tools._amounts import AmountReader, Value
     from hachi.tools._column_uses import Meanings, Uses
@@ -48,9 +47,11 @@ COMPARES_ALL = re.compile(
     r"\b(?:natural|using|distinct|union|except|intersect)\b|\(\s*select\s+(?:\w+\s*\.\s*)?\*",
     re.IGNORECASE,
 )
+_ASKS_FOR_A_SIZE = re.compile(r"(?:<|(?<!<)>|[<>]=)\s*$")
 IS_RANDOM = re.compile(r"\brandom(?:blob)?\s*\(", re.IGNORECASE)
 _NAMES_A_UNIT = re.compile(r"\bunit_of\s*\(|\bto_number\s*\([^()]*,\s*'[^.,']", re.IGNORECASE)
 _MOST_COLUMNS_NAMED = 3
+_CALL = re.compile(r"\bto_number\s*\([^()]*\)", re.IGNORECASE)
 _READ = "read_amount"  # Written as digits, the number for 0:20 wouldn't be exactly the same.
 
 
@@ -84,10 +85,15 @@ def find_lost_values(
         return ""
     copy_the_rest(db, other, finding)
     other.create_function(_READ, 1, partial(_find_number, amounts=finding.amounts))
+    if not _compares_sizes(finding):  # Otherwise, the copy needs the size of each amount.
+        other.create_function("to_number", 1, copy.to_number)
+    other.create_function("to_number", 2, copy.convert)
     limit()
     # Without an order by the amounts, rows that tie can change places, also at the limit.
     whole = finding.sql if uses.is_sorted_by_them else finding.sql[: uses.limit]
-    for asked in dict.fromkeys((finding.sql, whole)):
+    for asked, copy.choose in product(dict.fromkeys((finding.sql, whole)), (min, max)):
+        if copy.choose is max and not copy.is_unclear:
+            continue
         rows = db.execute(asked)
         others = other.execute(_write_numbers(asked, meanings, finding.amounts))
         shown = map(copy.show, rows), map(copy.show, others)
@@ -149,13 +155,15 @@ def _find_number_columns(finding: Finding) -> list[Column]:
     amounts = [
         column
         for column in amounts
-        if column.is_amount or column.has_words or column.writing.mixes_clocks
+        if column.is_amount or column.has_words or column.has_unlike_amounts
     ]
     if _NAMES_A_UNIT.search(finding.sql):
         amounts = [
             column
             for column in amounts
-            if not (column.writing.known_units or column.writing.has_full_clocks)
+            if not (
+                column.writing.known_units or column.writing.has_times or column.has_pointed_clocks
+            )
         ]
     if "to_number" in finding.sql.lower():  # It gives minutes for 90 min, and hours for 2 h.
         amounts = [
@@ -171,6 +179,17 @@ def _find_number_columns(finding: Finding) -> list[Column]:
         if (is_open or column.name.lower() in uses.read)
         and column.name.lower() not in uses.as_texts
     ]
+
+
+def _compares_sizes(finding: Finding) -> bool:
+    """Return whether a column with several units, such as h and min, is used without a function."""
+    code = _CALL.sub("", finding.sql)
+    return any(
+        len(column.writing.known_units) > 1
+        and re.search(write_pattern(column.name), code, re.IGNORECASE)
+        for table in finding.used_tables
+        for column in table.columns
+    )
 
 
 def _find_texts_with_numbers(finding: Finding, uses: Uses) -> list[Column]:
@@ -201,9 +220,9 @@ def _write_numbers(sql: str, meanings: Meanings, amounts: AmountReader) -> str:
 def _find_limit(each: QuotedText, amounts: AmountReader) -> str:
     """Return the number for a text in quotes beside a column of amounts, or an empty text."""
     inside = each.text
-    if not inside and each.before in ("<", ">", "="):
+    if not inside and _ASKS_FOR_A_SIZE.search(each.found.string, 0, each.found.start()):
         return "-9e999"
-    is_number = is_amount(inside) and not isinstance(_find_number(inside, amounts), str)
+    is_number = bool(inside) and not isinstance(_find_number(inside, amounts), str)
     return f"{_READ}({each.found[0]})" if is_number else ""
 
 
@@ -226,23 +245,60 @@ class _Copy:
         keeps_words: Whether their words, such as TBD, are in the copy. Otherwise, they are
             missing there.
         words: The words that were found.
+        cells: A cell for each number in the copy. The number for ``2 kg`` is in milligrams there
+            if another column has grams.
+        other_cells: The other cells for the same number, such as ``2000 g``.
+        sizes: The numbers from columns with several units, where 2 for ``2 kg`` misleads.
+        is_unclear: Whether the question asked for the number of a cell that has two.
+        choose: Which of the two it gets, the smaller or the larger one. If the answer is the same
+            as in the files with one of them, nothing is lost.
     """
 
     numbers: Sequence[Column]
     amounts: AmountReader
     keeps_words: bool
     words: set[str] = field(default_factory=set)
+    cells: dict[Value, str] = field(default_factory=dict)
+    other_cells: dict[Value, set[str]] = field(default_factory=dict)
+    sizes: set[Value] = field(default_factory=set)
+    is_unclear: bool = False
+    choose: Callable[[Iterable[float]], float] = min
+
+    def to_number(self, value: Value) -> Value:
+        """Return what ``to_number`` gives for the cell that a number in the copy stands for."""
+        if not isinstance(value, (int, float)):
+            return self.amounts.to_number(value)
+        cells = {self.cells.get(value, ""), *self.other_cells.get(value, ())} - {""}
+        found = {self.amounts.find_number(cell) for cell in cells} - {None}
+        numbers = [number for number in found if number is not None]
+        numbers += [value] if value in self.sizes or not numbers else []
+        self.is_unclear = self.is_unclear or len(set(numbers)) > 1
+        return self.choose(numbers)
+
+    def convert(self, value: Value, way: Value) -> Value:
+        """Return what ``to_number`` gives with a unit, a sign, or the form of a time.
+
+        For a form such as ``'h:mm'``, 9.5 is ten to ten. Here, it can stand for ``9:30``.
+        """
+        is_a_form = isinstance(way, str) and ":" in way and value not in self.sizes
+        cells = (self.cells.get(value, ""), *self.other_cells.get(value, ())) if is_a_form else ()
+        return self.amounts.to_number(next((cell for cell in cells if ":" in cell), value), way)
 
     def find_change(self, column: Column) -> Change | None:
         """Return what to write for the cells of a column, or None if it stays as it is."""
         is_number = any(column is each for each in self.numbers)
-        return ("REAL", self._read) if is_number else None
+        has_units = is_number and len(column.writing.known_units) > 1
+        return ("REAL", partial(self._read, has_units=has_units)) if is_number else None
 
-    def _read(self, cell: Value) -> Value:
+    def _read(self, cell: Value, *, has_units: bool) -> Value:
         number = _find_number(cell, self.amounts)
         if isinstance(number, str) and not any(map(str.isdigit, number)):
             self.words.add(number)
             return number if self.keeps_words else None
+        if has_units:
+            self.sizes.add(number)
+        elif isinstance(cell, str) and self.cells.setdefault(number, cell) != cell:
+            self.other_cells.setdefault(number, set()).add(cell)
         return number
 
     def show(self, row: tuple[Value, ...]) -> tuple[str, ...]:
@@ -269,6 +325,12 @@ def _find_number(cell: Value, amounts: AmountReader) -> Value:
     if number is None and (whole := read_whole(cell.strip())):
         number = whole.number / 60  # Beside 1:02:45, 59:12 is mostly less than an hour.
     return cell if number is None else number
+
+
+def show_rows(rows: Iterator[tuple[Value, ...]]) -> Iterator[tuple[str, ...]]:
+    """Yield each row as texts, with numbers that don't differ in their last digits."""
+    for row in rows:
+        yield tuple(f"{cell:.12g}" if isinstance(cell, (int, float)) else str(cell) for cell in row)
 
 
 def are_same(

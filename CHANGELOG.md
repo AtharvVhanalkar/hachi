@@ -67,6 +67,9 @@ Until 1.0, a minor version can include breaking changes.
 - Stopping an answer while a sub-agent waits for its model counts what that call cost.
 - A sub-agent that reached a spending limit before its first tool ran reports an error, also when it had written a sentence before.
 - The history of a chat and `/model` in the web chat name the model that answers, also when a list or a fallback chose it.
+- When a router such as OpenRouter says only "Provider returned error", the chat and the log also name the provider and what it said.
+  The log has the reason of each refused request too when another model answers.
+- When Gemini or another provider calls a tool and then fails, a Claude model can go on with the turn.
 - A long chat with a Claude model costs less, because each turn finds the conversation in the prompt cache instead of paying for all of it again.
 - A list in `[routing.capabilities]` keeps working when one of its models has no key or a broken server address.
   Hachi also starts when such an address is in `[provider]` or belongs to a list for titles or summaries.
@@ -117,6 +120,8 @@ Until 1.0, a minor version can include breaking changes.
 - Changes of the permissions that the terminal and the web UI make at the same moment are all kept.
   Before, a blocked folder could get lost.
 - `hachi permissions` keeps the file mode of `device-permissions.og`, and Hachi creates the file for its owner only.
+- When `settings.toml` and `device-permissions.og` name different tiers, Hachi uses the stricter one and says so.
+  Version 0.4.1 could change the permissions file to a looser tier without asking.
 - Hachi starts again when it can't write to the settings folder, and says so when it can't save something there.
 - A tool server that you removed or turned off no longer starts in new chats of a running gateway.
   When a removal is refused, for example because of a typo in `settings.toml`, nothing is removed.
@@ -277,6 +282,8 @@ Until 1.0, a minor version can include breaking changes.
 - After you make Hachi forget something, an earlier answer that said it in other words no longer brings it back, and Hachi checks past messages that may say it too.
 - A fact that you tell Hachi is saved once, no longer in two wordings.
 - A fact about someone whose name you didn't give goes to a file such as `people/sister.og`, no longer to `people/the.og`.
+- If files can't be deleted, the model no longer refuses to delete a reminder or a memory.
+- In the menus of the setup, an arrow key is no longer lost on a busy computer.
 - An answer that begins with words such as `[CANCELLED]` or `[INCOMPLETE]` is an answer like any other, not a stopped task.
 - The plain terminal chat (`hachi run --repl`) says why an answer stopped and what to do, instead of printing a marker such as `[INCOMPLETE]`.
 - Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.

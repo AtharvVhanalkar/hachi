@@ -213,12 +213,12 @@ def test_two_columns_can_have_a_unit_each(ask: Ask) -> None:
     ],
 )
 def test_texts_with_a_number_stay_texts(ask: Ask, cells: tuple[str, ...]) -> None:
-    """They keep the order of texts, none is lost, and no question about them is refused."""
+    """They keep the order of texts, and none is lost if the question keeps spellings apart."""
     table = "\n".join(["name", *cells, cells[0].upper()]) + "\n"
 
     in_order = ask(table, "SELECT name FROM data ORDER BY name")
     assert in_order == " / ".join(sorted([*cells, cells[0].upper()]))
-    assert ask(table, "SELECT COUNT(DISTINCT name) FROM data") == str(
+    assert ask(table, "SELECT COUNT(DISTINCT name COLLATE BINARY) FROM data") == str(
         len({*cells, cells[0].upper()})
     )
 
@@ -254,6 +254,15 @@ def test_amounts_in_many_currencies_are_read(ask: Ask, written: str, unit: str) 
     assert ask(table, "SELECT item FROM data ORDER BY price DESC") == "2 / 0 / 1"
     assert ask(table, "SELECT SUM(to_number(price)) FROM data") == "14650"
     assert ask(table, "SELECT DISTINCT unit_of(price) FROM data") == unit
+
+
+@pytest.mark.parametrize("written", ["IDR {}", "{} IDR", "Rp {}", "INR {}", "SEK {}", "{} CZK"])
+def test_an_amount_in_any_currency_is_above_zero(ask: Ask, written: str) -> None:
+    """BB-939: IDR ends like DR, which stands beside what was paid."""
+    table = f"item,price\na,{written.format('480.50')}\nb,{written.format('90.25')}\n"
+
+    assert ask(table, "SELECT SUM(to_number(price)) FROM data") == "570.75"
+    assert ask(table, "SELECT item FROM data ORDER BY price DESC LIMIT 1") == "a"
 
 
 @pytest.mark.parametrize("word", ["Try", "aud", "Pen", "mad", "Box", "ALL"])

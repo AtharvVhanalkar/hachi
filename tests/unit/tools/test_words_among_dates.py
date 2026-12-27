@@ -51,7 +51,7 @@ def test_a_word_is_neither_before_nor_after_a_date(sql: str, rows: list[str]) ->
     ("sql", "rows"),
     [
         ("SELECT COUNT(*) FROM data", ["7"]),
-        ("SELECT COUNT(due), MAX(to_date(due)) FROM data", ["7 | 2027-01-15"]),
+        ("SELECT COUNT(CAST(due AS TEXT)), MAX(to_date(due)) FROM data", ["7 | 2027-01-15"]),
         ("SELECT id FROM data WHERE due = 'TBD' OR to_date(due) > '2027-01-01'", ["4", "5"]),
         (
             "SELECT id FROM data WHERE due > '2027' AND due NOT IN ('TBD', 'n/a', '-')",
@@ -76,3 +76,29 @@ def test_the_refusal_says_where_the_word_comes() -> None:
         _ask("SELECT id FROM data ORDER BY due LIMIT 1", first)
     with pytest.raises(QueryError, match="'n/a' in due is no date, but SQLite puts it after each"):
         _ask("SELECT MAX(due) FROM data")
+
+
+_LOANS = """tool,lent,due
+Drill,2026-01-05,2026-01-20
+Saw,2026-01-10,2026-03-15
+Ladder,2026-02-01,TBD
+"""
+
+
+@pytest.mark.parametrize(
+    ("sql", "rows"),
+    [
+        ("SELECT tool FROM data WHERE {} > date(lent, '+30 days')", ["Saw"]),
+        ("SELECT tool FROM data WHERE {} > date(lent, '+30 days') ORDER BY tool LIMIT 5", ["Saw"]),
+        (
+            "SELECT tool, strftime('%d.%m.%Y', lent) FROM data WHERE {} > '2026-02-01'",
+            ["Saw | 10.01.2026"],
+        ),
+    ],
+)
+def test_a_date_function_elsewhere_changes_nothing(sql: str, rows: list[str]) -> None:
+    """BB-943: the question was cut in the middle, so SQLite missed a column "date"."""
+    with pytest.raises(QueryError, match=r"'TBD' in due is no date, but SQLite puts it after"):
+        _ask(sql.format("due"), _LOANS)
+
+    assert _ask(sql.format("to_date(due)"), _LOANS) == rows

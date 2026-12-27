@@ -10,18 +10,25 @@ from dataclasses import dataclass, field
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
 
-from hachi.tools._amounts import (
-    DATE,
-    NUMBER,
-    AmountFinder,
-    describe_conversion,
-    describe_reading,
-    is_amount,
-    is_missing,
-    read_unit,
-)
+from hachi.tools._amount_writing import AmountFinder
+from hachi.tools._amounts import DATE, NUMBER, describe_reading, is_amount, is_missing, read_unit
 from hachi.tools._dates import DateFinder
-from hachi.tools._parts_of_amounts import describe_clock
+from hachi.tools._dotted_numbers import DottedFinder, names_a_version
+from hachi.tools._lines_above import (
+    ROWS_TO_LOOK_AT,
+    count_lines_above,
+    find_given_separator,
+    show_lines,
+)
+from hachi.tools._mixed_times import look_at_numbers
+from hachi.tools._parts_of_amounts import loses_gaps
+from hachi.tools._pointed_clocks import (
+    PointedClockFinder,
+    find_certain_clocks,
+    find_pointed_clocks,
+    write_with_colon,
+)
+from hachi.tools._units import describe_conversion
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -39,9 +46,6 @@ _MOST_WORDS = 20  # Different ones among amounts, such as TBD, free, and on requ
 _SHEET = "# Sheet: "
 _SEPARATORS = "\t;|,"  # The first one wins if several fit, because 1,5 can be a number.
 THOUSANDS = re.compile(r"-?[1-9][0-9]{0,2}(?:\.[0-9]{3})+")
-_VERSION = re.compile(
-    r"(?i:(?<![a-z])(?:versions?|releases?|ver)(?![a-z]))|(?<=[a-z])(?:Version|Release)(?![a-z])"
-)
 _MONTH = re.compile(
     r"(?:(?:0?[1-9]|1[0-2])[-./])?(?:19|20)[0-9]{2}|(?:19|20)[0-9]{2}[-/][01]?[0-9]"
 )
@@ -139,8 +143,12 @@ class Column:
     gaps: set[str] = field(default_factory=set)  # The texts in its cells without a value.
     words: int = 0  # How many cells have no digit, such as TBD.
     different_words: set[str] = field(default_factory=set)
-    has_mixed_cells: bool = False  # Whether some have digits, but are no amount, such as 12a.
+    odd: int = 0  # How many have digits, but are no amount, such as 12a and 180 bol.
     dates: DateFinder = field(default_factory=DateFinder)
+    dotted: DottedFinder = field(default_factory=DottedFinder)
+    clocks: PointedClockFinder = field(default_factory=PointedClockFinder)
+    has_pointed_clocks: bool = False  # Whether 7.30 seems to be half past seven.
+    gets_colons: bool = False  # Whether 07.30 is certainly that, and is 07:30 in the table.
 
     def add(self, cell: str) -> None:
         """Count a cell, which has no spaces around it."""
@@ -148,6 +156,8 @@ class Column:
             self.gaps.add(cell.lower())
             return
         self.values += 1
+        self.dotted.add(cell)
+        self.clocks.add(cell)
         if NUMBER.fullmatch(cell):
             self.numbers += 1
             if "." in cell:
@@ -157,12 +167,12 @@ class Column:
             return
         if self.values <= _CELLS_TO_LOOK_AT or not self.dates.is_empty:
             self.dates.add(cell)
-        if not self.has_mixed_cells:
+        if self.values <= _CELLS_TO_LOOK_AT or not self.has_mixed_cells:
             is_word = not any(map(str.isdigit, cell))
             self.words += is_word
             if is_word and len(self.different_words) < _MOST_WORDS:
                 self.different_words.add(cell)
-            self.has_mixed_cells = not is_word and not is_amount(cell)
+            self.odd += not is_word and not is_amount(cell)
         if self.values <= _CELLS_TO_LOOK_AT:
             self._look_at(cell)
         else:
@@ -178,6 +188,11 @@ class Column:
             self.amount = self.amount or cell
         if not self.date and DATE.search(cell):
             self.date = cell
+
+    @property
+    def has_mixed_cells(self) -> bool:
+        """Whether many of them have digits, but are no amount, such as 12a."""
+        return self.odd > self.values * (1 - _MOSTLY) or self.writing.is_named_only
 
     @property
     def is_number(self) -> bool:
@@ -215,6 +230,15 @@ class Column:
         return is_most or self.has_words
 
     @property
+    def has_unlike_amounts(self) -> bool:
+        """Whether it goes by letters although each value is an amount: ``64,5%`` and ``92.5%``."""
+        writing = self.writing
+        if self.seems_a_number and writing.own_words:
+            return True
+        is_clear = bool(writing.only_point and writing.only_comma) or writing.has_unclear_times
+        return self.seems_a_number and is_clear and not writing.others and not writing.has_codes
+
+    @property
     def mixes_measures(self) -> bool:
         """Whether all its values have a unit, and these can't be converted: ``5 kg`` and ``2 l``.
 
@@ -224,10 +248,14 @@ class Column:
 
     @property
     def has_words(self) -> bool:
-        """Whether it holds numbers or amounts, and fewer words, such as TBD in most cells."""
-        amounts = self.values - self.words
-        has_few = self.words <= amounts or len(self.different_words) < min(amounts, _MOST_WORDS)
-        return self.seems_a_number and not self.has_mixed_cells and self.words > 0 and has_few
+        """Whether it holds numbers or amounts, and fewer words, such as TBD in most cells.
+
+        A few cells like ``180 bol.`` count as words, too.
+        """
+        others = self.words + self.odd
+        amounts = self.values - others
+        has_few = others <= amounts or len(self.different_words) < min(amounts, _MOST_WORDS)
+        return self.seems_a_number and not self.has_mixed_cells and others > 0 and has_few
 
     @property
     def signs(self) -> set[Sign]:
@@ -246,8 +274,10 @@ class Column:
             signs: The signs that are certainly before decimals in the file.
         """
         self.name = name
-        self.is_named_version = bool(_VERSION.search(name))
-        self.is_code = self.points > 0 and self.is_named_version
+        self.is_named_version = names_a_version(name)
+        self.is_code = not self.is_date and self.dotted.are_codes(
+            name, is_version=self.is_named_version, has_points=self.points > 0
+        )
         usual: Sign = "," if separator == ";" or signs == {","} else "."
         if usual == "," and 0 < self.points == self.groups and signs != {"."}:
             self.amount, self.amounts, self.numbers = self.grouped, self.numbers, 0
@@ -258,9 +288,10 @@ class Column:
         self.decimal = self.writing.find_decimal(usual if is_known else None)
         if self.numbers:
             self.writing.units[None] += self.numbers
-        self.has_mixed_cells = self.has_mixed_cells or self.writing.is_named_only
         if self.writing.mixes_measures or self.writing.is_named_only:
             self.amount, self.amounts = "", 0
+        elif self.writing.own_words:
+            self.amount = self.writing.odd_one
 
     def _can_have_three_decimals(self, usual: Sign) -> bool:
         """Return whether each cell is like 52.520, which can be a latitude or a weight."""
@@ -272,8 +303,10 @@ class Column:
         if self.is_date and self.dates.example:
             use = self.dates.advise(name)
             return f"{name} (dates; to sort, compare, or calculate use {use})"
-        if self.is_number:
-            return f"{name} (number)"
+        if self.is_number or (self.is_code and self.dotted.example):
+            codes = f"codes such as {self.dotted.example!r}, sorted by their parts"
+            number = self.clocks.describe(name) if self.has_pointed_clocks else "number"
+            return f"{name} ({number if self.is_number else codes})"
         if self.is_amount:
             return f"{name} (amounts, sorted by their value; to calculate use {self.advise()})"
         if self.numbers and not self.is_code:
@@ -285,12 +318,14 @@ class Column:
 
     def advise(self) -> str:
         """Return how a question gets the numbers in the amounts of this column."""
+        if self.has_pointed_clocks:
+            return self.clocks.advise(show_name(self.name))
+        if self.writing.has_unclear_times:
+            return self.writing.describe_times(show_name(self.name))
         if len(units := self.writing.known_units) > 1:
             use = describe_conversion(show_name(self.name), units)
             others = f"all but texts such as {self.writing.other[:_MOST_CHARS_SHOWN]!r}"
             return use.replace("all of them", others) if self.writing.others else use
-        if self.writing.mixes_clocks:
-            return describe_clock(show_name(self.name), self.writing.open_clock)
         if not self.amount:
             return f"to_number({show_name(self.name)})"
         is_unclear = self.writing.is_unclear and self.decimal is None
@@ -302,6 +337,8 @@ def choose_kind(column: Column) -> str:
     """Return what SQLite is told about a column when its table is made."""
     if column.is_number:
         return "NUMERIC"
+    if column.is_code:
+        return "TEXT COLLATE parts"
     return "TEXT COLLATE amount" if column.is_amount else "TEXT"
 
 
@@ -320,6 +357,7 @@ class Table:
     read_rows: Callable[[], Iterator[Row]]
     title: str = ""
     separator: str = ""  # What is between two cells in the file, or empty for a workbook.
+    above: list[str] = field(default_factory=list)  # The lines above the names, such as a title.
     heading: Row | None = None  # The first row, if it holds the names of the columns.
     columns: list[Column] = field(default_factory=list)
     count: int = 0
@@ -333,14 +371,16 @@ class Table:
             yield Row(text, cells + [""] * (len(self.columns) - len(cells)))
 
     def filled_rows(self) -> Iterator[Row]:
-        """Yield the rows that aren't empty."""
-        return (row for row in self.read_rows() if any(cell.strip() for cell in row.cells))
+        """Yield the rows that aren't empty, from the names of the columns on."""
+        filled = (row for row in self.read_rows() if any(cell.strip() for cell in row.cells))
+        return islice(filled, len(self.above), None)
 
     def describe(self) -> str:
         title = f" (sheet {self.title!r})" if self.title else ""
         columns = ", ".join(column.describe() for column in self.columns)
         rows = "row" if self.count == 1 else "rows"
-        return f"{show_name(self.name)}{title} has {self.count} {rows}: {columns}"
+        above = f" below {show_lines(self.above)}" if self.above else ""
+        return f"{show_name(self.name)}{title} has {self.count} {rows}{above}: {columns}"
 
 
 def find_tables(text: str, kind: str, name: str) -> list[Table]:
@@ -372,18 +412,27 @@ def _find_separator(head: str) -> str:
     """Return the separator that divides the first rows of a text into equally many cells.
 
     If several do so in every row, the first one of ``_SEPARATORS`` is right, because a comma can
-    be in every number. Otherwise, it's the one that fits most rows.
+    be in every number. Otherwise, it's the one that fits most rows. Lines above the names don't
+    count.
     """
-    best, best_fit = ",", (0, 0)
+    if given := find_given_separator(head):
+        return given
+    best, best_fit = ",", (0, False, 0)
     for separator in _SEPARATORS:
-        reader = csv.reader(io.StringIO(head, newline=""), delimiter=separator)
-        widths = []
+        before = set(_SEPARATORS[: _SEPARATORS.index(separator)])
+        rows: list[list[str]] = []
         with suppress(csv.Error):
-            rows = filter(None, reader)  # Without the empty lines.
-            widths = [len(cells) for cells in islice(rows, _ROWS_TO_COMPARE)]
-        if not widths or widths[0] == 1:
+            reader = csv.reader(io.StringIO(head, newline=""), delimiter=separator)
+            rows = list(islice(reader, _ROWS_TO_COMPARE))
+        filled = [cells for cells in rows if any(map(str.strip, cells))]
+        widths = [len(cells) for cells in rows if cells]
+        above = count_lines_above(rows, _looks_like_a_value)
+        if above and any(map(before.intersection, filled[above])):
+            above = 0  # The comma of 4,50 divides Coffee;4 from 50;organic.
+        width = len(filled[above]) if filled else 0
+        if width <= 1:
             continue
-        fit = (widths.count(widths[0]), widths[0])
+        fit = (widths.count(width), above > 0, width)
         if fit[0] == len(widths):
             return separator
         if fit > best_fit:
@@ -413,8 +462,9 @@ def read_lines(text: str, table: Table | None) -> Iterator[str]:
 
 def _measure(table: Table) -> bool:
     """Read the names and kinds of the columns, or return False if it isn't a table."""
-    rows = table.filled_rows()
     try:
+        table.above = _find_lines_above(table)
+        rows = table.filled_rows()
         first = next(rows, None)
         if first is None:
             return False
@@ -431,10 +481,25 @@ def _measure(table: Table) -> bool:
     else:
         _count_row(table, head)
     names = _name_columns(head if table.heading else [], len(table.columns))
+    for place in find_certain_clocks(names, [column.clocks for column in table.columns]):
+        column = table.columns[place] = Column("", gets_colons=True)
+        for row in table.rows():
+            column.add(write_with_colon(row.cells[place].strip()))
+        column.writing.open_clock = ""  # Beside 7:30 Uhr, 15:15 begins with hours, too.
+    look_at_numbers(table)
+    for place in find_pointed_clocks(names, [column.clocks for column in table.columns]):
+        table.columns[place].has_pointed_clocks = True
     signs = {sign for column in table.columns for sign in column.signs}
     for column, name in zip(table.columns, names, strict=True):
         column.finish(name, table.separator, signs)
     return len(table.columns) <= _MOST_COLUMNS
+
+
+def _find_lines_above(table: Table) -> list[str]:
+    head = list(islice(table.read_rows(), ROWS_TO_LOOK_AT))
+    count = count_lines_above([row.cells for row in head], _looks_like_a_value)
+    filled = (row.text for row in head if any(cell.strip() for cell in row.cells))
+    return list(islice(filled, count))
 
 
 def _count_row(table: Table, cells: Sequence[str]) -> None:
@@ -509,11 +574,15 @@ def show_name(name: str) -> str:
 
 def read_cells(table: Table) -> Iterator[list[str | None]]:
     """Yield the cells of each row without spaces around them, and None for a missing value."""
-    are_numbers = [column.is_number or column.is_amount for column in table.columns]
-    for _, cells in table.rows():
+    have_gaps = [loses_gaps(column) for column in table.columns]
+    clocks = [place for place, column in enumerate(table.columns) if column.gets_colons]
+    for _, row in table.rows():
+        cells = [cell.strip() for cell in row]
+        for place in clocks:
+            cells[place] = write_with_colon(cells[place])
         yield [
-            None if not cell or (is_number and is_missing(cell)) else cell
-            for cell, is_number in zip(map(str.strip, cells), are_numbers, strict=True)
+            None if not cell or (has_gaps and is_missing(cell)) else cell
+            for cell, has_gaps in zip(cells, have_gaps, strict=True)
         ]
 
 
