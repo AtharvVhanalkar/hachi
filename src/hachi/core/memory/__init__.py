@@ -72,6 +72,7 @@ from hachi.core.memory._records import (
     LoggedDelegation,
     MemoryRecords,
     QuarantinedWrite,
+    delegation_fact,
 )
 from hachi.core.memory._rewind import TurnCheckpoint
 from hachi.core.memory._session import MemoryManager, build_episode_summary, extract_facts
@@ -132,6 +133,7 @@ __all__ = [
     "build_graph_recall_section",
     "compose_resume_pack",
     "current_changes",
+    "delegation_fact",
     "describe_backend",
     "download_minilm",
     "effective_backend",

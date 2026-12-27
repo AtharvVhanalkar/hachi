@@ -167,7 +167,10 @@ Keep files that must stay private out of the allowed folders.
 
 When you choose a tier with `hachi config-set safety_tier`, `hachi permissions --tier`, setup, or either UI, Hachi saves it in both `settings.toml` and `device-permissions.og`.
 A choice in a UI applies to open sessions too, once the turn that is running ends.
+A scheduled run in progress also keeps the tier that it started with, so stop it if it shouldn't go on.
 Every other choice applies to the next session.
+The same goes for your folders and commands: a change in a UI, also in the editor of the web UI, applies to open sessions too.
+A folder that you allow or block with `hachi permissions` in a terminal reaches an open chat only when you open the chat again or restart Hachi.
 
 If you edit one of the two files by hand and they name different tiers, Hachi uses the stricter one, because it can't tell which one you meant.
 `hachi doctor`, `hachi permissions`, and both UIs show the tier in force and which file says what.
@@ -229,7 +232,7 @@ Turning one off allows nothing that the tier asks about or refuses.
 
 Change one in the web UI, or with `hachi config-set permissions.ask_before.delete_files false`.
 A change in the web UI applies to open sessions too, once the turn that is running ends.
-When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, or a channel, Hachi refuses the action.
+When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, a channel, or a task that goes on after a wait, Hachi refuses the action.
 The refusal names the setting and this file, and `hachi schedule show <id>` shows it for a schedule's last runs.
 To let a schedule send messages or delete files in the `"unrestricted"` tier, turn the setting off.
 
@@ -273,6 +276,9 @@ Chats and sub-agents that work at the same time can therefore pass a cap togethe
   With the default `agent.max_tokens` of 8192, the first call of a session can use about 18,000 tokens, which is about $0.01 on `claude-haiku-5-5` and $0.27 on `claude-opus-4-8`.
   The refusal names the cap, what is spent, and the estimate.
   Raise the cap or lower `agent.max_tokens`, then start a new session.
+- Without any cap, Hachi still stops a task that has used 2,000,000 tokens since your last message.
+  Tokens that the provider read from its cache don't count.
+  Send another message, such as "continue", to go on.
 - A cost cap needs a model with a known price.
   Hachi counts any other model as $0 and warns once per session and model that the cost cap can't stop it.
   Set `max_session_tokens` or `max_turn_tokens` for that model instead.
@@ -578,6 +584,7 @@ This is the closest Windows equivalent of the `export VAR=...` pattern used in U
 |----------|---------|---------|
 | `ANTHROPIC_API_KEY` | unset | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | unset | API key for the `openai-compatible` provider. |
+| `HACHI_SERVER_<ADDRESS>_API_KEY` | unset | API key for a server of your own. Hachi saves the key that you type for it under this name, for example `HACHI_SERVER_LLM_EXAMPLE_COM_API_KEY` for `https://llm.example.com/v1`. |
 | `OPENROUTER_API_KEY` | unset | API key for the `openrouter` provider (200+ models). |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Server for the `anthropic` provider, for chats and for connection checks. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for `openai-compatible`, for chats and for connection checks. |
@@ -722,7 +729,7 @@ max_session_tokens = 500000
 |----------|---------|---------|
 | `HACHI_GATEWAY_API_TOKEN` | unset | Bearer token required for protected gateway routes. |
 | `HACHI_GATEWAY_API_TOKEN_FILE` | unset | Read the token from a file (Docker-secret friendly). |
-| `HACHI_GATEWAY_MAX_SESSIONS` | `100` | Max concurrent sessions. |
+| `HACHI_GATEWAY_MAX_SESSIONS` | `100` | How many chats can be open at the same time. Quiet ones make room for a new one, and go on with their next message. |
 | `HACHI_GATEWAY_MAX_PROMPT_CHARS` | `100000` | Max characters per prompt. |
 | `HACHI_CORS_ORIGINS` | `localhost:5173,4173` | Comma list of allowed CORS origins (`*` for any). |
 | `HACHI_NO_BROWSER` | unset | Set to `1` so `hachi serve --open` and the quickstart hand-off print the URL instead of opening a browser. |
@@ -855,7 +862,10 @@ The messages of all runs of a schedule are saved in one conversation, which has 
 | `limit` | A spending, step, or time [limit](#limits) stopped it. The caps for one session count for each run |
 | `failed` | The model or Hachi reported an error |
 | `waiting` | The task waits for something before it can go on |
-| `interrupted` | Hachi stopped or crashed during the run, or you deleted the schedule |
+| `interrupted` | Hachi stopped or crashed during the run, or you stopped it or deleted the schedule or its conversation |
+
+A run that waits goes on after its wake with only what was said in that run, and its answer goes where the schedule sends its results.
+If you delete the schedule before that, the run doesn't go on.
 
 Hachi doesn't repeat an interrupted run, because it may have sent a message already.
 A recurring schedule goes on with its next time.

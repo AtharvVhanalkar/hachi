@@ -82,6 +82,7 @@ interface GatewayRunStateView {
   wait_key?: string | null;
   wait_timeout_at?: string | null;
   resume_cursor?: number;
+  detail?: string;
   updated_at: string;
 }
 
@@ -278,6 +279,7 @@ function adaptDurableRun(raw: GatewayRunStateView): Run | null {
     meta: `durable/${raw.status}`,
     owner: raw.wait_kind ?? 'runtime',
     when,
+    problem: raw.detail || undefined,
   };
 }
 
@@ -302,7 +304,7 @@ function adaptDurableFailure(raw: GatewayRunStateView): FailedTask | null {
     status: raw.status,
     when,
     cost: 0,
-    error: raw.status === 'cancelled' ? 'Run cancelled' : 'Durable run failed',
+    error: raw.detail || (raw.status === 'cancelled' ? 'Run cancelled' : 'Durable run failed'),
     owner: raw.wait_kind ?? 'runtime',
     waitingOn: raw.wait_key ?? undefined,
   };
@@ -354,13 +356,20 @@ export async function loadWork(): Promise<void> {
       apiGet<GatewayRunsResponse>('/runs', { limit: 100 }),
     ]);
 
-    const runs: Run[] = (rawJobs ?? []).map(adaptJob);
     const failed: FailedTask[] = (rawFailed ?? []).map(adaptJobFailure);
     const routines: Routine[] = (rawSchedules?.schedules ?? []).map(adaptSchedule);
 
     const durableRuns = (rawRuns?.runs ?? [])
       .map(adaptDurableRun)
       .filter((r): r is Run => r !== null);
+    // The gateway names the job of a woken task after its run. If that run has a row of its
+    // own, a row for the job would show the task twice.
+    const wakes = new Set(
+      (rawRuns?.runs ?? [])
+        .filter((r) => adaptDurableRun(r) !== null)
+        .map((r) => `wake:${r.run_id.slice(0, 8)}`),
+    );
+    const runs: Run[] = (rawJobs ?? []).filter((job) => !wakes.has(job.label)).map(adaptJob);
     const durableFailed = (rawRuns?.runs ?? [])
       .map(adaptDurableFailure)
       .filter((r): r is FailedTask => r !== null);

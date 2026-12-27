@@ -465,8 +465,8 @@ export interface paths {
          * Cleanup Empty Sessions
          * @description Delete all empty sessions (no messages) from the SQLite store.
          *
-         *     Safe to call at any time. Sessions that are still booting (in memory with
-         *     no messages yet) are not affected, because they have no database row yet.
+         *     Safe to call at any time. A session that is open is not affected, also if its first
+         *     message is still to come.
          *
          *     Returns:
          *         ``{"removed": <count>}``, the number of rows deleted.
@@ -1709,7 +1709,7 @@ export interface paths {
          *     valid ObjectGraph for .og files (returns 4xx on parse failure without overwriting),
          *     and writes atomically.
          *
-         *     Body: ``{"content": "<full .og text>"}``
+         *     Body: ``{"content": "<full .og text>", "original": "<the text that was loaded>"}``
          *     Response: ``{"ok": true, "name": "<target-name>"}``
          */
         post: operations["post_authoring_save_source_authoring_targets__name__source_post"];
@@ -1729,6 +1729,9 @@ export interface paths {
         /**
          * Get Spend
          * @description Return per-turn token/cost rows, compaction events, and model totals.
+         *
+         *     With ``session_id``, they are those of one session that the caller may use, by either
+         *     of its ids. Without it, they are those of the session that was opened last.
          */
         get: operations["get_spend_spend_get"];
         put?: never;
@@ -1795,7 +1798,7 @@ export interface paths {
         post?: never;
         /**
          * Cancel a durable run
-         * @description Cancel a durable run (sets status to CANCELLED and disarms its wait).
+         * @description Cancel a durable run: set its status, disarm its wait, and stop the turn it is in.
          *
          *     Idempotent: cancelling an already-terminal run returns 200 with the
          *     current status.
@@ -1819,12 +1822,26 @@ export interface paths {
          * Wake a WAITING run
          * @description Wake a WAITING run by resolving its wait condition.
          *
+         *     The run goes on in its own conversation, with ``result`` as what it waited for, and
+         *     is ``completed`` when that turn has finished. If something cuts the turn off, such as
+         *     a stop, a spending limit, a failed model call, or a crash, the run is ``waiting``
+         *     again and its ``detail`` says why. Hachi doesn't repeat it by itself, because the
+         *     turn can have done a part of the task. Wake the run once more to go on: the model
+         *     is then told to check what is already done.
+         *
          *     Enqueues a durable ``resume_run`` job on the process-level job queue
          *     (ADR-0004) when wired, falling back to inline execution in bare
          *     control-plane test harnesses.
          *
+         *     A run that waits for a time needs no wake: it goes on then, or at the next start of
+         *     Hachi if that is later.
+         *
+         *     If several Hachi share a home, the one that has the chat open carries on the task.
+         *     If none has, any of them does it that serves chats.
+         *
          *     Returns ``{"status": "waking", "run_id": "..."}``. If the run is not WAITING,
-         *     returns 409.
+         *     returns 409. Closing a chat is final, so the wake of a task in a closed chat gets a
+         *     409 too, and cancels the run.
          */
         post: operations["post_run_wake_runs__run_id__wake_post"];
         delete?: never;
@@ -2112,6 +2129,11 @@ export interface components {
         AuthoringSourceSaveRequest: {
             /** Content */
             content: string;
+            /**
+             * Original
+             * @description The text that the editor loaded. If the file has another text by now, nothing is saved and the answer is 409. Without it, the file is overwritten.
+             */
+            original?: string | null;
         };
         /**
          * AvailableVoicesResponse
@@ -2365,7 +2387,8 @@ export interface components {
          * InteractionRecord
          * @description One row from ``interaction_log``: the per-turn ground truth for evals.
          *
-         *     ``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings).
+         *     ``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings). A memory hit
+         *     is the text of a fact, or the id of a past message or of a conversation's digest.
          *     Numeric fields are optional because they may be NULL for older rows.
          */
         InteractionRecord: {

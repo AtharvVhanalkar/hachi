@@ -149,14 +149,23 @@ def _without(
     return _NODE.sub(_keep, text), removed
 
 
-def read_facts_of(text: str, session_id: str) -> dict[str, str]:
-    """Return the current facts that only one conversation taught, by name, in a file's text."""
-    taught = set(without_sessions(text, {session_id}, with_facts=True)[1])
+def read_facts_of(
+    text: str, session_ids: Collection[str], *, with_ended: bool = False
+) -> dict[str, str]:
+    """Return the facts that only some conversations taught, by name, in a file's text.
+
+    Args:
+        text: The file's text.
+        session_ids: The conversations.
+        with_ended: Also return those that a newer version replaced.
+    """
+    taught = set(without_sessions(text, session_ids, with_facts=True)[1])
     edges = read_node_edges(text)
     return {
         node[1]: _read_dense(node[0])
         for node in _NODE.finditer(text)
-        if node[1] in taught and not has_ended(edges[node[1]].get("valid_until", ""))
+        if node[1] in taught
+        and (with_ended or not has_ended(edges[node[1]].get("valid_until", "")))
     }
 
 

@@ -20,14 +20,18 @@ from hachi.core.llm import (
     known_pricing,
 )
 from hachi.core.security import ip_is_public
+from hachi.core.sessions import RESUMED_TASK
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from hachi.core.agent._turn_context import TurnContext
     from hachi.core.llm import (
         BaseLLMClient,
+        CostSnapshot,
         CostTracker,
         DailyBudget,
+        LoggedRequest,
         Message,
     )
 
@@ -142,6 +146,44 @@ def turn_caps(
     )
 
 
+def start_turn(tracker: CostTracker, turn_context: TurnContext | None) -> CostSnapshot:
+    """Start or join a turn, and return what the session had used when it began.
+
+    Args:
+        tracker: The session's cost tracker.
+        turn_context: The turn's context. Only a session passes one; a sub-agent joins the
+            turn that started it.
+    """
+    scope, spent = scope_of(tracker), tracker.snapshot()
+    if turn_context is None:
+        return scope.join_turn(spent)
+    is_asked = not turn_context.user_input.startswith(RESUMED_TASK)
+    return scope.begin_turn(spent, is_asked=is_asked)
+
+
+def ceiling_reason(tracker: CostTracker | None, next_call: int, ceiling: int) -> str | None:
+    """Return why the safety ceiling refuses the next call, or None while there is room.
+
+    The ceiling needs no setting. It stops a task that goes on by itself without an end, so
+    it counts from the last message of a person, who can go on with another one (BB-706).
+
+    Args:
+        tracker: The session's cost tracker.
+        next_call: The most tokens that the next call can write.
+        ceiling: The most fresh tokens, which leaves out those from a provider's cache.
+    """
+    if tracker is None:
+        return None
+    used = scope_of(tracker).fresh_since_request(tracker.snapshot())
+    if used + next_call < ceiling:
+        return None
+    return (
+        f"it has used {used:,} tokens since your last message, the next step can add "
+        f"{next_call:,}, and the safety ceiling is {ceiling:,} tokens. "
+        "Send another message to go on."
+    )
+
+
 def daily_caps(tracker: CostTracker | None, budget: DailyBudget | None) -> tuple[Cap, ...]:
     """Return the daily cost cap with today's spend across sessions, if one is set."""
     if tracker is None or budget is None:
@@ -156,6 +198,7 @@ def review_call(
     request: Mapping[str, Any],
     caps: Sequence[Cap],
     scope: SpendScope,
+    asked: LoggedRequest | None = None,
 ) -> CallReview:
     """Judge a call by its worst case: the whole request plus the client's output limit.
 
@@ -164,11 +207,15 @@ def review_call(
         request: The keyword arguments for the client.
         caps: The session, turn, and daily caps.
         scope: The session's spend scope, for the registry that prices its models.
+        asked: The request that is about to go out. A fallback asks another model than the
+            client names, which can cost much more.
     """
     # An unconfigured client sends nothing; let it explain how to set up a provider.
     if not any(cap.limit > 0 for cap in caps) or isinstance(client, UnconfiguredLLMClient):
         return CallReview()
-    model = str(getattr(client, "model", "unknown"))
+    model, address = str(getattr(client, "model", "unknown")), str(getattr(client, "base_url", ""))
+    if asked is not None and asked.model:
+        model, address = asked.model, asked.address
     input_tokens = estimate_input_tokens(**request)
     estimate = estimate_call(
         input_tokens,
@@ -178,7 +225,7 @@ def review_call(
     reason = crossed_cap_reason(caps, estimate)
     return CallReview(
         refusal=Refusal(reason) if reason else None,
-        warning=unenforced_cap_warning(caps, estimate, model, str(getattr(client, "base_url", ""))),
+        warning=unenforced_cap_warning(caps, estimate, model, address),
     )
 
 

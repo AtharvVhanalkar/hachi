@@ -3,23 +3,35 @@
 The gateway keeps its live sessions in memory, so after a restart it has none. A message
 for a saved conversation starts an agent that goes on with it (BB-1439), if the caller is
 its owner. To every other caller the gateway answers as if the id didn't exist.
+
+A chat that was quiet for long rests: its agent ends, and the next message starts another in
+the same way (BB-702).
 """
 
 from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Protocol
 
 from hachi.gateway.control_plane import GatewayProtocolError, GatewayUnavailableError
 
 if TYPE_CHECKING:
-    from hachi.core.sessions import SavedSession
+    from hachi.core.sessions import ReopenedSession, SavedSession
     from hachi.gateway.control_plane import GatewayControlPlane, GatewayEvent
     from hachi.gateway.schemas.sessions import ConversationMatch
     from hachi.gateway.session_view import SessionFilter
+
+
+#: How many chats keep their agents. An agent starts again in a moment, and until then it has
+#: a thread, five open files, and 5 to 10 MB of memory.
+_CHATS_AWAKE = 20
+
+
+class NoPlaceError(GatewayProtocolError):
+    """Raised when every place for an open chat is taken by one that can't rest."""
 
 
 class SavedSessionRuntime(Protocol):
@@ -28,8 +40,14 @@ class SavedSessionRuntime(Protocol):
     def find_saved_session(self, session_id: str) -> SavedSession | None:
         """Return the conversation that a gateway id or a saved id names, or None."""
 
+    def read_saved_totals(self, saved_id: str) -> ReopenedSession | None:
+        """Return where a saved conversation stands, with what it has cost, or None."""
+
     def resume_saved_session(self, saved: SavedSession) -> object | None:
         """Return the agent of *saved*, started if there is none, or None if that failed."""
+
+    def release_quiet_agent(self, gateway_id: str) -> Callable[[], object] | None:
+        """Take an agent out of use and return what ends it, or None if it has to stay."""
 
     def mark_session_closed(self, saved_id: str) -> bool:
         """Mark a conversation as closed, and return whether it was open."""
@@ -84,6 +102,19 @@ class SavedSessions:
         owner = saved.owner_token_hash
         return saved if owner and secrets.compare_digest(owner, caller_hash) else None
 
+    def is_saved(self, saved_id: str) -> bool:
+        """Return whether there is a conversation under this saved id, used or not.
+
+        A gateway id doesn't count, so an id that a caller may not use stays unknown.
+        """
+        saved = self._runtime.find_saved_session(saved_id)
+        return saved is not None and saved.saved_id == saved_id
+
+    def read_totals(self, saved_id: str) -> tuple[int, float]:
+        """Return the tokens that a saved conversation has used, and what they cost in USD."""
+        saved = self._runtime.read_saved_totals(saved_id)
+        return (saved.total_tokens, saved.total_cost_usd) if saved else (0, 0.0)
+
     def unsaved_turn_events(self, gateway_id: str) -> list[GatewayEvent]:
         """Return the events of the last turn if it runs now or failed, so it isn't saved."""
         return self._runtime.unsaved_turn_events(gateway_id)
@@ -131,7 +162,7 @@ class SavedSessions:
         saved = self.find(gateway_id, caller_hash)
         if saved is None or saved.is_closed:
             return
-        with self._opened(gateway_id):
+        with self.place(gateway_id):
             started = self._runtime.resume_saved_session(saved) is not None
             if started:
                 self._connect(saved)
@@ -143,6 +174,78 @@ class SavedSessions:
             raise unknown_session(gateway_id)
         if not started:
             raise GatewayUnavailableError("The session could not be resumed. Try again.")
+
+    @contextmanager
+    def open_for_task(self, session_id: str) -> Iterator[str]:
+        """Keep a chat open while a task that waited in it goes on.
+
+        The chat counts as open, so a client can follow the task, stop it, and delete the chat.
+
+        Args:
+            session_id: The session of the task, by its gateway id or its saved id.
+
+        Yields:
+            The gateway id.
+
+        Raises:
+            NoPlaceError: If every place is taken by a chat that can't rest.
+            GatewayUnavailableError: If the chat can't be opened now, or was closed or deleted.
+        """
+        saved = self._runtime.find_saved_session(session_id)
+        gateway_id = saved.gateway_id if saved else session_id
+        with self._plane.running_turns.answer({session_id, gateway_id}, None):
+            try:
+                self.resume(gateway_id, None)
+            except NoPlaceError:
+                raise
+            except GatewayProtocolError as exc:
+                raise GatewayUnavailableError(str(exc)) from exc
+            if not self.is_live(gateway_id):
+                raise GatewayUnavailableError("The chat of the task was closed or deleted.")
+            yield gateway_id
+
+    def _take_place(self, gateway_id: str) -> None:
+        """Take a place for a session, and let the chats that were quiet the longest rest for it.
+
+        A chat stays awake while it answers a message. So does the session of an API request,
+        because nothing of it is saved that could be carried on.
+        """
+        plane = self._plane
+        most_awake = min(_CHATS_AWAKE, plane._max_active_sessions)
+        with plane._connections_lock:
+            chats = list(plane._connections)  # The one that was used last comes last.
+        for chat in chats:
+            if self._take_free_place(gateway_id, most_awake):
+                return
+            if chat != gateway_id:
+                self._rest(chat, gateway_id)
+        if not self._take_free_place(gateway_id, plane._max_active_sessions):
+            raise NoPlaceError(f"Maximum active sessions reached ({plane._max_active_sessions}).")
+
+    def _take_free_place(self, gateway_id: str, places: int) -> bool:
+        """Take one of so many places for a session, if the others leave one free."""
+        plane = self._plane
+        with plane._connections_lock:
+            others = (plane._connections.keys() | self._opening) - {gateway_id}
+            if len(others) < places:
+                self._opening.add(gateway_id)
+        return len(others) < places
+
+    def _rest(self, gateway_id: str, newcomer: str) -> None:
+        """Let a chat rest if it can, and give its place to the session that opens."""
+        saved = self._runtime.find_saved_session(gateway_id)
+        if saved is None or saved.is_closed:
+            return
+        plane = self._plane
+        with plane._connections_lock:  # A message that comes now waits, and then resumes it.
+            if plane.running_turns.is_running(gateway_id):
+                return
+            end_agent = self._runtime.release_quiet_agent(gateway_id)
+            if end_agent is None:
+                return
+            plane._connections.pop(gateway_id, None)
+            self._opening.add(newcomer)  # Ending the agent takes long enough to lose it.
+        end_agent()
 
     def close(self, session_id: str) -> dict[str, object]:
         """Close a session for good, and delete its history if *session_id* is its saved id.
@@ -183,20 +286,17 @@ class SavedSessions:
             raise
 
     @contextmanager
-    def _opened(self, gateway_id: str) -> Iterator[None]:
-        """Keep a place for a session while its agent starts."""
-        plane = self._plane
-        with plane._connections_lock:
-            taken = plane._connections.keys() | self._opening
-            if gateway_id not in taken and len(taken) >= plane._max_active_sessions:
-                raise GatewayProtocolError(
-                    f"Maximum active sessions reached ({plane._max_active_sessions})."
-                )
-            self._opening.add(gateway_id)
+    def place(self, gateway_id: str) -> Iterator[None]:
+        """Keep a place for a session while its agent starts.
+
+        Raises:
+            NoPlaceError: If every place is taken by a session that can't rest.
+        """
         try:
+            self._take_place(gateway_id)
             yield
         finally:
-            with plane._connections_lock:
+            with self._plane._connections_lock:
                 self._opening.discard(gateway_id)
 
     def _connect(self, saved: SavedSession) -> None:

@@ -35,12 +35,13 @@ def open_conversation(
         run = reopened.run
     else:
         session.set_session_store(store, model=session.model_name)
-        if gateway_id is None or session._session_id is None:
-            session._run = 0
+        if session._session_id is None:
             return
-        run = store.links.link(session._session_id, gateway_id)
+        run = 0 if gateway_id is None else store.links.link(session._session_id, gateway_id)
+    if run:
+        session._read_models.start_run(run)
     session._run = run
-    session._read_models.start_run(run)
+    session._release_conversation = store.links.hold(session._session_id, run)
 
 
 def _carry_on(session: AgentSession, reopened: ReopenedSession) -> None:
@@ -51,18 +52,30 @@ def _carry_on(session: AgentSession, reopened: ReopenedSession) -> None:
     """
     session.surface = reopened.surface
     session._title_generated = reopened.has_title
+    tracker = session.loop.cost_tracker
     if reopened.surface == SCHEDULE_SURFACE:
-        scope = session.loop.cost_tracker.spend_scope
-        scope.earlier_tokens = reopened.total_tokens
-        scope.earlier_usd = reopened.total_cost_usd
-        return
+        tracker.spend_scope.earlier_tokens = reopened.total_tokens
+        tracker.spend_scope.earlier_usd = reopened.total_cost_usd
+    else:
+        count_earlier_spend(session, reopened.total_tokens, reopened.total_cost_usd)
+    # A task that goes on by itself doesn't get a new allowance with each agent (BB-711).
+    tracker.spend_scope.carry_over_request(tracker.snapshot(), reopened.request_tokens)
+
+
+def count_earlier_spend(session: AgentSession, total_tokens: int, total_usd: float) -> None:
+    """Let the caps of *session* count what other agents spent before it.
+
+    Args:
+        session: The agent's session, which has not run a turn yet.
+        total_tokens: All the tokens that the caps should count from now on.
+        total_usd: What they cost.
+    """
     session.loop.cost_tracker.carry_over(
-        reopened.total_tokens - session._last_recorded_tokens,
-        reopened.total_cost_usd - session._last_recorded_cost_usd,
+        total_tokens - session._last_recorded_tokens, total_usd - session._last_recorded_cost_usd
     )
     # The daily ledger holds this cost already, so only what comes on top is added to it.
-    session._last_recorded_cost_usd = reopened.total_cost_usd
-    session._last_recorded_tokens = reopened.total_tokens
+    session._last_recorded_cost_usd = total_usd
+    session._last_recorded_tokens = total_tokens
 
 
 def count_other_turns(session: AgentSession) -> None:

@@ -45,6 +45,7 @@ from hachi.gateway.routing_store import RoutingConfigStore
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from hachi.core.config import MemorySettings
     from hachi.core.mcp import MCPManager
@@ -67,6 +68,15 @@ logger = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 # Keyed by config fingerprint so distinct configs get distinct instances.
 _INSTANCES: dict[str, ProcessSharedServices] = {}
+
+
+def identify_file(path: Path) -> tuple[int, int] | None:
+    """Return what tells a file from another one with the same path, or None if there is none."""
+    try:
+        found = path.stat()
+    except FileNotFoundError:
+        return None
+    return found.st_dev, found.st_ino
 
 
 def _config_fingerprint(config: dict[str, Any], brain_dir: str) -> str:
@@ -201,6 +211,8 @@ class ProcessSharedServices:
     job_queue: JobQueue | None = field(default=None)
     # Process-level SessionStore shared across sessions and gateway routes (BB-363).
     session_store: SessionStore | None = field(default=None)
+    _store_file: tuple[int, int] | None = field(default=None, repr=False)
+    _replaced_stores: list[SessionStore] = field(default_factory=list, repr=False)
     _mcp_configured: bool = field(default=False, repr=False)
     _mcp_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _store_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -215,12 +227,26 @@ class ProcessSharedServices:
         return mgr
 
     def ensure_session_store(self) -> SessionStore:
-        """Return the process-wide ``SessionStore``, creating it lazily once (BB-363)."""
+        """Return the process-wide ``SessionStore``, creating it lazily once (BB-363).
+
+        A database that `hachi restore` puts in place of the former one gets a new store. The
+        chats that write to the former one keep theirs (BB-733).
+        """
+        from hachi.core.config import get_hachi_paths
+
         with self._store_lock:
+            path = get_hachi_paths().sessions_db
+            if self.session_store is not None and self._store_file not in (
+                None,
+                identify_file(path),
+            ):
+                self._replaced_stores.append(self.session_store)
+                self.session_store = None
             if self.session_store is None:
                 from hachi.core.sessions import SessionStore
 
                 self.session_store = SessionStore()
+                self._store_file = identify_file(path)
             return self.session_store
 
     def attach_session(self, session: object) -> None:
@@ -538,6 +564,8 @@ def shutdown_session_resources(
                 session_id,
                 exc_info=True,
             )
+        # The store can stay open, but this agent no longer has the conversation.
+        _close_optional(session, "_release_conversation", "conversation release")
 
     if getattr(session, "_owns_job_queue", True):
         _close_optional(getattr(session, "_job_queue", None), "shutdown", "session job_queue")
@@ -564,12 +592,22 @@ def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:
             inst.scheduler_runner_started = False
         _close_optional(getattr(inst, "job_queue", None), "shutdown", "job_queue")
         _close_optional(getattr(inst, "session_store", None), "shutdown", "session_store")
+        for store in getattr(inst, "_replaced_stores", ()):
+            _close_optional(store, "shutdown", "replaced session_store")
         _close_optional(getattr(inst, "mcp_manager", None), "shutdown", "mcp_manager")
         if hasattr(inst, "_mcp_configured"):
             inst._mcp_configured = False
         definitions = getattr(inst, "mcp_definitions", None)
         if isinstance(definitions, dict):
             definitions.clear()
+
+
+def close_own_queue(queue: JobQueue) -> None:
+    """Close the job queue of an agent that has ended, unless the whole process uses it."""
+    with _LOCK:
+        is_shared = any(shared.job_queue is queue for shared in _INSTANCES.values())
+    if not is_shared:
+        queue.shutdown()
 
 
 def resolve_wake_job_queue(control_plane: GatewayControlPlane | None = None) -> JobQueue | None:

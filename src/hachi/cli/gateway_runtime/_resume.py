@@ -3,46 +3,98 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 
 from hachi.cli.gateway_runtime._base import _RuntimeBase
 from hachi.core.events import EVENTS_PER_RUN, SESSION_CHAT_STARTED, SESSION_PERSISTED
+from hachi.core.runtime.resume import HonestResumeError
 from hachi.gateway.control_plane import GatewayEvent, GatewayUnavailableError
 from hachi.gateway.conversation_search import find_conversations
+from hachi.gateway.saved_sessions import NoPlaceError
+from hachi.jobs.queue import report_start
+from hachi.jobs.scheduler import RunNotStartedError
 
 if TYPE_CHECKING:
-    from hachi.core.sessions import SavedSession
+    from collections.abc import Callable, Iterator
+
+    from hachi.core.runtime.state import ScheduledRun
+    from hachi.core.sessions import ReopenedSession, SavedSession
     from hachi.gateway.control_plane import ConnectRequest
     from hachi.gateway.orchestrator import AgentSession
     from hachi.gateway.schemas.sessions import ConversationMatch
     from hachi.gateway.session_view import SessionFilter
 
 
-def continue_task(runtime: _RuntimeBase, session_id: str, prompt: str) -> str | None:
+_SECONDS_BETWEEN_LOOKS = 2.0  # How often a task without a place looks for one.
+
+
+def continue_task(
+    runtime: _RuntimeBase, session_id: str, prompt: str, scheduled: ScheduledRun | None = None
+) -> str | None:
     """Run the next turn of a task that waited, like a message in its conversation.
 
     Args:
         runtime: The runtime that has the conversation's agent, or can start it.
         session_id: The session of the task, by its gateway id or its saved id.
         prompt: What the task waited for.
+        scheduled: The run of a schedule that the task belongs to, if it isn't a chat's.
 
     Returns:
         The reply, or None if nothing was started, because the agent can't boot or Hachi is
         stopping.
+
+    Raises:
+        HonestResumeError: If every place is taken by a chat that answers a message, or
+            another scheduled run is in progress.
     """
+    open_chat = runtime.open_for_task or partial(_open_without_clients, runtime)
     try:
-        with runtime._agents_lock:
-            is_live = session_id in runtime._agents
-        if not is_live:
-            agent = runtime.rehydrate_session(session_id)
-            if agent is None:
-                return None
-            with runtime._agents_lock:
-                ids = [live for live, one in runtime._agents.items() if one is agent]
-            session_id = ids[0] if ids else session_id
-        return runtime.chat(session_id, prompt)
+        if scheduled is not None:
+            with runtime.gate.message():
+                return runtime._schedules.continue_run(scheduled, prompt)
+        with open_chat(session_id) as gateway_id:
+            report_start()
+            return runtime.chat(gateway_id, prompt)
+    except (NoPlaceError, RunNotStartedError) as exc:
+        raise HonestResumeError(str(exc), _SECONDS_BETWEEN_LOOKS) from exc
     except GatewayUnavailableError:
         return None
+
+
+@contextmanager
+def _open_without_clients(runtime: _RuntimeBase, session_id: str) -> Iterator[str]:
+    """Yield the id of a session's agent, started if there is none, without a control plane."""
+    with runtime._agents_lock:
+        is_live = session_id in runtime._agents
+    if not is_live:
+        agent = runtime.rehydrate_session(session_id)
+        if agent is None:
+            raise GatewayUnavailableError("The agent of the task could not be started.")
+        with runtime._agents_lock:
+            ids = [live for live, one in runtime._agents.items() if one is agent]
+        session_id = ids[0] if ids else session_id
+    yield session_id
+
+
+def may_continue_task(runtime: _RuntimeBase, session_id: str) -> bool:
+    """Return whether a runtime is the one to continue the tasks of a conversation.
+
+    It isn't when it is stopping, or when another Hachi has the conversation open. A chat of
+    ``hachi run --repl`` or ``hachi channel`` doesn't count, because it can't continue a task.
+
+    Args:
+        runtime: The runtime of this process.
+        session_id: The session of the task, by its gateway id or its saved id.
+    """
+    if runtime.gate.is_closed:
+        return False
+    is_elsewhere = runtime._with_session_store(
+        lambda store: store.links.is_open_elsewhere(session_id, least_run=1),
+        create_if_missing=False,
+    )
+    return not is_elsewhere
 
 
 class _ResumeMixin(_RuntimeBase):
@@ -63,6 +115,12 @@ class _ResumeMixin(_RuntimeBase):
         """Return the conversation that a gateway id or a saved id names, or None."""
         return self._with_session_store(
             lambda store: store.links.find(session_id), create_if_missing=False
+        )
+
+    def read_saved_totals(self, saved_id: str) -> ReopenedSession | None:
+        """Return where a saved conversation stands, with what it has cost, or None."""
+        return self._with_session_store(
+            lambda store: store.links.read(saved_id), create_if_missing=False
         )
 
     def search_saved_sessions(
@@ -116,16 +174,44 @@ class _ResumeMixin(_RuntimeBase):
                 del self._resuming[session_id]
         return agent
 
+    def release_quiet_agent(self, gateway_id: str) -> Callable[[], object] | None:
+        """Take the agent of a conversation out of use, unless it answers a message.
+
+        Args:
+            gateway_id: The conversation, by its gateway id.
+
+        Returns:
+            What ends the agent, which can take a moment, or None if it stays.
+        """
+        with self._agents_lock:
+            agent = self._agents.get(gateway_id)
+            session_lock = self._chat_locks.get(gateway_id)
+            if agent is None or session_lock is None or session_lock.locked():
+                return None
+            del self._agents[gateway_id], self._chat_locks[gateway_id]
+            self._session_lifecycle_tokens.pop(gateway_id, None)
+            self._retiring_agents.setdefault(session_lock, []).append((agent, gateway_id, "rest"))
+        return partial(self._shut_down_idle_agents, session_lock)
+
     def rehydrate_session(self, session_id: str) -> AgentSession | None:
         """Restore a session for a run that waited, in the agent that its clients use.
 
         Args:
             session_id: The session of the run, by its gateway id or its saved id.
+
+        Returns:
+            The agent, or None if it could not be started, or if a client closed the session
+            in the meantime.
         """
         saved = self.find_saved_session(session_id)
-        if saved is not None:
-            return self.resume_saved_session(saved)
-        return super().rehydrate_session(session_id)
+        if saved is None:
+            return super().rehydrate_session(session_id)
+        agent = self.resume_saved_session(saved)
+        current = self.find_saved_session(session_id)
+        if current is None or current.is_closed:
+            self.close_connection(saved.gateway_id)
+            return None
+        return agent
 
     def _boot_session_agent(
         self, session_id: str, resume_session_id: str | None = None

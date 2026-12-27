@@ -1128,7 +1128,7 @@
           "sessions"
         ],
         "summary": "Cleanup Empty Sessions",
-        "description": "Delete all empty sessions (no messages) from the SQLite store.\n\nSafe to call at any time. Sessions that are still booting (in memory with\nno messages yet) are not affected, because they have no database row yet.\n\nReturns:\n    ``{\"removed\": <count>}``, the number of rows deleted.",
+        "description": "Delete all empty sessions (no messages) from the SQLite store.\n\nSafe to call at any time. A session that is open is not affected, also if its first\nmessage is still to come.\n\nReturns:\n    ``{\"removed\": <count>}``, the number of rows deleted.",
         "operationId": "cleanup_empty_sessions_sessions_cleanup_empty_post",
         "responses": {
           "200": {
@@ -4199,7 +4199,7 @@
           "authoring"
         ],
         "summary": "Post Authoring Save Source",
-        "description": "Persist manually edited .og content for the named target.\n\nValidates the target name (path-traversal guard), parses the content as a\nvalid ObjectGraph for .og files (returns 4xx on parse failure without overwriting),\nand writes atomically.\n\nBody: ``{\"content\": \"<full .og text>\"}``\nResponse: ``{\"ok\": true, \"name\": \"<target-name>\"}``",
+        "description": "Persist manually edited .og content for the named target.\n\nValidates the target name (path-traversal guard), parses the content as a\nvalid ObjectGraph for .og files (returns 4xx on parse failure without overwriting),\nand writes atomically.\n\nBody: ``{\"content\": \"<full .og text>\", \"original\": \"<the text that was loaded>\"}``\nResponse: ``{\"ok\": true, \"name\": \"<target-name>\"}``",
         "operationId": "post_authoring_save_source_authoring_targets__name__source_post",
         "parameters": [
           {
@@ -4260,7 +4260,7 @@
           "spend"
         ],
         "summary": "Get Spend",
-        "description": "Return per-turn token/cost rows, compaction events, and model totals.",
+        "description": "Return per-turn token/cost rows, compaction events, and model totals.\n\nWith ``session_id``, they are those of one session that the caller may use, by either\nof its ids. Without it, they are those of the session that was opened last.",
         "operationId": "get_spend_spend_get",
         "parameters": [
           {
@@ -4451,7 +4451,7 @@
           "runs"
         ],
         "summary": "Cancel a durable run",
-        "description": "Cancel a durable run (sets status to CANCELLED and disarms its wait).\n\nIdempotent: cancelling an already-terminal run returns 200 with the\ncurrent status.",
+        "description": "Cancel a durable run: set its status, disarm its wait, and stop the turn it is in.\n\nIdempotent: cancelling an already-terminal run returns 200 with the\ncurrent status.",
         "operationId": "delete_run_runs__run_id__delete",
         "parameters": [
           {
@@ -4502,7 +4502,7 @@
           "runs"
         ],
         "summary": "Wake a WAITING run",
-        "description": "Wake a WAITING run by resolving its wait condition.\n\nEnqueues a durable ``resume_run`` job on the process-level job queue\n(ADR-0004) when wired, falling back to inline execution in bare\ncontrol-plane test harnesses.\n\nReturns ``{\"status\": \"waking\", \"run_id\": \"...\"}``. If the run is not WAITING,\nreturns 409.",
+        "description": "Wake a WAITING run by resolving its wait condition.\n\nThe run goes on in its own conversation, with ``result`` as what it waited for, and\nis ``completed`` when that turn has finished. If something cuts the turn off, such as\na stop, a spending limit, a failed model call, or a crash, the run is ``waiting``\nagain and its ``detail`` says why. Hachi doesn't repeat it by itself, because the\nturn can have done a part of the task. Wake the run once more to go on: the model\nis then told to check what is already done.\n\nEnqueues a durable ``resume_run`` job on the process-level job queue\n(ADR-0004) when wired, falling back to inline execution in bare\ncontrol-plane test harnesses.\n\nA run that waits for a time needs no wake: it goes on then, or at the next start of\nHachi if that is later.\n\nIf several Hachi share a home, the one that has the chat open carries on the task.\nIf none has, any of them does it that serves chats.\n\nReturns ``{\"status\": \"waking\", \"run_id\": \"...\"}``. If the run is not WAITING,\nreturns 409. Closing a chat is final, so the wake of a task in a closed chat gets a\n409 too, and cancels the run.",
         "operationId": "post_run_wake_runs__run_id__wake_post",
         "parameters": [
           {
@@ -5232,6 +5232,18 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "original": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original",
+            "description": "The text that the editor loaded. If the file has another text by now, nothing is saved and the answer is 409. Without it, the file is overwritten."
           }
         },
         "type": "object",
@@ -5858,7 +5870,7 @@
           "ts"
         ],
         "title": "InteractionRecord",
-        "description": "One row from ``interaction_log``: the per-turn ground truth for evals.\n\n``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings).\nNumeric fields are optional because they may be NULL for older rows."
+        "description": "One row from ``interaction_log``: the per-turn ground truth for evals.\n\n``tool_calls`` and ``memory_hits`` are decoded JSON arrays (lists of strings). A memory hit\nis the text of a fact, or the id of a past message or of a conversation's digest.\nNumeric fields are optional because they may be NULL for older rows."
       },
       "LimitsRequest": {
         "properties": {

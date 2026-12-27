@@ -168,6 +168,30 @@ describe('loadWork durable run placement and control actions (BB-240)', () => {
   });
 });
 
+describe('loadWork: why a durable run was cut off (BB-681)', () => {
+  it('keeps the reason of a run that waits again and of one that was cancelled', async () => {
+    const run = { session_id: 's1', updated_at: '2026-12-24T09:00:00Z' };
+    apiGetMock.mockImplementation((path: string) => {
+      if (path === '/runs') {
+        return Promise.resolve({
+          runs: [
+            { ...run, run_id: 'r1', status: 'waiting', detail: 'The task was stopped.' },
+            { ...run, run_id: 'r2', status: 'waiting', detail: '' },
+            { ...run, run_id: 'r3', status: 'cancelled', detail: 'Its chat was closed.' },
+          ],
+        });
+      }
+      return Promise.resolve(path === '/schedules' ? { schedules: [] } : []);
+    });
+
+    await loadWork();
+
+    const state = useStore.getState();
+    expect(state.runs.map((r) => r.problem)).toEqual(['The task was stopped.', undefined]);
+    expect(state.failed.map((f) => f.error)).toEqual(['Its chat was closed.']);
+  });
+});
+
 describe('loadWork: run budgets (BB-1403)', () => {
   it('gives jobs and durable runs no budget, because the gateway reports none', async () => {
     apiGetMock.mockImplementation((path: string) => {
@@ -191,6 +215,36 @@ describe('loadWork: run budgets (BB-1403)', () => {
       ['Embed', undefined],
       ['Run r1', undefined],
     ]);
+  });
+});
+
+describe('loadWork: a task that was woken (BB-742)', () => {
+  it('shows the task once, although its wake is a job too', async () => {
+    const updated_at = '2026-12-24T09:00:00Z';
+    apiGetMock.mockImplementation((path: string) => {
+      if (path === '/jobs/active') {
+        return Promise.resolve([
+          { job_id: 'j1', kind: 'generic', label: 'wake:7f98ead7', status: 'running' },
+          { job_id: 'j2', kind: 'generic', label: 'wake:00000000', status: 'running' },
+        ]);
+      }
+      if (path === '/runs') {
+        const run_id = '7f98ead7-1111-4222-8333-444455556666';
+        const canceled = '00000000-1111-4222-8333-444455556666';
+        return Promise.resolve({
+          runs: [
+            { run_id, session_id: 's1', status: 'running', updated_at },
+            { run_id: canceled, session_id: 's1', status: 'cancelled', updated_at },
+          ],
+        });
+      }
+      return Promise.resolve(path === '/schedules' ? { schedules: [] } : []);
+    });
+
+    await loadWork();
+
+    // The second run was canceled, so its job is the only sign that its turn still ends.
+    expect(useStore.getState().runs.map((r) => r.title)).toEqual(['wake:00000000', 'Run 7f98ead7']);
   });
 });
 

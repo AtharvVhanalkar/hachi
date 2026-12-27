@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from hachi.core.events._taxonomy import (
+    JOB_RETRY,
     SESSION_CHAT_COMPLETED,
     SESSION_CHAT_FAILED,
     SESSION_CHAT_STARTED,
@@ -22,6 +23,7 @@ EVENTS_PER_RUN = 10_000_000
 # a long answer has thousands of small pieces, so that turn may take more.
 _EVENTS_KEPT = 2_000
 _EVENTS_KEPT_WITH_TURN = 20_000
+_FAILURES_KEPT = 500
 
 
 def _looks_like_error(text: str) -> bool:
@@ -224,8 +226,11 @@ def advance_activity(
         SESSION_CHAT_FAILED,
         "job.completed",
         "job.failed",
+        "job.dead_letter",
+        JOB_RETRY,
     ):
-        # A finished background job (success OR failure) returns activity to idle.
+        # A finished background job (success OR failure) returns activity to idle, and so
+        # does one that waits for its next try.
         # A failed job is already surfaced via the warn counter and the jobs snapshot;
         # it must NOT flip the main activity status to "Failed", or a successful chat
         # turn would render the whole session as failed. Only a real boot failure
@@ -254,7 +259,7 @@ class RuntimeReadModelStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._boot_ready = False
-        self._jobs: dict[str, JobSnapshot] = {}
+        self._jobs: dict[str, JobSnapshot] = {}  # Those that run now.
         self._job_failures: list[JobFailureSnapshot] = []
         self._permission_audit: list[PermissionAuditSnapshot] = []
         self._subagent_reports: list[SubAgentReportSnapshot] = []
@@ -379,32 +384,17 @@ class RuntimeReadModelStore:
                     status="running",
                 )
 
-            if event.name == "job.completed":
-                job_id = str(event.payload.get("job_id", "job:unknown"))
-                current = self._jobs.get(job_id)
-                self._jobs[job_id] = JobSnapshot(
-                    job_id=job_id,
-                    kind=current.kind if current else str(event.payload.get("kind", "generic")),
-                    label=current.label
-                    if current and current.label != "Job"
-                    else str(event.payload.get("label") or event.payload.get("job_name", "Job")),
-                    status=str(event.payload.get("status", "completed")),
-                )
+            if event.name in ("job.completed", JOB_RETRY):
+                self._jobs.pop(str(event.payload.get("job_id", "job:unknown")), None)
 
             if event.name in ("job.failed", "job.dead_letter"):
                 job_id = str(event.payload.get("job_id", "job:unknown"))
-                current = self._jobs.get(job_id)
+                current = self._jobs.pop(job_id, None)
                 kind = current.kind if current else str(event.payload.get("kind", "generic"))
                 label = (
                     current.label
                     if current and current.label != "Job"
                     else str(event.payload.get("label") or event.payload.get("job_name", "Job"))
-                )
-                self._jobs[job_id] = JobSnapshot(
-                    job_id=job_id,
-                    kind=kind,
-                    label=label,
-                    status=str(event.payload.get("status", "failed")),
                 )
                 # Scrub the raw error string before it lands in the web-facing
                 # job-failure surface (gateway /sessions/{id}/events + memory browser).
@@ -420,6 +410,7 @@ class RuntimeReadModelStore:
                         timestamp=event.timestamp,
                     )
                 )
+                del self._job_failures[:-_FAILURES_KEPT]
 
             if event.name == "permission.requested":
                 self._permission_audit.append(
@@ -490,7 +481,7 @@ class RuntimeReadModelStore:
 
     def active_jobs(self) -> tuple[JobSnapshot, ...]:
         with self._lock:
-            return tuple(job for job in self._jobs.values() if job.status == "running")
+            return tuple(self._jobs.values())
 
     def permission_audit(self, limit: int = 50) -> tuple[PermissionAuditSnapshot, ...]:
         with self._lock:

@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from hachi.core.security._permissions_file import (
         GrantError,
         TierChange,
+        add_folder,
         lock_permissions,
         read_permissions_tier,
         require_one_item,
@@ -166,6 +167,7 @@ _EXPORTS = {
     "revoke": "_granted_access",
     "GrantError": "_permissions_file",
     "TierChange": "_permissions_file",
+    "add_folder": "_permissions_file",
     "lock_permissions": "_permissions_file",
     "read_permissions_tier": "_permissions_file",
     "require_one_item": "_permissions_file",
@@ -248,6 +250,7 @@ __all__ = [
     "TreeScanError",
     "TurnApprovals",
     "ValidationResult",
+    "add_folder",
     "blocked_folder_in",
     "build_action_approver",
     "build_session_permissions",

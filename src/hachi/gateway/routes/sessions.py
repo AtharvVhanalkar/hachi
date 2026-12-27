@@ -204,19 +204,19 @@ def _add_message_routes(
             )
             if slash_result is not None:
                 return slash_result
-            if sessions is not None:
-                sessions.resume(target, caller_hash)
-            augmented = _build_augmented_prompt(
-                payload.prompt,
-                payload.attachment_ids,
-                control_plane.max_prompt_chars,
-                caller_hash=caller_hash,
-            )
             request_turn = TurnRequest(
                 turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id
             )
             answering = control_plane.running_turns.answer({target, session_id}, idem_key or None)
-            with person_attached(), answering:
+            with person_attached(), answering:  # A chat that answers doesn't rest.
+                if sessions is not None:
+                    sessions.resume(target, caller_hash)
+                augmented = _build_augmented_prompt(
+                    payload.prompt,
+                    payload.attachment_ids,
+                    control_plane.max_prompt_chars,
+                    caller_hash=caller_hash,
+                )
                 result = control_plane.send_message(
                     session_id=target, prompt=augmented, turn=request_turn
                 )
@@ -267,7 +267,7 @@ def _add_forget_routes(
             view = SessionView(control_plane, session_id, caller_hash)
             _check_session_ownership(view.target(), caller_hash)
             with open_stores() as stores:
-                taught = stores.memory.read_facts_of(session_id)
+                taught = stores.memory.read_facts_of([session_id])
             return TaughtFactList(
                 items=[TaughtFactItem(id=fact_id, text=text) for fact_id, text in taught.items()]
             )
@@ -316,8 +316,8 @@ def _add_control_routes(
     async def cleanup_empty_sessions() -> Any:
         """Delete all empty sessions (no messages) from the SQLite store.
 
-        Safe to call at any time. Sessions that are still booting (in memory with
-        no messages yet) are not affected, because they have no database row yet.
+        Safe to call at any time. A session that is open is not affected, also if its first
+        message is still to come.
 
         Returns:
             ``{"removed": <count>}``, the number of rows deleted.
