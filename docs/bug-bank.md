@@ -11458,6 +11458,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
 
+### BB-1454: Parallel delegation leaked orchestrator skills, skipped leases, dropped schema options, and saved stopped sub-agents as facts
+
+- Symptom: `delegate_parallel_tasks` ran sub-agents with the orchestrator's `SkillEngine`, so they could read `scope=orchestrator` skill nodes, and ignored `write_targets`, so parallel tasks took no write leases.
+  The parallel schema listed only `role`, `task`, and `context`, so the model could not pass `write_targets` or `model`.
+  A stopped sub-agent reported `SUCCESS`, and its partial answer was saved as a fact.
+- Root cause: `_make_delegate_parallel_tasks` called `_make_delegate_task` without `skill_engine` or `lease_manager`; `_parallel_delegation` kept only `role`, `task`, and `context`; `DELEGATE_PARALLEL_TASKS_SCHEMA` omitted `write_targets` and `model`; and `SubAgentRuntime._finished_status` mapped `TurnOutcome.CANCELLED` to `SUCCESS`.
+- Fix: `_make_delegate_parallel_tasks` passes `skill_engine` and `lease_manager` to `_make_delegate_task`; `DELEGATE_PARALLEL_TASKS_SCHEMA` exposes `write_targets` and `model` and `_parallel_delegation` forwards both to each task; `_finished_status` maps `TurnOutcome.CANCELLED` to `SubAgentStatus.ERROR`, so `_persist_delegation_result` saves no fact for a stopped sub-agent.
+- Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
+- Locked by: `tests/test_cancellation_and_subagent_isolation.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
