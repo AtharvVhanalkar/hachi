@@ -16,17 +16,18 @@ from __future__ import annotations
 
 import logging
 import math
-import random
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
+from hachi.core._retry_after import (
+    extract_retry_after_seconds as extract_retry_after_seconds,
+)
+from hachi.core._retry_after import retry_sleep_seconds
 from hachi.core.llm import (
     BaseLLMClient,
     LLMResponse,
@@ -60,40 +61,8 @@ _TRANSIENT_EXCEPTION_NAMES: tuple[str, ...] = (
 )
 
 
-_MAX_RETRY_AFTER_S: float = 60.0
-
-
-def extract_retry_after_seconds(
-    exc: BaseException, *, max_wait_s: float = _MAX_RETRY_AFTER_S
-) -> float | None:
-    """Parse HTTP ``Retry-After`` seconds or HTTP-date from *exc*, clamped to *max_wait_s*."""
-    headers = getattr(exc, "headers", None) or getattr(
-        getattr(exc, "response", None), "headers", None
-    )
-    if not isinstance(headers, Mapping):
-        return None
-    raw = headers.get("Retry-After") or headers.get("retry-after")
-    if not raw:
-        return None
-    text = str(raw).strip()
-    try:
-        return max(0.0, min(max_wait_s, float(text)))
-    except ValueError:
-        try:
-            dt = parsedate_to_datetime(text)
-            dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
-            return max(0.0, min(max_wait_s, (dt - datetime.now(UTC)).total_seconds()))
-        except (TypeError, ValueError):
-            return None
-
-
 def _retry_sleep_seconds(exc: BaseException, policy: RetryPolicy, attempt: int) -> float:
-    """Return delay before next retry, honoring ``Retry-After`` when present (BB-373)."""
-    retry_after = extract_retry_after_seconds(exc)
-    if retry_after is not None:
-        return retry_after
-    base_wait = policy.backoff_base_s * (2 ** (attempt - 1))
-    return base_wait * random.uniform(0.5, 1.5) if base_wait > 0.0 else 0.0  # noqa: S311 - retry jitter, not crypto
+    return retry_sleep_seconds(exc, policy.backoff_base_s, attempt)
 
 
 def _is_transient(exc: BaseException) -> bool:

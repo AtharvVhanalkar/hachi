@@ -706,8 +706,7 @@ class ExecutionLoop:
             streamed_parts: list[str] = []
             try:
                 pause(delay)
-                if self._cancel_event.is_set():
-                    raise _StreamCancelled("")
+                _retry_policy.raise_if_cancelled(self._cancel_event, _StreamCancelled)
                 gen = stream_well_formed(self._turn_client, **kwargs)
                 while True:
                     try:
@@ -735,15 +734,7 @@ class ExecutionLoop:
                 delay = _retry_policy.compute_retry_delay(
                     exc, attempt=attempt, base_delay=_LLM_RETRY_BASE_DELAY
                 )
-                self.on_event(
-                    LLM_RETRY,
-                    {
-                        "attempt": attempt,
-                        "error": str(exc),
-                        "wait_seconds": delay,
-                        "rate_limited": getattr(exc, "status_code", None) == 429,
-                    },
-                )
+                self.on_event(LLM_RETRY, _retry_policy.retry_event_payload(exc, attempt, delay))
         return LLMResponse()  # unreachable; satisfies type checker
 
     def _budget_exceeded(self) -> str | None:

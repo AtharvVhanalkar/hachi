@@ -74,6 +74,23 @@ def sleep_before_retry(
     time.sleep(wait_s)
 
 
+def retry_event_payload(exc: BaseException, attempt: int, delay: float) -> dict[str, Any]:
+    """Build the ``llm.retry`` event payload including wait_seconds and rate_limited."""
+    return {
+        "attempt": attempt,
+        "error": str(exc),
+        "wait_seconds": delay,
+        "rate_limited": getattr(exc, "status_code", None) == 429,
+    }
+
+
+def raise_if_cancelled(cancel_event: object, exc_type: type[Exception]) -> None:
+    """Raise *exc_type* immediately if *cancel_event* is already set."""
+    is_set = getattr(cancel_event, "is_set", None)
+    if callable(is_set) and is_set():
+        raise exc_type("")
+
+
 def _estimate_prompt_overhead(
     system_prompt: str | None,
     dynamic_system: str | None,
