@@ -21,9 +21,8 @@ Performance:
       prepare_for_turn(). prepare_for_turn() inserts a lightweight placeholder
       checkpoint immediately and enqueues a background job on the durable queue
       that generates the structured summary.
-    - Fact extraction and summaries reuse the shared AnthropicClient from
-      get_llm_client() instead of
-      constructing a new instance on every call (the shared LLM client fix).
+    - Summaries reuse the session's model client instead of opening a connection
+      for each one.
 """
 
 from __future__ import annotations
@@ -31,6 +30,8 @@ from __future__ import annotations
 import logging
 import threading
 from typing import TYPE_CHECKING, Any
+
+import httpx
 
 from hachi.core.config import read_env
 from hachi.core.llm import Message
@@ -223,8 +224,10 @@ def extract_facts(
         return "skipped:no_writer"
 
     # ---- M1 typed path ----
+    from hachi.core.memory._tool_support import refuses_tools, report_no_tool_call
     from hachi.core.memory._writer import MemoryNode, _slugify
 
+    model = str(getattr(llm_client, "model", "unknown"))
     # prose: off
     _EXTRACT_TOOL: dict[str, Any] = {
         "name": "extract_memory_nodes",
@@ -301,25 +304,29 @@ def extract_facts(
         },
     }
 
-    response = llm_client.generate(
-        messages=[_LLMMessage(role="user", content=f"Extract memory from:\n\n{snippet}")],
-        system_prompt=(
-            "You are a precision memory extraction engine. "
-            "Extract ONLY durable facts worth keeping across sessions. "
-            "Use the extract_memory_nodes tool. "
-            "Return an empty nodes list if nothing is worth extracting."
-        ),
-        tools=[_EXTRACT_TOOL],
-    )
+    try:
+        response = llm_client.generate(
+            messages=[_LLMMessage(role="user", content=f"Extract memory from:\n\n{snippet}")],
+            system_prompt=(
+                "You are a precision memory extraction engine. "
+                "Extract ONLY durable facts worth keeping across sessions. "
+                "Use the extract_memory_nodes tool. "
+                "Return an empty nodes list if nothing is worth extracting."
+            ),
+            tools=[_EXTRACT_TOOL],
+        )
+    except httpx.HTTPStatusError as exc:
+        if refuses_tools(exc):
+            return report_no_tool_call(model)
+        raise
     # prose: on
     _record_extraction_spend(llm_client, response)
 
-    raw_nodes: list[dict[str, Any]] = []
-    for tc in response.tool_calls or []:
-        if tc.name == "extract_memory_nodes":
-            raw_nodes = (tc.input or {}).get("nodes", [])
-            break
+    call = next((c for c in response.tool_calls or [] if c.name == "extract_memory_nodes"), None)
+    if call is None:
+        return report_no_tool_call(model)
 
+    raw_nodes: list[dict[str, Any]] = (call.input or {}).get("nodes", [])
     if not raw_nodes:
         logger.debug("extract_facts (typed): no nodes extracted")
         return "extracted_typed:0"
@@ -435,12 +442,8 @@ class MemoryManager(ContextBudgetMixin, HistoryRewindMixin):
                        sync_turn() requires a job queue; without one, memory extraction
                        is disabled and a WARNING is logged.
             llm_client: Optional shared LLM client.  When provided,
-                        background memory ops (fact extraction, structured summary) reuse
-                        this client's already-open HTTP/TLS connection instead of
-                        constructing a new AnthropicClient.  The client is used as-is
-                        for background ops; callers that need a distinct model (e.g. a
-                        cheaper haiku model) may pass a pre-configured client here.
-                        Falls back to get_llm_client() when None.
+                        structured summaries reuse this client's already-open HTTP/TLS
+                        connection.  Falls back to get_llm_client() when None.
             strict_errors: When True (default), memory write errors are surfaced loudly
                            via the job queue failure pipeline instead of being swallowed.
                            Set to False only in tests or debugging scenarios.
@@ -465,6 +468,8 @@ class MemoryManager(ContextBudgetMixin, HistoryRewindMixin):
         self.job_queue = job_queue
         self.strict_errors: bool = True
         self._memory_writer: Any = None  # MemoryWriter; set by orchestrator for M1 write path
+        # The provider this conversation uses, so its text goes to no other one (BB-1420).
+        self.provider_id: str = ""
         # Optional shared LLM client.  When set, _resolve_llm_client() returns it
         # instead of constructing a new instance via get_llm_client().
         self._llm_client: Any | None = llm_client
@@ -531,6 +536,7 @@ class MemoryManager(ContextBudgetMixin, HistoryRewindMixin):
                 payload={
                     "session_id": session_id_val,
                     "text": combined,
+                    "provider_id": self.provider_id,
                 },
                 status=JobStatus.PENDING,
                 job_type="sync",
@@ -1200,12 +1206,12 @@ class MemoryManager(ContextBudgetMixin, HistoryRewindMixin):
 
         Prefer the injected shared client (set at construction time
         by the orchestrator) so all memory ops reuse the same connection pool as the
-        main execution loop.  Falls back to the module-level singleton from
-        get_llm_client() when no client was injected (e.g. in tests or
-        legacy callers).
+        main execution loop.  Falls back to get_llm_client() when no client was
+        injected (e.g. in tests or legacy callers).
 
         Returns:
-            A client with a .generate() method, or None when no API key is available.
+            A client with a .generate() method, or None when the configured provider
+            isn't usable.
         """
         if self._llm_client is not None:
             return self._llm_client

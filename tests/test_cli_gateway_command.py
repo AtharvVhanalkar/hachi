@@ -568,7 +568,7 @@ def test_run_repl_skips_gateway_bootstrap(monkeypatch) -> None:
         "gateway_started": False,
     }
 
-    def _fake_run_repl() -> None:
+    def _fake_run_repl(resume_session_id: str | None = None) -> None:
         state["run_repl_called"] = True
 
     def _fake_start_gateway_server(
@@ -593,6 +593,7 @@ def test_run_repl_skips_gateway_bootstrap(monkeypatch) -> None:
     assert state["gateway_started"] is False
 
 
+@pytest.mark.usefixtures("isolated_hachi_home")
 def test_apply_quick_setup_runs_only_when_needed(monkeypatch) -> None:
     state: dict[str, int] = {
         "best_provider": 0,
@@ -631,6 +632,7 @@ def test_apply_quick_setup_runs_only_when_needed(monkeypatch) -> None:
     assert state == {"best_provider": 1, "build": 1, "apply": 1}
 
 
+@pytest.mark.usefixtures("isolated_hachi_home")
 def test_apply_quick_setup_skips_when_already_configured(monkeypatch) -> None:
     state: dict[str, int] = {
         "detect": 0,
