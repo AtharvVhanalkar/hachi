@@ -24,18 +24,22 @@ Concurrency and caching:
 
 import concurrent.futures
 import contextlib
+import itertools
 import logging
 import threading
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from hachi.core.agent import _safety_guards, _schema_validation, _spend_guard, _turn_outcome
-from hachi.core.agent._tool_arguments import without_nulls
+from hachi.core.agent import _safety_guards, _spend_guard, _turn_outcome
+from hachi.core.agent._answer_room import AnswerRoom
+from hachi.core.agent._retry_wait import describe_retry, plan_retry
+from hachi.core.agent._tool_arguments import prepare_arguments, without_nulls
 from hachi.core.agent._tool_results import TOOL_RESULT_CHARS, TOOL_THREAD_PREFIX, ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
 from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, unfinished_note
 from hachi.core.agent._unfinished_calls import ChatCalls
+from hachi.core.agent._unknown_tools import answer_unknown_tool
 from hachi.core.events import (
     BUDGET_EXCEEDED,
     BUDGET_UNENFORCED,
@@ -47,9 +51,11 @@ from hachi.core.events import (
 from hachi.core.llm import (
     BaseLLMClient,
     LLMResponse,
+    LoggedRequest,
     Message,
     ModelCallStoppedError,
     ToolCall,
+    may_pass,
     pause,
     repair_json,
     repair_text,
@@ -69,10 +75,6 @@ from hachi.core.security import ToolAccess, truncate_guarded
 
 logger = logging.getLogger(__name__)
 
-# Transient HTTP statuses worth retrying on (rate limit, overloaded, gateway errors).
-_RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
-_RETRYABLE_HINTS = ("overloaded", "rate limit", "timeout", "timed out", "temporarily", "connection")
-_MAX_LLM_RETRIES = 3
 _LLM_RETRY_BASE_DELAY = 1.0
 
 # Tool-output compression: cap text results before they enter history.
@@ -95,25 +97,6 @@ def _compress_tool_output(text: str, max_chars: int = _TOOL_OUTPUT_MAX_CHARS) ->
     knows the output was cut. Non-tool (ToolResultBlocks) paths never call this.
     """
     return truncate_guarded(text, max_chars)
-
-
-def _is_retryable_llm_error(exc: Exception) -> bool:
-    """Best-effort detection of transient LLM/provider errors (provider-agnostic).
-
-    Checks an HTTP status code (Anthropic/OpenAI SDK exceptions expose
-    ``status_code``; httpx exposes ``response.status_code``) and falls back to
-    message heuristics for connection/timeout errors that carry no status.
-    """
-    if getattr(exc, "transient", None) is False:  # Such as a wait that ran out (BB-1408).
-        return False
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        response = getattr(exc, "response", None)
-        status = getattr(response, "status_code", None)
-    if isinstance(status, int):
-        return status in _RETRYABLE_STATUS
-    message = str(exc).lower()
-    return any(hint in message for hint in _RETRYABLE_HINTS)
 
 
 class AgentException(Exception):
@@ -381,14 +364,16 @@ class ToolRegistry:
             raise ValueError(f"Tool call '{tool_call.name}' rejected: {tool_call.parse_error}")
 
         if tool_call.name not in self._tools:
-            return f"Error: Tool '{tool_call.name}' is not registered."
+            groups = {name: self._groups.get(name, "core") for name in self._tools}
+            texts = {item["name"]: str(item.get("description", "")) for item in self._schemas}
+            return answer_unknown_tool(tool_call.name, groups, texts)
 
         func = self._tools[tool_call.name]
         schema = next((item for item in self._schemas if item["name"] == tool_call.name), {})
         arguments = without_nulls(tool_call.input, schema)
         if (refusal := self.access.refusal(tool_call.name, func, arguments)) is not None:
             return refusal
-        _schema_validation.validate_registered_call(self._schemas, tool_call)
+        arguments = prepare_arguments(func, arguments, schema)
         return func(**arguments)  # The loop handles a suspension, and tells the model of an error.
 
 
@@ -700,9 +685,8 @@ class ExecutionLoop:
     def _stream_generate(self, on_delta: Callable[[str], None], **kwargs: Any) -> LLMResponse:
         """Drive generate_stream(), emit per-chunk callbacks, return the LLMResponse.
 
-        Retries on pre-stream transient errors (bounded exponential backoff,
-        same retry/backoff constants used elsewhere in this module). Does NOT
-        retry mid-stream failures to avoid emitting duplicate output.
+        Retries on pre-stream transient errors, after the wait that ``plan_retry``
+        gives. Does NOT retry mid-stream failures to avoid emitting duplicate output.
 
         Checks the cancel flag and wall-clock deadline after each chunk so an
         in-flight generation can be interrupted promptly by cancel() or a timeout.
@@ -710,8 +694,8 @@ class ExecutionLoop:
         caught immediately in ``run()``) when interrupted mid-stream so the caller
         can commit partial text and return a clean result without touching LLMResponse.
         """
-        delay = 0.0
-        for attempt in range(1, _MAX_LLM_RETRIES + 1):
+        delay = waited = 0.0
+        for attempt in itertools.count(1):
             chunks_yielded = 0
             streamed_parts: list[str] = []
             sent: dict[str, Any] = {}
@@ -734,21 +718,17 @@ class ExecutionLoop:
                 raise  # propagate to run() without retry
             except Exception as exc:
                 self._raise_if_over(streamed_parts, sent, exc)
-                if (
-                    chunks_yielded > 0
-                    or attempt >= _MAX_LLM_RETRIES
-                    or not _is_retryable_llm_error(exc)
-                ):
+                wait = plan_retry(exc, attempt, _LLM_RETRY_BASE_DELAY, waited)
+                if chunks_yielded > 0 or wait is None or not may_pass(exc):
                     raise
-                delay = delay * 2 or _LLM_RETRY_BASE_DELAY
+                delay, waited = wait, waited + wait
                 logger.warning(
-                    "LLM stream failed pre-output (attempt %d/%d): %s; retrying in %.1fs",
+                    "LLM stream failed pre-output (attempt %d): %s; retrying in %.1fs",
                     attempt,
-                    _MAX_LLM_RETRIES,
                     exc,
                     delay,
                 )
-                self.on_event(LLM_RETRY, {"attempt": attempt, "error": str(exc)})
+                self.on_event(LLM_RETRY, describe_retry(exc, attempt, delay))
         return LLMResponse()  # unreachable; satisfies type checker
 
     def _raise_if_over(
@@ -859,16 +839,19 @@ class ExecutionLoop:
         ceiling_reason = self._safety_ceiling_exceeded()
         return _spend_guard.Refusal(ceiling_reason, "safety_ceiling") if ceiling_reason else None
 
-    def _refuse_next_call(self, request: dict[str, Any]) -> _spend_guard.Refusal | None:
+    def _refuse_next_call(
+        self, request: dict[str, Any], asked: LoggedRequest | None = None
+    ) -> _spend_guard.Refusal | None:
         """Return why *request* must not be sent, or None when it fits under every cap.
 
         Args:
             request: The keyword arguments for the model client.
+            asked: The request that is about to go out for it, if there is one already.
         """
         scope = _spend_guard.scope_of(self.cost_tracker)
         daily_caps = _spend_guard.daily_caps(self.cost_tracker, scope.daily_budget)
         caps = (*self._session_caps(), *self._turn_caps(), *daily_caps)
-        review = _spend_guard.review_call(self._turn_client, request, caps, scope)
+        review = _spend_guard.review_call(self._turn_client, request, caps, scope, asked)
         if review.warning and scope.claim_warning(review.warning):
             logger.warning(review.warning)
             self.on_event(BUDGET_UNENFORCED, {"message": review.warning})
@@ -1031,6 +1014,7 @@ class ExecutionLoop:
         try:
             iterations = 0
             _tool_guard = _safety_guards.TurnToolGuard.for_loop(self)
+            room = AnswerRoom()
 
             while iterations < max_iterations:
                 iterations += 1
@@ -1110,6 +1094,7 @@ class ExecutionLoop:
                 # the cache-split parameter keep working unchanged.
                 if dynamic_system is not None:
                     gen_kwargs["dynamic_system"] = dynamic_system
+                room.add_note(gen_kwargs)
 
                 # BB-1402: refuse a call that could cross a cap while it is still free.
                 refusal = self._refuse_next_call(gen_kwargs)
@@ -1204,6 +1189,8 @@ class ExecutionLoop:
                     assistant_content.append(tool_use_history_block(tc))
 
                 if not assistant_content:
+                    if iterations < max_iterations and room.allows_another_try(response):
+                        continue
                     # Empty response with no tool calls means the LLM stopped
                     # cleanly (e.g. max_tokens reached mid-token). Treat it as a
                     # graceful finish rather than falling through to the misleading
@@ -1366,7 +1353,7 @@ class ExecutionLoop:
                     # can persist RunState(WAITING) + arm the registry. Without this
                     # the wait_kind/wait_key were lost inside the return string.
                     self._last_suspend = suspend_exc
-                    return f"[WORKFLOW SUSPENDED] {suspend_exc.reason}"
+                    return f"[WORKFLOW SUSPENDED] {' '.join(suspend_exc.reason.split())}"
 
             self.on_event(
                 SESSION_ITERATION_LIMIT,

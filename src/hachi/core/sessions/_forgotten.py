@@ -6,10 +6,14 @@ loses its text, wherever ``sessions.db`` keeps it.
 
 from __future__ import annotations
 
+import json
+import re
+from functools import cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Collection, Iterator
 
 ERASED = "[This text was erased.]"
 #: How much of a message ``sessions.db`` keeps.
@@ -18,6 +22,10 @@ MAX_MESSAGE_CHARS = 50_000
 CREATE_TABLE = (
     "CREATE TABLE IF NOT EXISTS forgotten_messages (message_id INTEGER PRIMARY KEY) WITHOUT ROWID"
 )
+# How much of a message tells which digest repeats it. A digest has 120 characters of each.
+_OPENING_CHARS = 200
+# How the digest of a conversation begins.
+_DIGEST = re.compile(r"Episode: \d+ turn\(s\)")
 # A user's message and what follows it, up to the next message of the user.
 _READ_TURN = """
 SELECT id, role, content FROM messages
@@ -30,7 +38,7 @@ ORDER BY id
 
 
 def forget_turn(conn: sqlite3.Connection, session_id: str, message_id: int, *, erase: bool) -> bool:
-    """Forget a user's message and its answer, in the open transaction.
+    """Forget a user's message and its answer, in one transaction, which the caller ends.
 
     Args:
         conn: The connection to ``sessions.db``.
@@ -41,6 +49,10 @@ def forget_turn(conn: sqlite3.Connection, session_id: str, message_id: int, *, e
     Returns:
         Whether the session holds that message.
     """
+    if not conn.in_transaction:
+        # Another erasure must not change the text between the read and the write, because
+        # the word index has to be told the text that it holds.
+        conn.execute("BEGIN IMMEDIATE")
     key = {"session": session_id, "message": message_id}
     turn = [tuple(row) for row in conn.execute(_READ_TURN, key)]
     for row_id, _role, _text in turn:
@@ -113,10 +125,70 @@ def drop_replies(conn: sqlite3.Connection, session_id: str) -> None:
 
 
 def drop_recalled(conn: sqlite3.Connection, texts: list[str]) -> None:
-    """Remove what earlier turns recalled from the log, where it repeats one of *texts*."""
-    for text in filter(None, texts):
-        conn.execute(
-            "UPDATE interaction_log SET memory_hits = '[]' WHERE EXISTS"
-            " (SELECT 1 FROM json_each(memory_hits) WHERE instr(value, ?) > 0)",
-            (text,),
+    """Remove what earlier turns recalled from the log, where it repeats one of *texts*.
+
+    Others can write while this looks through the log. A row that they change meanwhile is
+    read again, so that neither change is lost.
+    """
+    wanted = [text for text in texts if text]
+
+    @cache  # Many turns recall the same facts.
+    def _is_gone(hit: str) -> bool:
+        return any(text in hit for text in wanted)
+
+    while wanted:
+        changed = [
+            (json.dumps([hit for hit in hits if not _is_gone(hit)]), row_id, logged)
+            for row_id, logged, hits in _read_recalled(conn, "[")
+            if any(_is_gone(hit) for hit in hits)
+        ]
+        if not changed:
+            return
+        # This begins the transaction, so a second look would find the rows that are left.
+        written = conn.executemany(
+            "UPDATE interaction_log SET memory_hits = ? WHERE id = ? AND memory_hits = ?", changed
         )
+        if written.rowcount == len(changed):
+            return
+
+
+def read_logged_digests(conn: sqlite3.Connection) -> list[str]:
+    """Return the digests that earlier turns recalled, if the log has their text.
+
+    0.4.0 logged it. Newer entries name a digest by its id (BB-725).
+    """
+    rows = _read_recalled(conn, '"Episode: ')
+    return list({hit for _id, _json, hits in rows for hit in hits if _DIGEST.match(hit)})
+
+
+def _read_recalled(conn: sqlite3.Connection, part: str) -> Iterator[tuple[str, str, list[str]]]:
+    """Yield the id and the JSON of each log row that has *part*, and what its turn recalled.
+
+    Python decodes the JSON, because SQLite can't return half of an emoji.
+    """
+    rows = conn.execute(
+        "SELECT id, memory_hits FROM interaction_log"
+        " WHERE memory_hits != '[]' AND instr(memory_hits, ?) > 0",
+        (part,),
+    )
+    for row_id, logged in rows:
+        yield row_id, logged, [str(hit) for hit in json.loads(logged)]
+
+
+def read_openings(conn: sqlite3.Connection, session_ids: Collection[str]) -> set[str]:
+    """Return how each message of the user in some conversations begins.
+
+    The log of a conversation is swept after a while, and its messages stay. So both count.
+    """
+    rows = conn.execute(
+        "WITH chosen AS (SELECT value FROM json_each(?))"
+        " SELECT content FROM messages WHERE role = 'user' AND session_id IN chosen"
+        " UNION ALL SELECT user_input FROM interaction_log WHERE session_id IN chosen",
+        (json.dumps(list(session_ids)),),
+    )
+    return {_shorten(text.strip()) for (text,) in rows if text is not None}
+
+
+def _shorten(text: str) -> str:
+    # The mark keeps blanks at the cut, which a digest would leave out.
+    return text if len(text) <= _OPENING_CHARS else f"{text[:_OPENING_CHARS]}…"

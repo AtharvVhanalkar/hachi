@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from hachi.core.errors import HachiError
+
 
 class JobStatus(StrEnum):
     """Job lifecycle states."""
@@ -17,6 +19,23 @@ class JobStatus(StrEnum):
     FAILED = "failed"  # Structurally unexecutable (terminal, no handler)
     DEAD_LETTER = "dead_letter"  # Retry-exhausted but handler exists; re-driveable
     CANCELLED = "cancelled"  # Explicitly cancelled
+
+
+class JobPostponedError(HachiError):
+    """Raised by a handler that did nothing yet, because the job can't run now.
+
+    The job runs again later, as often as necessary. That isn't a failed attempt.
+    """
+
+    def __init__(self, reason: str, delay_seconds: float) -> None:
+        """Say why the job can't run now, and when to try again.
+
+        Args:
+            reason: Why it can't run.
+            delay_seconds: How long to wait.
+        """
+        super().__init__(reason)
+        self.delay_seconds = delay_seconds
 
 
 @dataclass(slots=True)
@@ -129,6 +148,10 @@ class JobQueue(ABC):
     @abstractmethod
     def get_recent_jobs(self, limit: int = 50, job_type: str | None = None) -> list[Job]:
         """Fetch recent jobs, optionally filtered by type."""
+
+    @abstractmethod
+    def find_unfinished(self, handler_name: str) -> list[Job]:
+        """Return each job of a handler that runs now or is still to run, at any time."""
 
     @abstractmethod
     def get_failed_jobs(self, limit: int = 20) -> list[Job]:

@@ -28,7 +28,7 @@ from hachi.core.memory._provider import (
     MemoryUnavailableError,
 )
 from hachi.core.memory._redaction import redact_results, redact_text
-from hachi.core.memory._snapshot import file_snapshot
+from hachi.core.memory._snapshot import continue_snapshot, file_snapshot
 from hachi.core.memory._turn_changes import note_saved_fact
 from hachi.core.memory._vectors import VectorStore, drop_vectors
 from hachi.core.memory._writer import fact_name
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from hachi.core.memory._records import Delegation, LoggedDelegation, MemoryRecords
     from hachi.core.memory._writer import MemoryWriter
     from hachi.core.providers import Embedder
+    from hachi.core.sessions import TurnSpan
 
 logger = logging.getLogger(__name__)
 
@@ -216,9 +217,16 @@ class FTS5MemoryProvider(MemoryProvider):
         self._overwrite_forgotten()
         return forgotten
 
-    def read_facts_of(self, session_id: str) -> dict[str, str]:
-        """Return the current facts that only one conversation taught, by id."""
-        return self._memory_writer.read_facts_of(session_id) if self._memory_writer else {}
+    def read_facts_of(
+        self, session_ids: Collection[str], *, with_ended: bool = False
+    ) -> dict[str, str]:
+        """Return the facts that only some conversations taught, by id."""
+        if self._memory_writer is None:
+            return {}
+        facts: dict[str, str] = self._memory_writer.read_facts_of(
+            session_ids, with_ended=with_ended
+        )
+        return facts
 
     def forget_sessions(self, session_ids: Collection[str], *, with_facts: bool) -> int:
         """Remove conversations' digests, and on request the facts that only they taught."""
@@ -229,6 +237,24 @@ class FTS5MemoryProvider(MemoryProvider):
         removed = int(self._memory_writer.forget_sessions(session_ids, with_facts=with_facts))
         self._overwrite_forgotten()
         return removed
+
+    def forget_delegations(self, span: TurnSpan) -> list[str]:
+        """Remove the tasks that a turn gave to sub-agents, and what was learned from them.
+
+        The facts go first, because only the log says which ones they are.
+        """
+        if self._records is None:
+            return []
+        learned = {f"core_memory:{fact_name(fact)}" for fact in self._records.read_facts_of(span)}
+        gone: list[str] = []
+        for fact_id in learned:
+            fact = self.read_fact(fact_id)
+            # Another conversation can have taught it too, or nobody knows which one (0.4.0).
+            if fact and {source.session_id for source in fact.sources} == {span.session_id}:
+                self.forget_fact(fact_id)
+                gone.extend(fact.texts)
+        self._records.forget_turn(span)
+        return gone
 
     def _overwrite_forgotten(self) -> None:
         """Take what facts that are gone said out of the search index's file."""
@@ -292,6 +318,12 @@ class FTS5MemoryProvider(MemoryProvider):
         if self._graph_index is None:
             return ""
         return file_snapshot(self._graph_index)
+
+    def continue_memory_snapshot(self, kept: str) -> tuple[str, str]:
+        """Return *kept* and the new facts, or a new block if a fact of it is gone."""
+        if self._graph_index is None:
+            return "", ""
+        return continue_snapshot(self._graph_index, kept)
 
     def shutdown(self) -> None:
         """No resources to release."""

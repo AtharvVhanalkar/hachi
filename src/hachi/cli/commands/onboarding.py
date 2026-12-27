@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from hachi.cli.commands._refused_saves import end_with_reason
 from hachi.cli.commands.gateway import (
     _SERVE_DEFAULT_HOST,
     _SERVE_DEFAULT_NO_FRONTEND,
@@ -35,9 +36,10 @@ from hachi.core.config import (
 from hachi.core.security import (
     CredentialVault,
     GrantError,
+    KeyStoreError,
+    add_folder,
     lock_permissions,
     require_one_item,
-    write_permissions,
 )
 from hachi.gateway.workspace import (
     ensure_workspace,
@@ -336,35 +338,14 @@ def _modify_permissions_path(
 
 
 def _add_to_field(permissions_file: Path, field: str, resolved: str, console: Console) -> None:
-    """Append *resolved* to the line of *field*, inside ``lock_permissions``."""
-    lines = permissions_file.read_text(encoding="utf-8").splitlines()
-    modified = False
-
-    for i, line in enumerate(lines):
-        if line.strip().startswith(f"{field}="):
-            current_value = line.split("=", 1)[1].strip()
-            if current_value == "*":
-                console.print(f"[yellow]{field} already holds every folder.[/yellow]")
-                return
-            # Compare exact comma-separated tokens, not a substring (otherwise
-            # adding 'C:\\a' is wrongly rejected when 'C:\\abc' is already present).
-            existing = [token.strip() for token in current_value.split(",") if token.strip()]
-            if resolved in existing:
-                console.print(f"[yellow]'{resolved}' is already in {field}.[/yellow]")
-                return
-            existing.append(resolved)
-            lines[i] = f"{field}={', '.join(existing)}"
-            modified = True
-            break
-
-    if not modified:
-        console.print(
-            f"[red]Could not find '{field}' in the permissions file. Re-run with --reset.[/red]"
-        )
-        raise typer.Exit(1)
-
-    write_permissions(permissions_file, "\n".join(lines) + "\n")
-    console.print(f"[bold green]Added[/] '{resolved}' to {field}.")
+    """Add *resolved* to the list *field*, inside ``lock_permissions``, and say what happened."""
+    before = add_folder(permissions_file, field, resolved)
+    if before == ["*"]:
+        console.print(f"[yellow]{field} already holds every folder.[/yellow]")
+    elif resolved in before:
+        console.print(f"[yellow]'{escape(resolved)}' is already in {field}.[/yellow]")
+    else:
+        console.print(f"[bold green]Added[/] '{escape(resolved)}' to {field}.")
 
 
 def reauth(
@@ -385,7 +366,10 @@ def reauth(
             console.print("[yellow]Cancelled.[/yellow] Your keys are still saved.")
             return
 
-    vault.clear_all()
+    try:
+        vault.clear_all()
+    except KeyStoreError as exc:
+        end_with_reason(console, "Hachi couldn't clear every store.", exc)
     console.print(
         Panel(
             "[bold green]Every saved key is deleted.[/bold green]\n\n"

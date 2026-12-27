@@ -78,11 +78,9 @@ def test_close_connection_returns_promptly_and_defers_shutdown_until_active_chat
     try:
         assert chat_entered.wait(timeout=5), "chat never entered agent"
 
-        started = time.monotonic()
         runtime.close_connection("close-A")
-        elapsed = time.monotonic() - started
 
-        assert elapsed < 0.2, f"close_connection blocked for {elapsed:.3f}s"
+        assert chat_thread.is_alive(), "close_connection waited for the active chat to end"
         agent.loop.cancel.assert_called_once()
         assert "close-A" not in runtime._agents
         assert "close-A" not in runtime._chat_locks
@@ -213,7 +211,7 @@ def test_reload_agents_returns_promptly_and_defers_old_agent_shutdown() -> None:
     _register(runtime, "reload-A", old_agent)
     old_session_lock = runtime._chat_locks["reload-A"]
 
-    def _boot_fresh(_session_id: str) -> MagicMock:
+    def _boot_fresh(_session_id: str, _saved_id: str) -> MagicMock:
         fresh_agent_booted.set()
         return fresh_agent
 
@@ -230,12 +228,10 @@ def test_reload_agents_returns_promptly_and_defers_old_agent_shutdown() -> None:
     try:
         assert chat_entered.wait(timeout=5), "chat never entered old agent"
 
-        started = time.monotonic()
         runtime._reload_agents()
-        elapsed = time.monotonic() - started
 
         assert fresh_agent_booted.is_set(), "fresh agent was not booted"
-        assert elapsed < 0.2, f"reload blocked for {elapsed:.3f}s"
+        assert chat_thread.is_alive(), "reload waited for the active chat to end"
         assert runtime._agents.get("reload-A") is fresh_agent
         assert runtime._chat_locks["reload-A"] is old_session_lock
         assert not old_shutdown.is_set(), "old agent was shut down during its active chat"

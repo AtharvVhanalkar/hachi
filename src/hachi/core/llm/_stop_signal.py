@@ -70,13 +70,18 @@ def stop_requested() -> bool:
     return any(stop.is_set() for stop in _stops.get())
 
 
+def seconds_left() -> float:
+    """Return how long the turn that this thread works for may still take."""
+    return _ends_at.get() - time.monotonic()
+
+
 def pause(seconds: float) -> None:
     """Wait for *seconds* before a model call is repeated.
 
     Raises:
         ModelCallStoppedError: A Stop came first.
     """
-    can_end = bool(_stops.get())
+    can_end = bool(_stops.get()) or _ends_at.get() < math.inf
     step = _STEP_SECONDS if can_end else seconds
     while seconds > 0:
         time.sleep(min(seconds, step))
@@ -138,6 +143,8 @@ class StoppableStream:
             try:
                 return self._stream.read(max_bytes, timeout=max(0.001, min(left, _STEP_SECONDS)))
             except Exception as exc:
+                # A session that ends closes its connections, also one that is still read.
+                _raise_if_stopped()
                 # httpcore raises its own ReadTimeout from the socket's error.
                 if left <= _STEP_SECONDS or not isinstance(exc.__cause__, TimeoutError):
                     raise

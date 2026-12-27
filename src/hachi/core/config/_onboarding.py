@@ -5,6 +5,7 @@ import re
 import shutil
 import time
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -202,6 +203,23 @@ def is_own_server(kind: str, base_url: str | None) -> bool:
     return locate_server(kind, base_url, own)[1]
 
 
+def key_variable_for(kind: str, base_url: str | None) -> str:
+    """Return the variable that a key is saved under when the user types it for a provider.
+
+    Each address besides the vendor's has a name of its own, so that no key replaces another
+    one or goes to the wrong server. The server's name in it can be the same for two addresses,
+    so a checksum of the address follows. It is empty for a provider without a key.
+    """
+    vendor = default_api_key_env_for(kind)
+    if not vendor or not base_url or is_own_server(kind, base_url):
+        return vendor
+    address = urlparse(base_url.strip().rstrip("/"))
+    host = address.netloc.rpartition("@")[2].lower()
+    checksum = sha256(address._replace(netloc=host).geturl().encode()).hexdigest()[:8]
+    server = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
+    return "_".join(filter(None, ("HACHI_SERVER", server, checksum, "API_KEY"))).upper()
+
+
 def _persist_to_dotenv(paths: HachiPaths, env_name: str, key: str) -> KeyPersistResult:
     """Write the key to the ``0600`` ``config_dir/.env`` file, or keep it in this session."""
     env_file = paths.config_dir / ".env"
@@ -288,8 +306,8 @@ def forget_provider_api_key(
     Clears, best effort, in this order:
 
     1. ``os.environ[env_name]`` for the running process;
-    2. the OS secret store (keyring), verified by read-back;
-    3. the ``0600`` ``config_dir/.env`` fallback written on headless machines.
+    2. the ``0600`` ``config_dir/.env`` fallback written on headless machines;
+    3. the OS keyring and the encrypted file, verified by read-back.
 
     Returns a short human-readable list of the places a key was actually
     removed from, so the caller can tell the user what changed. An empty list
@@ -305,6 +323,15 @@ def forget_provider_api_key(
     if unset_env(env_name):
         cleared.append("this session's environment")
 
+    # Before the stores, because they refuse a key that is still in this file.
+    env_file = resolved_paths.config_dir / ".env"
+    try:
+        removed = security.remove_dotenv_value(env_file, env_name)
+    except OSError:
+        removed = False
+    if removed:
+        cleared.append(str(env_file))
+
     try:
         store = secret_store
         if store is None:
@@ -314,21 +341,16 @@ def forget_provider_api_key(
         # Only report the keyring when a key was actually there and is now gone;
         # "get() is None" alone is also true when nothing was ever stored.
         had_key = store.get(env_name) is not None
-        store.delete(env_name)
+        try:
+            store.delete(env_name)
+        except security.KeyStoreError as exc:  # The stores that Hachi can open are clear.
+            logger.warning("A copy of the rejected %s may be left: %s", env_name, exc.detail)
         if had_key and store.get(env_name) is None:
             cleared.append("the OS secret store")
     except Exception:
         # A keyring that cannot delete is reported as "not cleared"; the caller
         # still forces the prompt, so a new key overwrites it either way.
         pass
-
-    env_file = resolved_paths.config_dir / ".env"
-    try:
-        removed = security.remove_dotenv_value(env_file, env_name)
-    except OSError:
-        removed = False
-    if removed:
-        cleared.append(str(env_file))
 
     return cleared
 
@@ -906,7 +928,8 @@ class OnboardingService:
                     env_name = persist_provider_api_key(
                         normalized_kind,
                         str(raw_key),
-                        api_key_env=config.provider.api_key_env,
+                        api_key_env=config.provider.api_key_env
+                        or key_variable_for(normalized_kind, config.provider.base_url),
                         paths=self.paths,
                     )
                     if env_name:

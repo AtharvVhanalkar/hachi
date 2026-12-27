@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from hachi.core.security._credential_vault import CredentialVault
     from hachi.core.security._dotenv_store import (
         read_dotenv_value,
+        read_own_env_file,
         remove_dotenv_value,
         write_dotenv_value,
     )
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
         grant,
         revoke,
     )
+    from hachi.core.security._key_deletion import delete_each
+    from hachi.core.security._key_lookup import check_secret_readable, find_closed_stores
+    from hachi.core.security._key_store_errors import KeyCopyLeftError, KeyStoreError
     from hachi.core.security._memory_guard import scan
     from hachi.core.security._net_guard import (
         ValidationResult,
@@ -60,6 +64,7 @@ if TYPE_CHECKING:
     from hachi.core.security._permissions_file import (
         GrantError,
         TierChange,
+        add_folder,
         lock_permissions,
         read_permissions_tier,
         require_one_item,
@@ -166,6 +171,7 @@ _EXPORTS = {
     "revoke": "_granted_access",
     "GrantError": "_permissions_file",
     "TierChange": "_permissions_file",
+    "add_folder": "_permissions_file",
     "lock_permissions": "_permissions_file",
     "read_permissions_tier": "_permissions_file",
     "require_one_item": "_permissions_file",
@@ -197,6 +203,12 @@ _EXPORTS = {
     "redact_structure": "_secret_scanner",
     "scan_tree": "_secret_scanner",
     "secret_fingerprint": "_secret_scanner",
+    "delete_each": "_key_deletion",
+    "KeyCopyLeftError": "_key_store_errors",
+    "KeyStoreError": "_key_store_errors",
+    "find_closed_stores": "_key_lookup",
+    "read_own_env_file": "_dotenv_store",
+    "check_secret_readable": "_key_lookup",
     "SecretStore": "_secret_store",
     "create_default_secret_store": "_secret_store",
     "read_dotenv_value": "_dotenv_store",
@@ -230,6 +242,8 @@ __all__ = [
     "GrantedAccess",
     "HandlerApprover",
     "InteractivePermissionGate",
+    "KeyCopyLeftError",
+    "KeyStoreError",
     "OutboundRateLimiter",
     "PermissionDecision",
     "PermissionGate",
@@ -248,9 +262,11 @@ __all__ = [
     "TreeScanError",
     "TurnApprovals",
     "ValidationResult",
+    "add_folder",
     "blocked_folder_in",
     "build_action_approver",
     "build_session_permissions",
+    "check_secret_readable",
     "check_tool_ask_before",
     "command_words",
     "commands_end_when",
@@ -258,8 +274,10 @@ __all__ = [
     "container_backend_available",
     "create_default_secret_store",
     "create_sandbox_backend",
+    "delete_each",
     "describe_access",
     "fetch_pinned_bytes",
+    "find_closed_stores",
     "generate_permissions_og",
     "get_approval_registry",
     "grant",
@@ -277,6 +295,7 @@ __all__ = [
     "pin_url_to_resolved_ip",
     "read_dotenv_value",
     "read_explicit_settings_tier",
+    "read_own_env_file",
     "read_permissions_tier",
     "read_secret_store_backend",
     "reconcile_permissions_gate",
