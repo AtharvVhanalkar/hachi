@@ -14,7 +14,7 @@ Covers:
   11. Sub-agent peek_skill on scope=orchestrator node returns empty result
   12. Main orchestrator peek_skill on scope=orchestrator node returns content
   13. Sub-agent load_skill on scope=orchestrator node returns not-visible error
-  14. register_delegation_tools passes skill_engine to _make_delegate_task
+  14. register_delegation_tools passes skill_engine and lease_manager to delegation
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Regression tests for sub-agent isolation, parallel schema forwarding, and stopped status."""
+"""Regression tests for parallel sub-agent isolation, schema forwarding, and stopped status."""
 
 from __future__ import annotations
 
@@ -25,30 +25,38 @@ _EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 def test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager(
     tmp_path: Path,
 ) -> None:
-    """delegate_parallel_tasks must bind role-scoped SkillEngine views and enforce LeaseManager."""
+    """Parallel sub-agents see shared skills, hide orchestrator scopes, and obey write leases."""
     og_file = tmp_path / "secret_ops.og"
     og_file.write_text(
-        "::meta id: secret_ops\n"
-        "::meta title: Secret Ops\n"
+        "::meta\n"
+        "  title: Secret Ops\n"
         "\n"
-        "::node id: orch_only\n"
-        "::role procedure\n"
-        "::scope orchestrator\n"
-        "::keywords secret-orch-token\n"
-        "::dense Orchestrator only secret\n"
-        "::full TOP_SECRET_ORCH_ONLY\n"
+        "::node[orch_only]\n"
+        "->[:role=procedure]\n"
+        "->[:scope=orchestrator]\n"
+        "->[:keywords=secret-orch-token]\n"
+        "::dense\n"
+        "Orchestrator only secret\n"
+        "::full\n"
+        "TOP_SECRET_ORCH_ONLY\n"
+        "::end\n"
         "\n"
-        "::node id: shared_info\n"
-        "::role procedure\n"
-        "::scope all\n"
-        "::keywords shared-info-token\n"
-        "::dense Shared info\n"
-        "::full PUBLIC_SHARED_INFO\n",
+        "::node[shared_info]\n"
+        "->[:role=procedure]\n"
+        "->[:scope=all]\n"
+        "->[:keywords=shared-info-token]\n"
+        "::dense\n"
+        "Shared info\n"
+        "::full\n"
+        "PUBLIC_SHARED_INFO\n"
+        "::end\n",
         encoding="utf-8",
     )
 
     engine = SkillEngine(agent_role="orchestrator")
     engine.load_file(og_file)
+    assert engine.get_node("shared_info") is not None, "fixture must index shared_info"
+    assert engine.get_node("orch_only") is not None, "fixture must index orch_only"
     leases = LeaseManager()
     acquired, _ = leases.acquire("other-agent", ["projects/billing"])
     assert acquired
@@ -74,7 +82,7 @@ def test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager(
                         ToolCall(
                             id="s1",
                             name="search_skills",
-                            input={"query": "secret-orch-token"},
+                            input={"query": "shared-info-token secret-orch-token"},
                         )
                     ],
                 )
@@ -110,6 +118,10 @@ def test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager(
     by_role = {item["role"]: item for item in parsed["results"]}
 
     assert seen_search_outputs, "Expected sub-agent to call search_skills"
+    assert any("shared_info" in out for out in seen_search_outputs), (
+        f"Positive control failed: role-scoped search_skills did not find shared_info: "
+        f"{seen_search_outputs}"
+    )
     assert all("orch_only" not in out for out in seen_search_outputs), (
         f"Parallel sub-agent leaked orchestrator-scoped skill node: {seen_search_outputs}"
     )
