@@ -11,10 +11,10 @@ from typing import Any
 import httpx
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Input
 
 from hachi.client.gateway import GatewayClient
 from hachi.client.sse import follow_events
+from hachi.tui.cockpit.composer import Composer
 from hachi.tui.cockpit.data import CockpitData
 from hachi.tui.cockpit.views.chat import ChatView
 
@@ -66,7 +66,7 @@ def replies(monkeypatch: pytest.MonkeyPatch) -> Answers:
             async with _ChatHost().run_test(headless=True) as pilot:
                 chat = pilot.app.query_one(ChatView)
                 chat.populate(CockpitData(GatewayClient("http://gateway.test")))
-                composer = chat.query_one(Input)
+                composer = chat.query_one(Composer)
                 composer.focus()
                 for _ in answers:
                     composer.value = "hello"
@@ -98,6 +98,19 @@ def test_the_notice_follows_the_text_that_was_streamed(replies: Answers) -> None
 
 def test_the_notice_is_shown_once_when_the_stream_and_the_answer_have_it(replies: Answers) -> None:
     assert replies((200, _STOPPED), events=(_ENDED,)) == ["It stopped."]
+
+
+def test_the_notice_replaces_the_start_of_a_declined_answer(replies: Answers) -> None:
+    """BB-650: the words that came before the model declined aren't an answer."""
+    ending = {"outcome": "declined", "notice": "The model declined to answer."}
+    text = ("text.stream.delta", {"text": "First, take a"})
+
+    shown = replies(
+        (200, {"session_id": "s1", "response": "[DECLINED]", **ending}),
+        events=(text, ("session.chat.completed", ending)),
+    )
+
+    assert shown == ["The model declined to answer."]
 
 
 def test_a_failed_turn_says_why_after_an_earlier_reply(replies: Answers) -> None:

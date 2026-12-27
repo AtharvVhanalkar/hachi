@@ -13,14 +13,36 @@ if TYPE_CHECKING:
         get_approval_registry,
     )
     from hachi.core.security._archive_safety import ArchiveSecurityError, safe_extract
+    from hachi.core.security._ask_before import AskBefore
     from hachi.core.security._bounded_store import (
         SECRET_STORE_TIMEOUT_S,
         SecretStoreTimeoutError,
         set_secret_with_timeout,
     )
-    from hachi.core.security._command_policy import refuse_command, refuse_launch, split_command
+    from hachi.core.security._command_policy import (
+        command_words,
+        path_candidates,
+        refuse_command,
+        refuse_launch,
+        split_command,
+    )
     from hachi.core.security._credential_vault import CredentialVault
-    from hachi.core.security._dotenv_store import remove_dotenv_value, write_dotenv_value
+    from hachi.core.security._dotenv_store import (
+        read_dotenv_value,
+        read_own_env_file,
+        remove_dotenv_value,
+        write_dotenv_value,
+    )
+    from hachi.core.security._granted_access import (
+        GrantedAccess,
+        GrantKind,
+        describe_access,
+        grant,
+        revoke,
+    )
+    from hachi.core.security._key_deletion import delete_each
+    from hachi.core.security._key_lookup import check_secret_readable, find_closed_stores
+    from hachi.core.security._key_store_errors import KeyCopyLeftError, KeyStoreError
     from hachi.core.security._memory_guard import scan
     from hachi.core.security._net_guard import (
         ValidationResult,
@@ -40,9 +62,14 @@ if TYPE_CHECKING:
         permissions_hint,
     )
     from hachi.core.security._permissions_file import (
+        GrantError,
         TierChange,
+        add_folder,
+        lock_permissions,
         read_permissions_tier,
+        require_one_item,
         set_permissions_tier,
+        write_permissions,
     )
     from hachi.core.security._policy_wiring import (
         AskBeforePolicy,
@@ -53,9 +80,13 @@ if TYPE_CHECKING:
         reconcile_permissions_gate,
         sync_permissions_og_tier,
     )
-    from hachi.core.security._process_containment import run_contained
+    from hachi.core.security._process_containment import commands_end_when, run_contained
     from hachi.core.security._rate_limit import OutboundRateLimiter, RateLimiter
     from hachi.core.security._read_only_tier import ToolAccess, is_read_only
+    from hachi.core.security._repository_exposure import (
+        blocked_folder_in,
+        is_harmless_git_command,
+    )
     from hachi.core.security._sandbox import (
         SandboxBackend,
         container_backend_available,
@@ -81,6 +112,7 @@ if TYPE_CHECKING:
     from hachi.core.security._tier_descriptions import TIER_DESCRIPTIONS, TierDescription
     from hachi.core.security._turn_approvals import (
         APPROVAL_TIMEOUT_SECONDS,
+        SwitchGate,
         TurnApprovals,
         build_session_permissions,
         person_attached,
@@ -90,6 +122,7 @@ if TYPE_CHECKING:
     from hachi.core.security._untrusted_content import (
         UNTRUSTED_MARK,
         guard_untrusted,
+        take_guarded_part,
         truncate_guarded,
     )
 
@@ -100,10 +133,13 @@ _EXPORTS = {
     "RegistryApprover": "_approvals",
     "get_approval_registry": "_approvals",
     "ArchiveSecurityError": "_archive_safety",
+    "AskBefore": "_ask_before",
     "safe_extract": "_archive_safety",
     "SECRET_STORE_TIMEOUT_S": "_bounded_store",
     "SecretStoreTimeoutError": "_bounded_store",
     "set_secret_with_timeout": "_bounded_store",
+    "command_words": "_command_policy",
+    "path_candidates": "_command_policy",
     "refuse_command": "_command_policy",
     "refuse_launch": "_command_policy",
     "split_command": "_command_policy",
@@ -124,11 +160,23 @@ _EXPORTS = {
     "PermissionResult": "_permissions",
     "generate_permissions_og": "_permissions",
     "permissions_hint": "_permissions",
+    "blocked_folder_in": "_repository_exposure",
+    "is_harmless_git_command": "_repository_exposure",
     "TIER_DESCRIPTIONS": "_tier_descriptions",
     "TierDescription": "_tier_descriptions",
+    "GrantKind": "_granted_access",
+    "GrantedAccess": "_granted_access",
+    "describe_access": "_granted_access",
+    "grant": "_granted_access",
+    "revoke": "_granted_access",
+    "GrantError": "_permissions_file",
     "TierChange": "_permissions_file",
+    "add_folder": "_permissions_file",
+    "lock_permissions": "_permissions_file",
     "read_permissions_tier": "_permissions_file",
+    "require_one_item": "_permissions_file",
     "set_permissions_tier": "_permissions_file",
+    "write_permissions": "_permissions_file",
     "AskBeforePolicy": "_policy_wiring",
     "build_action_approver": "_policy_wiring",
     "check_tool_ask_before": "_policy_wiring",
@@ -136,6 +184,7 @@ _EXPORTS = {
     "read_explicit_settings_tier": "_policy_wiring",
     "reconcile_permissions_gate": "_policy_wiring",
     "sync_permissions_og_tier": "_policy_wiring",
+    "commands_end_when": "_process_containment",
     "run_contained": "_process_containment",
     "OutboundRateLimiter": "_rate_limit",
     "RateLimiter": "_rate_limit",
@@ -154,10 +203,18 @@ _EXPORTS = {
     "redact_structure": "_secret_scanner",
     "scan_tree": "_secret_scanner",
     "secret_fingerprint": "_secret_scanner",
+    "delete_each": "_key_deletion",
+    "KeyCopyLeftError": "_key_store_errors",
+    "KeyStoreError": "_key_store_errors",
+    "find_closed_stores": "_key_lookup",
+    "read_own_env_file": "_dotenv_store",
+    "check_secret_readable": "_key_lookup",
     "SecretStore": "_secret_store",
     "create_default_secret_store": "_secret_store",
+    "read_dotenv_value": "_dotenv_store",
     "read_secret_store_backend": "_secret_store",
     "APPROVAL_TIMEOUT_SECONDS": "_turn_approvals",
+    "SwitchGate": "_turn_approvals",
     "TurnApprovals": "_turn_approvals",
     "build_session_permissions": "_turn_approvals",
     "person_attached": "_turn_approvals",
@@ -165,6 +222,7 @@ _EXPORTS = {
     "turn_approvals": "_turn_approvals",
     "UNTRUSTED_MARK": "_untrusted_content",
     "guard_untrusted": "_untrusted_content",
+    "take_guarded_part": "_untrusted_content",
     "truncate_guarded": "_untrusted_content",
 }
 
@@ -176,10 +234,16 @@ __all__ = [
     "UNTRUSTED_MARK",
     "ActionApprover",
     "ArchiveSecurityError",
+    "AskBefore",
     "AskBeforePolicy",
     "CredentialVault",
+    "GrantError",
+    "GrantKind",
+    "GrantedAccess",
     "HandlerApprover",
     "InteractivePermissionGate",
+    "KeyCopyLeftError",
+    "KeyStoreError",
     "OutboundRateLimiter",
     "PermissionDecision",
     "PermissionGate",
@@ -191,32 +255,47 @@ __all__ = [
     "SandboxBackend",
     "SecretStore",
     "SecretStoreTimeoutError",
+    "SwitchGate",
     "TierChange",
     "TierDescription",
     "ToolAccess",
     "TreeScanError",
     "TurnApprovals",
     "ValidationResult",
+    "add_folder",
+    "blocked_folder_in",
     "build_action_approver",
     "build_session_permissions",
+    "check_secret_readable",
     "check_tool_ask_before",
+    "command_words",
+    "commands_end_when",
     "confirm_spend_over_threshold",
     "container_backend_available",
     "create_default_secret_store",
     "create_sandbox_backend",
+    "delete_each",
+    "describe_access",
     "fetch_pinned_bytes",
+    "find_closed_stores",
     "generate_permissions_og",
     "get_approval_registry",
+    "grant",
     "guard_untrusted",
     "ip_is_public",
+    "is_harmless_git_command",
     "is_read_only",
     "load_allowlist",
+    "lock_permissions",
     "outbound_redaction_disabled",
+    "path_candidates",
     "permissions_hint",
     "person_attached",
     "pin_url_candidates",
     "pin_url_to_resolved_ip",
+    "read_dotenv_value",
     "read_explicit_settings_tier",
+    "read_own_env_file",
     "read_permissions_tier",
     "read_secret_store_backend",
     "reconcile_permissions_gate",
@@ -226,6 +305,8 @@ __all__ = [
     "refuse_command",
     "refuse_launch",
     "remove_dotenv_value",
+    "require_one_item",
+    "revoke",
     "run_contained",
     "safe_extract",
     "sandbox_audit_finding",
@@ -236,11 +317,13 @@ __all__ = [
     "set_secret_with_timeout",
     "split_command",
     "sync_permissions_og_tier",
+    "take_guarded_part",
     "tool_approvals",
     "truncate_guarded",
     "turn_approvals",
     "validate_outbound_url",
     "write_dotenv_value",
+    "write_permissions",
 ]
 
 if not TYPE_CHECKING:

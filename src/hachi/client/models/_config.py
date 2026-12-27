@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from hachi.core.config import DEFAULT_MODEL
+
 
 @dataclass(frozen=True, slots=True)
 class SpendLimits:
@@ -32,10 +34,11 @@ class ConfigSnapshot:
     model: str
     tier: str  # "sandbox" | "guided" | "unrestricted"
     safety: str  # "guarded" | "standard" | "open"
-    enable_session_history: bool
-    enable_semantic_memory: bool
+    enable_session_history: bool | None  # None until the gateway has reported it
+    enable_semantic_memory: bool | None
     limits: SpendLimits | None  # None until the gateway has reported them
     tier_notice: str | None = None  # why the tier isn't the saved one, or can't be known
+    asks_before_sending: bool = False  # in every tier, because of a setting
 
     @classmethod
     def from_api(cls, d: dict[str, Any]) -> ConfigSnapshot:
@@ -48,13 +51,14 @@ class ConfigSnapshot:
         safety = tier_to_safety.get(tier, "standard")
         return cls(
             provider_kind=prov.get("kind") or "anthropic",
-            model=prov.get("model") or "claude-haiku-4-5",
+            model=prov.get("model") or DEFAULT_MODEL,
             tier=tier,
             safety=safety,
             enable_session_history=bool(mem.get("enable_session_history", True)),
             enable_semantic_memory=bool(mem.get("enable_semantic_memory", True)),
             limits=SpendLimits.from_api(limits) if limits else None,
             tier_notice=perms.get("tier_notice") or None,
+            asks_before_sending=(perms.get("ask_before") or {}).get("network_egress") is True,
         )
 
 

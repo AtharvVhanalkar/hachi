@@ -42,6 +42,13 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 """
+# Results of finished recall jobs can repeat what any session said.
+_FORGET = """
+DELETE FROM jobs WHERE (job_type = 'prefetch' AND status NOT IN ('pending', 'running'))
+OR (:session IN (session_id, json_extract(payload, '$.session_id')) AND (
+    :message IS NULL OR status NOT IN ('pending', 'running')
+    OR json_extract(payload, '$.message_id') = :message))
+"""
 
 
 def _default_db_path() -> Path:
@@ -102,11 +109,14 @@ class SQLiteJobQueue(JobQueue):
         # access the queue.  SET HERE before _init_db so the pragma takes effect
         # before any schema writes.  Safe to call on an existing DB: WAL is
         # sticky and survives restarts.
-        self._db_conn.execute("PRAGMA journal_mode=WAL")
-        # NORMAL durability: can lose the last committed transaction on an OS
-        # crash, which is acceptable for ephemeral jobs (prefetch/title/facts)
-        # that are meaningless after a restart anyway (see _recover_running).
-        self._db_conn.execute("PRAGMA synchronous=NORMAL")
+        with file_lock(self._db_path):  # Another process may be creating it now (BB-1428).
+            self._db_conn.execute("PRAGMA journal_mode=WAL")
+            # NORMAL durability: can lose the last committed transaction on an OS
+            # crash, which is acceptable for ephemeral jobs (prefetch/title/facts)
+            # that are meaningless after a restart anyway (see _recover_running).
+            self._db_conn.execute("PRAGMA synchronous=NORMAL")
+            self._db_conn.execute("PRAGMA secure_delete=ON")  # Overwrite deleted text on disk.
+            self._init_db()
         # In-process side-table for callable (``func``) jobs. SQLite cannot persist a
         # live callable, so func-based jobs are dispatched in-process only, the same
         # model InMemoryJobQueue already uses. The SQLite row still records the job for
@@ -120,7 +130,6 @@ class SQLiteJobQueue(JobQueue):
         self._claim_slot: int | None = None
         self._claimed_started_at: dict[str, str] = {}
         self._closed = False
-        self._init_db()
         recovered = self._recover_running() if recover else 0
         if recovered:
             logger.info("SQLiteJobQueue: reset %d stale RUNNING jobs to PENDING", recovered)
@@ -502,6 +511,14 @@ class SQLiteJobQueue(JobQueue):
                 ).fetchall()
         return [self._row_to_job(r) for r in rows]
 
+    def find_unfinished(self, handler_name: str) -> list[Job]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE handler_name = ? AND status IN ('pending', 'running')",
+                (handler_name,),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
     def get_failed_jobs(self, limit: int = 20) -> list[Job]:
         with self._conn() as conn:
             rows = conn.execute(
@@ -560,6 +577,33 @@ class SQLiteJobQueue(JobQueue):
             count = int(cur.rowcount)
         logger.info("SQLiteJobQueue: re-drove %d dead-letter job(s)", count)
         return count
+
+    def discard_pending_func_jobs(self, session_id: str) -> int:
+        """Drop the queued in-process callables of a session that has ended."""
+        with self._lock:
+            if self._closed:
+                return 0
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT job_id FROM jobs WHERE status = 'pending' AND owner_id = ? "
+                    "AND handler_name = '' AND (session_id = ? "
+                    "OR json_extract(payload, '$.session_id') = ?)",
+                    (self._instance_id, session_id, session_id),
+                ).fetchall()
+                job_ids = [str(row[0]) for row in rows]
+                for job_id in job_ids:
+                    conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+            for job_id in job_ids:
+                self._func_table.pop(job_id, None)
+        return len(job_ids)
+
+    def forget_session(self, session_id: str, message_id: int | None = None) -> int:
+        """Delete the jobs that hold text of a session, because the user took it back."""
+        with self._conn() as conn:
+            deleted = conn.execute(_FORGET, {"session": session_id, "message": message_id})
+        with self._conn() as conn:  # The write-ahead log holds the text too.
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return int(deleted.rowcount)
 
     def shutdown(self) -> None:
         with self._lock:
