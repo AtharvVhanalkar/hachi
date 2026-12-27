@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -191,6 +192,40 @@ def test_empty_reply_exits_1(run_task: Run, server: _ModelServer, body: str) -> 
     assert "again" in result.stderr
 
 
+def test_a_declined_task_exits_1_without_half_an_answer(
+    run_task: Run, server: _ModelServer
+) -> None:
+    """BB-650: the half answer was printed, and the command exited 0."""
+    server.body = _stream({"content": "First, take a"}, "content_filter")
+
+    result = run_task()
+
+    assert (result.exit_code, result.stdout) == (1, "[DECLINED]\n")
+    assert "The model declined to answer. Say it in other words" in result.stderr
+
+
+def test_a_full_context_window_is_not_carried_on(run_task: Run, server: _ModelServer) -> None:
+    """BB-651: the advice was to go on in the conversation, which fills the window again."""
+    server.body = _stream({"content": "Half"}, "model_context_window_exceeded")
+
+    result = run_task()
+
+    assert result.exit_code == 3
+    assert "context window" in result.stderr
+    assert "--continue" not in result.stderr
+
+
+def test_a_reply_without_room_for_an_answer_exits_3(run_task: Run, server: _ModelServer) -> None:
+    """BB-651: it was called an empty reply, and the advice was to run the task again."""
+    server.body = _stream({"content": ""}, "length")
+
+    result = run_task()
+
+    assert result.exit_code == 3
+    assert "agent.max_tokens" in result.stdout
+    assert "output limit" in result.stderr
+
+
 @pytest.mark.parametrize(
     ("content_type", "prefix"), [(_EVENTS, "data: "), ("application/json", "")]
 )
@@ -298,3 +333,26 @@ def test_reply_cut_off_by_the_token_limit_exits_3_and_keeps_the_text(
     assert result.exit_code == 3
     assert result.stdout.startswith("first half")
     assert "agent.max_tokens" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("wait_kind", "advice"),
+    [
+        ("user", "The reply says what. Run hachi run --continue once that is done."),
+        ("time", "The reply says how it goes on."),
+    ],
+)
+def test_a_task_that_waits_says_who_carries_it_on(
+    run_task: Run, server: _ModelServer, wait_kind: str, advice: str
+) -> None:
+    """BB-762: it asked for `hachi run --continue`, also when Hachi goes on by itself."""
+    at = (datetime.now().astimezone() + timedelta(hours=1)).isoformat()
+    wait = {"reason": "Remind me.", "wait_kind": wait_kind, "wait_key": at}
+    call = {"name": "core_suspend_workflow", "arguments": json.dumps(wait)}
+    server.body = _stream({"tool_calls": [{"index": 0, "id": "c1", "function": call}]})
+
+    result = run_task()
+
+    assert result.exit_code == 3
+    assert ("by itself on" in result.stdout) is (wait_kind == "time")
+    assert advice in " ".join(result.stderr.split())

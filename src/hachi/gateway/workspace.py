@@ -15,7 +15,8 @@ from hachi.core.config import (
     default_config,
     ensure_directories,
     get_hachi_paths,
-    load_effective_config,
+    load_usable_config,
+    lock_settings,
     permissions_in_force,
     save_permission_tier,
     write_global_config,
@@ -149,7 +150,9 @@ def ensure_workspace() -> None:
     # Create canonical TOML config if it doesn't exist. Environment variables apply on
     # every load, so the file holds only defaults, and no provider until one is chosen.
     if not paths.global_config_toml.exists():
-        write_global_config(default_config(), paths=paths)
+        with lock_settings(paths):
+            if not paths.global_config_toml.exists():  # Another program may have been first.
+                write_global_config(default_config(), paths=paths)
 
 
 # ==========================================
@@ -158,12 +161,13 @@ def ensure_workspace() -> None:
 
 
 def load_config() -> dict[str, Any]:
-    """Load the effective Hachi configuration.
+    """Load the settings for a new session, with the defaults for what no source sets.
 
-    Falls back to defaults if not found.
+    Raises:
+        SettingsFileError: If Hachi can't use the settings file.
     """
     ensure_workspace()
-    return load_effective_config().model_dump(mode="python", exclude_none=True)
+    return load_usable_config(get_hachi_paths()).model_dump(mode="python", exclude_none=True)
 
 
 def install_optional_skill_pack(pack_id: str) -> list[Path]:
@@ -277,7 +281,7 @@ TIER_INFO = {
 }
 
 
-def run_permissions_wizard(console: Console) -> str:
+def run_permissions_wizard(console: Console, *, from_scratch: bool = False) -> str:
     """Interactive first-run wizard that generates device-permissions.og.
 
     Presents the user with 3 tier choices, optionally asks for custom paths
@@ -285,9 +289,15 @@ def run_permissions_wizard(console: Console) -> str:
 
     Args:
         console: A rich.console.Console instance for rendering.
+        from_scratch: Whether to drop the folders and rules of the current file. It stays
+            as it is until the new one is saved.
 
     Returns:
         The tier that was selected ('sandbox', 'guided', 'unrestricted').
+
+    Raises:
+        SettingsFileError: If settings.toml can't be read. Nothing is saved then.
+        GrantError: If the permissions file can't be changed. Nothing is saved then.
     """
     from rich.panel import Panel
     from rich.prompt import Prompt
@@ -363,7 +373,10 @@ def run_permissions_wizard(console: Console) -> str:
         if path_input.strip().lower() != "default":
             custom_paths = [p.strip() for p in path_input.split(",") if p.strip()]
 
-    save_permission_tier(tier, custom_paths, permissions_file=get_permissions_file())
+    permissions_file = get_permissions_file()
+    save_permission_tier(
+        tier, custom_paths, permissions_file=permissions_file, from_scratch=from_scratch
+    )
 
     # Confirmation
     info = TIER_INFO[tier]
