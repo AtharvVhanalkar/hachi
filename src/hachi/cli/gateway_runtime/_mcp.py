@@ -39,6 +39,8 @@ def _connect_live(agents: Mapping[str, AgentSession], cfg: MCPServerConfig) -> _
     if not agents:
         message = "Restart gateway to activate (no active agent session)."
         return _LiveServer("pending_restart", 0, message)
+    for agent in agents.values():
+        agent.mcp_manager.remove_server(cfg.name)  # A server that is added again starts anew.
     counts: dict[str, int] = {}
     reasons: dict[str, str] = {}
 

@@ -74,6 +74,7 @@ from hachi.core.memory._records import (
     QuarantinedWrite,
     delegation_fact,
 )
+from hachi.core.memory._rewind import TurnCheckpoint
 from hachi.core.memory._session import MemoryManager, build_episode_summary, extract_facts
 from hachi.core.memory._snapshot import file_snapshot
 from hachi.core.memory._turn_changes import (
@@ -124,6 +125,7 @@ __all__ = [
     "QuarantinedWrite",
     "RecalledItem",
     "SqliteMemoryProvider",
+    "TurnCheckpoint",
     "VectorStore",
     "add_episodes",
     "back_up_memory",

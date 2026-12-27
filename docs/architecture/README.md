@@ -213,7 +213,7 @@ Start standalone: `uv run hachi gateway --host 127.0.0.1 --port 8787 --runtime`
 ## Frontend contract
 
 The chat follows one stream for the open conversation.
-In `frontend/src/lib/data/domains/`, `chatConversation.ts` reads the history and then follows the stream (`chatStream.ts`), and `chatTurns.ts` turns the events into messages without side effects.
+In `frontend/src/lib/data/domains/`, `chatConversation.ts` reads the history and then follows the stream (`chatStream.ts`), and `chatTranscript.ts` turns the events into messages without side effects.
 `chat.ts` sends messages and passes the results to the store.
 
 The `frontend/` app generates TypeScript API types into `frontend/src/lib/data/schema.d.ts` from `openapi/hachi-openapi.json` via `openapi-typescript`.
@@ -251,7 +251,7 @@ These jobs run in `ci.yml` on every pull request and every push to `main`:
 
 | Job | What it checks |
 |-----|---------------|
-| `test` | `pytest -q --cov`: the full suite on Linux, with the coverage floor from `pyproject.toml` |
+| `test` | `pytest -q -n auto --maxprocesses=6 --cov`: the full suite on Linux, with the coverage floor from `pyproject.toml` |
 | `optional-extras` | The tests that skip without an optional extra, with every extra and a browser installed |
 | `sqlite-vec` | The sqlite memory backend's tests on Linux and Windows |
 | `security` | `hachi security-audit --fail-on-high --fail-on-medium`; pip-audit on every package in `uv.lock`, for all extras and platforms (blocking on PRs, a warning on `main`); bandit (high severity blocks) |

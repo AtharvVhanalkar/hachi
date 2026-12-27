@@ -27,6 +27,7 @@ from hachi.core.security import (
     run_contained,
 )
 from hachi.core.storage import CheckpointManager
+from hachi.tools import _terminal_path_guard as _tpg
 from hachi.tools._file_editing import EDIT_FILE_SCHEMA, EditError, read_editable, replace_passage
 from hachi.tools._file_labels import label_terminal_output
 from hachi.tools._file_reading import (
@@ -179,7 +180,9 @@ def _raw_run_terminal_command(
             is_there = all(shutil.which(name) for name in argv[1:])
             return f"--- STDOUT ---\n{chr(10).join(found)}\n\nExit Code: {0 if is_there else 1}"
 
-        result = run_contained(argv, cwd=target_cwd, timeout=timeout, env=env)
+        result = run_contained(
+            argv, cwd=target_cwd, timeout=timeout, env=env or _tpg.build_terminal_env()
+        )
         if result.timed_out:
             return f"Error: Command timed out after {timeout:.0f} seconds."
 
@@ -231,7 +234,9 @@ def _raw_run_shell_script(script: str, cwd: str = ".", timeout: float = 120) -> 
             else:
                 argv = ["bash", str(script_path)]
 
-            result = run_contained(argv, cwd=target_cwd, timeout=timeout)
+            result = run_contained(
+                argv, cwd=target_cwd, timeout=timeout, env=_tpg.build_terminal_env()
+            )
             if result.timed_out:
                 return f"Error: Script timed out after {timeout:.0f} seconds."
 
