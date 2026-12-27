@@ -49,7 +49,8 @@ def connector_status(connector_id: str) -> dict[str, Any]:
     flag mirrors ``configured`` for apikey connectors (no separate token state).
 
     For ``oauth2`` connectors, ``configured`` means client creds are in env and
-    ``connected`` means a real token is stored.
+    ``connected`` means a real token is stored. For GitHub, an authenticated
+    local gh CLI login marks the connector configured and connected.
 
     Also returns ``credential_fields`` from the registry so the UI can render
     the appropriate credential form without a separate registry lookup.
@@ -58,14 +59,19 @@ def connector_status(connector_id: str) -> dict[str, Any]:
     credential was found:
     - ``"env"``: satisfied by an environment variable (canonical or alias).
     - ``"vault"``: satisfied by the credential vault (apikey connectors only).
+    - ``"gh"``: satisfied by the local gh CLI login (GitHub only).
     - ``null``: connector is not configured / no credential found.
+
+    For GitHub, the result also includes ``gh_cli`` with ``installed`` and
+    ``authenticated`` flags for the local gh CLI.
 
     Args:
         connector_id: Connector slug.
 
     Returns:
         Dict with ``auth_type``, ``configured``, ``connected``, ``status``,
-        ``source``, and ``credential_fields``.
+        ``source``, and ``credential_fields``. GitHub entries also include
+        ``gh_cli``.
     """
     connector = get_connector(connector_id)
     if connector is None:
@@ -94,10 +100,10 @@ def connector_status(connector_id: str) -> dict[str, Any]:
         status = "connected" if connected else ("configured" if configured else "disconnected")
         source: str | None = _oauth2_credential_source(connector) if configured else None
         if connector_id == "github":
-            from hachi.integrations.github import _gh_cli
+            from hachi.integrations.github import gh_cli_installed, gh_cli_token
 
-            gh_installed = _gh_cli.gh_cli_installed()
-            gh_authenticated = bool(_gh_cli.gh_cli_token())
+            gh_installed = gh_cli_installed()
+            gh_authenticated = bool(gh_cli_token())
             gh_cli = {"installed": gh_installed, "authenticated": gh_authenticated}
             if gh_authenticated:
                 connected = True

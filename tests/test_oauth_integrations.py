@@ -17,6 +17,7 @@ No real network calls are made: httpx is monkeypatched.
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -451,8 +452,8 @@ class TestConnectorStatus:
         monkeypatch.delenv("HACHI_OAUTH_GITHUB_CLIENT_ID", raising=False)
         monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
         with (
-            patch("hachi.integrations.github._gh_cli.gh_cli_token", return_value="gho_token"),
-            patch("hachi.integrations.github._gh_cli.gh_cli_installed", return_value=True),
+            patch("hachi.integrations.github.gh_cli_token", return_value="gho_token"),
+            patch("hachi.integrations.github.gh_cli_installed", return_value=True),
             patch.object(OAuthTokenStore, "is_connected", return_value=False),
         ):
             status = connector_status("github")
@@ -468,8 +469,8 @@ class TestConnectorStatus:
         monkeypatch.delenv("HACHI_OAUTH_GITHUB_CLIENT_ID", raising=False)
         monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
         with (
-            patch("hachi.integrations.github._gh_cli.gh_cli_token", return_value=None),
-            patch("hachi.integrations.github._gh_cli.gh_cli_installed", return_value=True),
+            patch("hachi.integrations.github.gh_cli_token", return_value=None),
+            patch("hachi.integrations.github.gh_cli_installed", return_value=True),
             patch.object(OAuthTokenStore, "is_connected", return_value=False),
         ):
             status = connector_status("github")
@@ -482,8 +483,8 @@ class TestConnectorStatus:
         monkeypatch.delenv("HACHI_OAUTH_GITHUB_CLIENT_ID", raising=False)
         monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
         with (
-            patch("hachi.integrations.github._gh_cli.gh_cli_token", return_value=None),
-            patch("hachi.integrations.github._gh_cli.gh_cli_installed", return_value=False),
+            patch("hachi.integrations.github.gh_cli_token", return_value=None),
+            patch("hachi.integrations.github.gh_cli_installed", return_value=False),
             patch.object(OAuthTokenStore, "is_connected", return_value=False),
         ):
             status = connector_status("github")
@@ -600,6 +601,34 @@ class TestIntegrationsRoutes:
         assert resp.status_code == 200
         data = resp.json()
         assert data["connected"] is False
+
+    def test_post_disconnect_offloads_github_status_off_event_loop(self) -> None:
+        loop_threads: list[int] = []
+        status_threads: list[int] = []
+        app = create_gateway_app(GatewayControlPlane())
+
+        @app.get("/_loop_thread")
+        async def _loop_thread() -> dict[str, int]:
+            loop_threads.append(threading.get_ident())
+            return {"tid": loop_threads[-1]}
+
+        def _gh_token() -> None:
+            status_threads.append(threading.get_ident())
+            return None
+
+        with (
+            patch("hachi.integrations.github.gh_cli_token", side_effect=_gh_token),
+            patch("hachi.integrations.github.gh_cli_installed", return_value=True),
+            patch.object(OAuthTokenStore, "load", return_value=None),
+            patch.object(OAuthTokenStore, "delete"),
+            patch.object(OAuthTokenStore, "is_connected", return_value=False),
+            TestClient(app) as client,
+        ):
+            assert client.get("/_loop_thread").status_code == 200
+            resp = client.post("/integrations/github/disconnect")
+        assert resp.status_code == 200
+        assert status_threads and loop_threads
+        assert status_threads[0] != loop_threads[0]
 
 
 # ---------------------------------------------------------------------------
