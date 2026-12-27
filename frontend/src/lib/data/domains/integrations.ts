@@ -66,10 +66,7 @@ interface GatewayIntegrationStatus {
   source?: 'vault' | 'env' | 'gh' | null;
   /** Whether the local gh CLI is installed and logged in (GitHub only). */
   gh_cli?: { installed: boolean; authenticated: boolean };
-  /**
-   * When true, web search is falling back to Playwright because Tavily is
-   * not configured or unreachable (C-SEARCHFALLBACK).
-   */
+  /** True on Tavily when no provider for web search is set up (C-SEARCHFALLBACK). */
   fallback_active?: boolean;
 }
 
@@ -149,10 +146,7 @@ export interface IntegrationExtended extends Integration {
   source?: 'vault' | 'env' | 'gh' | null;
   /** Whether the local gh CLI is installed and logged in (GitHub only). */
   gh_cli?: { installed: boolean; authenticated: boolean };
-  /**
-   * When true, this integration (Tavily/web-search) is falling back to
-   * Playwright because Tavily is not reachable (C-SEARCHFALLBACK).
-   */
+  /** True on Tavily when no provider for web search is set up (C-SEARCHFALLBACK). */
   fallback_active?: boolean;
 }
 

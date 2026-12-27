@@ -1,8 +1,8 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IntegrationExtended } from '../src/lib/data/domains/integrations';
-import { mcpServers } from '../src/lib/data/fixtures';
+import { integrations, mcpServers } from '../src/lib/data/fixtures';
 import type { Integration } from '../src/lib/data/types';
 import { useStore } from '../src/lib/store/store';
 import { Route } from '../src/routes/integrations';
@@ -142,5 +142,17 @@ describe('Integrations: GitHub gh CLI', () => {
       ),
     ).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Needs setup' })).toBeDisabled();
+  });
+});
+
+describe('Integrations: web search without a provider (BB-451)', () => {
+  it('says that search is not set up, and claims no fallback', async () => {
+    show();
+    const tavily = { ...integrations[0], id: 'tavily', fallback_active: true };
+    act(() => useStore.setState({ integrations: [tavily] }));
+
+    expect((await screen.findByRole('status')).textContent).toBe(
+      "Web search isn't set up. Connect Tavily below so that Hachi can search the web.",
+    );
   });
 });
