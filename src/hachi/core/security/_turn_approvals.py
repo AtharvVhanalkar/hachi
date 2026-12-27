@@ -115,18 +115,26 @@ def tool_approvals(approvals: TurnApprovals | None) -> Iterator[None]:
         _active.reset(token)
 
 
-class SessionApprover:
+class SessionApprover(RegistryApprover):
     """Ask through the turn that is running, and refuse when it has nobody to ask."""
 
-    def __init__(self, approver: RegistryApprover, tier: str) -> None:
+    def __init__(
+        self,
+        emit: Callable[[str, dict[str, Any]], None],
+        timeout: float,
+        session_id: str,
+        policy: PolicyApprover,
+    ) -> None:
         """Create the approver of a gateway session.
 
         Args:
-            approver: Parks the session's requests in the approval registry.
-            tier: The permission tier, which decides when there is nobody to ask.
+            emit: Receives the permission request and decision events.
+            timeout: Seconds a request waits before it counts as denied.
+            session_id: The gateway session that the requests belong to.
+            policy: Decides what needs no approval, and when there is nobody to ask.
         """
-        self._approver = approver
-        self._policy = PolicyApprover(tier)
+        super().__init__(get_approval_registry(), emit, timeout, session_id)
+        self._policy = policy
 
     def can_ask(self) -> bool:
         """Return whether the tool on this thread belongs to a turn with a person."""
@@ -142,7 +150,7 @@ class SessionApprover:
     def require(self, action: str, summary: str, detail: str = "") -> tuple[bool, str]:
         """Ask for a destructive action, as :class:`ActionApprover` describes."""
         if not self.can_ask():
-            return self._policy.require(action, summary, detail)
+            return super().require(action, summary, detail)
         decision = self.decide(action_request(action, summary, detail))
         approved = decision.action != "deny"
         return approved, decision.rationale or ("approved" if approved else "denied")
@@ -153,7 +161,7 @@ class SessionApprover:
         if not _person_attached.get():
             yield None
             return
-        approvals = TurnApprovals(self._approver)
+        approvals = TurnApprovals(self)
         try:
             yield approvals
         finally:
@@ -189,9 +197,7 @@ def build_session_permissions(
         return InteractivePermissionGate(gate, handler, emit), HandlerApprover(handler, emit)
     if session_id is None or gate.tier != "guided":
         return gate, PolicyApprover(gate.tier)
-    approver = SessionApprover(
-        RegistryApprover(get_approval_registry(), emit, timeout, session_id), gate.tier
-    )
+    approver = SessionApprover(emit, timeout, session_id, PolicyApprover(gate.tier))
     # The registry approver announces each request, so the gate gets no emitter of its own.
     asking_gate = InteractivePermissionGate(gate, approver.decide, attended=approver.can_ask)
     return asking_gate, approver

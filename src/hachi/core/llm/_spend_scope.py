@@ -1,7 +1,7 @@
 """The spending state that a session's loop shares with its sub-agents' loops.
 
 It travels with the session's cost tracker, which every sub-agent already receives, so a
-limit kept here can't be left out of a delegated task (BB-69, BB-348).
+limit kept here can't be left out of a delegated task (BB-69, BB-1402).
 """
 
 from __future__ import annotations

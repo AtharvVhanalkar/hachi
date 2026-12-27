@@ -389,7 +389,7 @@ def write_global_config(config: ResolvedConfig, paths: HachiPaths | None = None)
         doc.add(tomlkit.comment("Hachi user settings"))
 
     payload = config.model_dump(mode="python", exclude_none=True)
-    # A default in a new file would pass for a provider the user chose (BB-347).
+    # A default in a new file would pass for a provider the user chose (BB-1401).
     is_provider_set = "provider" in config.model_fields_set or config.provider.model_fields_set
     if not is_provider_set and not paths.global_config_toml.exists():
         payload.pop("provider")
