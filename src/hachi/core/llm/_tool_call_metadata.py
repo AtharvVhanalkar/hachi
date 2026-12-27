@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -14,13 +15,36 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # How a server says that the model had finished, and that no limit or fault ended the answer.
-_FINISHED = ("tool_calls", "function_call", "stop")
+_FINISHED = ("tool_calls", "function_call", "tool_use", "stop", "eos", "eos_token", "end_turn")
+
+
+# What Claude refuses in the ID of a tool call. Other providers send IDs like functions.look:0.
+_NOT_IN_CLAUDE_IDS = re.compile(r"[^a-zA-Z0-9_-]")
 
 
 def extract_extra_content(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Return provider-specific ``extra_content`` metadata from a raw wire object."""
     value = raw.get("extra_content")
     return dict(value) if isinstance(value, dict) and value else {}
+
+
+def to_claude_tool_calls(content: str | list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    """Return the content of a message with its tool calls and results as Claude accepts them.
+
+    Another provider can have written them. Claude refuses a field that it doesn't know, and
+    an ID with other characters than letters, digits, ``_``, and ``-`` (BB-1062).
+    """
+    if isinstance(content, str):
+        return content
+    blocks: list[dict[str, Any]] = []
+    for block in content:
+        key = {"tool_use": "id", "tool_result": "tool_use_id"}.get(block.get("type", ""))
+        if key and key in block:
+            known = {name: value for name, value in block.items() if name != "extra_content"}
+            blocks.append({**known, key: _NOT_IN_CLAUDE_IDS.sub("_", str(block[key]))})
+        else:
+            blocks.append(block)
+    return blocks
 
 
 def build_openai_tool_call(block: Mapping[str, Any]) -> dict[str, Any]:
@@ -83,15 +107,23 @@ def _is_next_call(
     last: Mapping[str, Any], tc_delta: Mapping[str, Any], function: Mapping[str, Any]
 ) -> bool:
     """Return whether a delta with a name begins another call than *last*, of the same number."""
-    if last["id"] and tc_delta.get("id"):
-        return bool(last["id"] != tc_delta["id"])
-    if not function.get("arguments"):
+    has_ids = bool(last["id"] and tc_delta.get("id"))
+    if not last["name"] or (has_ids and last["id"] == tc_delta["id"]):
         return False
+    if function["name"] != last["name"]:
+        return True
+    arguments = "".join(last["args"])
+    if arguments and not _is_complete(arguments):
+        return False  # A server can repeat the name with each piece, or even a new id.
+    return has_ids or bool(arguments and function.get("arguments"))
+
+
+def _is_complete(arguments: str) -> bool:
     try:
-        json.loads("".join(last["args"]))
+        json.loads(arguments)
     except json.JSONDecodeError:
         return False
-    return True  # The arguments of the last one are complete, and here come more.
+    return True
 
 
 def read_arguments(

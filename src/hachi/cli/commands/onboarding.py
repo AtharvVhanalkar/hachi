@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from hachi.cli.commands._refused_saves import end_with_reason
 from hachi.cli.commands.gateway import (
     _SERVE_DEFAULT_HOST,
     _SERVE_DEFAULT_NO_FRONTEND,
@@ -35,6 +36,7 @@ from hachi.core.config import (
 from hachi.core.security import (
     CredentialVault,
     GrantError,
+    KeyStoreError,
     add_folder,
     lock_permissions,
     require_one_item,
@@ -364,7 +366,10 @@ def reauth(
             console.print("[yellow]Cancelled.[/yellow] Your keys are still saved.")
             return
 
-    vault.clear_all()
+    try:
+        vault.clear_all()
+    except KeyStoreError as exc:
+        end_with_reason(console, "Hachi couldn't clear every store.", exc)
     console.print(
         Panel(
             "[bold green]Every saved key is deleted.[/bold green]\n\n"

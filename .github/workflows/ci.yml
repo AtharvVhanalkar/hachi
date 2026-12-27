@@ -41,7 +41,7 @@ jobs:
       - name: Run tests with coverage
         env:
           HACHI_QA_METRICS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
-        run: uv run pytest -q -n auto --maxprocesses=6 --cov --cov-report=term:skip-covered
+        run: uv run pytest -q -rs -n auto --maxprocesses=6 --cov --cov-report=term:skip-covered
 
       # qa-dashboard.yml publishes this report after the whole run passes.
       - name: Upload QA report
@@ -57,7 +57,8 @@ jobs:
   # test of tracing, presentations, and document parsing skips there, and so does the test
   # that drives a real browser.
   optional-extras:
-    runs-on: ubuntu-latest
+    # The pinned Playwright can't install a browser on Ubuntu 26.04, which is ubuntu-latest.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       # The tests replace HOME, where Playwright looks for its browsers by default.
