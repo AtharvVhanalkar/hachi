@@ -61,7 +61,7 @@ TO_SAM = _message("SENT", From="me@example.com", To="Sam Lee <sam@example.com>")
     ],
 )
 def test_a_name_before_the_address_is_accepted(sender: str) -> None:
-    """BB-1448: a From header can hold a name and an address."""
+    """BB-1449: a From header can hold a name and an address."""
     gmail = _FakeGmail(_message("INBOX", From=sender))
 
     assert _reply(gmail) == "Successfully replied to thread t1."
@@ -78,7 +78,7 @@ def test_a_name_before_the_address_is_accepted(sender: str) -> None:
     ],
 )
 def test_a_reply_never_goes_to_the_user(messages: list[dict[str, Any]]) -> None:
-    """BB-1448: the newest message of a thread is often the user's own."""
+    """BB-1449: the newest message of a thread is often the user's own."""
     gmail = _FakeGmail(*messages)
 
     _reply(gmail)
@@ -96,7 +96,7 @@ def test_the_last_message_is_the_one_that_is_answered() -> None:
 
 
 def test_reply_to_wins_over_from() -> None:
-    """BB-1448: support desks and mailing lists take replies at another address."""
+    """BB-1449: support desks and mailing lists take replies at another address."""
     gmail = _FakeGmail(
         _message("INBOX", From="Shop <noreply@example.com>", Reply_To="Help <ticket+7@example.com>")
     )
