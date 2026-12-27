@@ -102,7 +102,8 @@ def test_a_reminder_can_be_some_days_before_a_date(
 def test_days_before_that_are_not_a_number_are_refused(scheduler: Scheduler) -> None:
     asked = {"name": "gift", "task": "Say it.", "kind": "once", "run_at": "2099-03-15T09:00:00"}
 
-    assert "days_before" in _call(scheduler, "create_schedule", **asked, days_before="two weeks")
+    with pytest.raises(ValueError, match="days_before"):
+        _call(scheduler, "create_schedule", **asked, days_before="two weeks")
     assert scheduler.list_schedules() == []
 
 

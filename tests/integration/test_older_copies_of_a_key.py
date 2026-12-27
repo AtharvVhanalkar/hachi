@@ -288,7 +288,7 @@ def test_clearing_every_key_says_what_it_left() -> None:
         save(OLD, "A_KEY")
     save(NEW, "B_KEY")
 
-    result = run("reauth")
+    result = run("reauth", "--yes")
 
     assert (result.exit_code, type(result.exception)) == (1, SystemExit), result.output
     assert "successfully" not in result.output

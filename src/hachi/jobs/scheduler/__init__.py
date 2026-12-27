@@ -59,6 +59,7 @@ from hachi.jobs.scheduler._runs import (
     ScheduleRun,
 )
 from hachi.jobs.scheduler._schedule import Schedule, ScheduleKind
+from hachi.jobs.scheduler._schedule import _parse_dt as parse_schedule_time
 from hachi.jobs.scheduler._scheduler import Scheduler, ScheduleRunner
 from hachi.jobs.scheduler._store import ScheduleStore
 
@@ -75,4 +76,5 @@ __all__ = [
     "cron_matches",
     "cron_next",
     "deliver_result",
+    "parse_schedule_time",
 ]

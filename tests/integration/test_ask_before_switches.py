@@ -1,4 +1,4 @@
-"""BB-386: an "Ask before…" switch that is on makes Hachi ask, in every tier.
+"""BB-1438: an "Ask before…" switch that is on makes Hachi ask, in every tier.
 
 Each test boots a real session on saved settings and runs tools the way the loop does.
 The network is off, so a tool that isn't stopped fails to send instead of sending.
@@ -471,21 +471,35 @@ def test_a_blocked_folder_stays_closed_without_a_question(
 def test_a_switch_changes_nothing_about_what_it_does_not_cover(
     open_chat: OpenChat, on: bool, answer: str | None
 ) -> None:
-    """The unrestricted tier refuses "format" as a command, and not as a word in a script."""
+    """The unrestricted tier refuses the blocked word "format" in a command and in a script."""
     chat = open_chat("unrestricted", delete_files=on, network_egress=on)
 
+    plain = chat.call("run_shell_script", {"script": "echo done"}, answer=answer)
     in_script = chat.call("run_shell_script", {"script": "echo format"}, answer=answer)
     as_command = chat.call("run_terminal_command", {"command": "format x"}, answer=answer)
 
-    assert "Exit Code: 0" in in_script
+    assert "Exit Code: 0" in plain
+    assert _REFUSED in in_script
     assert _REFUSED in as_command
     assert chat.asked == []
 
 
-def test_a_script_that_deletes_asks_even_if_it_has_a_blocked_word(open_chat: OpenChat) -> None:
+def test_a_script_with_a_blocked_word_is_refused_without_a_question(open_chat: OpenChat) -> None:
+    """No approval can lift a blocked word, so nobody is asked about the file it deletes."""
     chat = open_chat("unrestricted", delete_files=True)
+    script = "echo format\nrm victim.txt"
 
-    chat.call("run_shell_script", {"script": "echo format\nrm victim.txt"}, answer="allow_once")
+    assert _REFUSED in chat.call("run_shell_script", {"script": script}, answer="allow_once")
+
+    assert chat.victim.exists()
+    assert chat.asked == []
+
+
+def test_a_script_that_deletes_asks(open_chat: OpenChat) -> None:
+    chat = open_chat("unrestricted", delete_files=True)
+    script = "echo done\nrm victim.txt"
+
+    chat.call("run_shell_script", {"script": script}, answer="allow_once")
 
     assert not chat.victim.exists()
     [request] = chat.asked
@@ -590,7 +604,8 @@ def _silent_tools(chat: _Chat) -> set[str]:
     """Return the tools that a session starts without asking or refusing."""
     names = {schema["name"] for schema in chat.registry.get_schemas()}
     access, tools = chat.registry.access, chat.registry._tools
-    return {name for name in names if access.refusal(name, tools[name]) is None}
+    with tool_approvals(None):
+        return {name for name in names if access.refusal(name, tools[name]) is None}
 
 
 def _any_input(registry: ToolRegistry, tool: str) -> dict[str, Any]:
