@@ -11467,6 +11467,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't busy-poll a running turn while its stream is quiet, and don't call `control_plane.interrupt` on the asyncio event loop.
 - Locked by: `tests/test_gateway_stream_wait.py`.
 
+### BB-1454: Parallel delegation leaked orchestrator skills, skipped leases, dropped schema options, and saved stopped sub-agents as facts
+
+- Symptom: `delegate_parallel_tasks` ran sub-agents with the orchestrator's `SkillEngine`, so they could read `scope=orchestrator` skill nodes, and ignored `write_targets`, so parallel tasks took no write leases.
+  The parallel schema listed only `role`, `task`, and `context`, so the model could not pass `write_targets` or `model`.
+  A stopped sub-agent reported `SUCCESS`, and its partial answer was saved as a fact.
+- Root cause: `_make_delegate_parallel_tasks` called `_make_delegate_task` without `skill_engine` or `lease_manager`; `_parallel_delegation` kept only `role`, `task`, and `context`; `DELEGATE_PARALLEL_TASKS_SCHEMA` omitted `write_targets` and `model`; and `SubAgentRuntime._finished_status` mapped `TurnOutcome.CANCELLED` to `SUCCESS`.
+- Fix: `_make_delegate_parallel_tasks` passes `skill_engine` and `lease_manager` to `_make_delegate_task`; `DELEGATE_PARALLEL_TASKS_SCHEMA` exposes `write_targets` and `model` and `_parallel_delegation` forwards both to each task; `_finished_status` maps `TurnOutcome.CANCELLED` to `SubAgentStatus.ERROR`, so `_persist_delegation_result` saves no fact for a stopped sub-agent.
+- Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
+- Locked by: `tests/test_cancellation_and_subagent_isolation.py` (including `test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager`, which asserts `shared_info` is visible and `orch_only` is hidden), `tests/test_parallel_delegation.py::test_schema_structure`, and `tests/test_og_rbac.py::test_register_delegation_tools_passes_engine`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
