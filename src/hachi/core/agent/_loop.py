@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from hachi.core.agent import _safety_guards, _spend_guard
+from hachi.core.agent import _safety_guards, _schema_validation, _spend_guard
 from hachi.core.agent._tool_results import TOOL_RESULT_CHARS, ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
 from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, unfinished_note
@@ -101,7 +101,7 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     ``status_code``; httpx exposes ``response.status_code``) and falls back to
     message heuristics for connection/timeout errors that carry no status.
     """
-    if getattr(exc, "transient", None) is False:  # Such as a wait that ran out (BB-356).
+    if getattr(exc, "transient", None) is False:  # Such as a wait that ran out (BB-1408).
         return False
     status = getattr(exc, "status_code", None)
     if status is None:
@@ -173,22 +173,31 @@ class ToolRegistry:
         # tool fails safe (visible/callable) rather than silently hidden.
         self._groups: dict[str, str] = {}
 
-    def register(self, schema: dict[str, Any], func: Callable[..., Any], group: str = "core"):
-        """Register a new tool.
+    def register(
+        self, schema: dict[str, Any], func: Callable[..., Any], group: str = "core"
+    ) -> bool:
+        """Register a new tool; refuses to overwrite an existing tool name (BB-366).
 
         Args:
             schema: The JSON Schema definition of the tool (Anthropic/OpenAI format).
             func: The actual Python callable that executes the tool.
             group: Lazy-loading group; "core" tools are always sent to the model,
                    others are sent only when their group is active for the turn.
+
+        Returns:
+            ``True`` if the tool was registered, ``False`` if *tool_name* already exists.
         """
         tool_name = schema.get("name")
         if not tool_name:
             raise ValueError("Tool schema must contain a 'name' field.")
+        if tool_name in self._tools:
+            logger.warning("ToolRegistry: refusing to overwrite existing tool %r", tool_name)
+            return False
 
         self._tools[tool_name] = func
         self._schemas.append(schema)
         self._groups[tool_name] = group
+        return True
 
     def update_handler(self, tool_name: str, func: Callable[..., Any]) -> bool:
         """Replace the callable for an already-registered tool without touching its schema.
@@ -364,6 +373,7 @@ class ToolRegistry:
         func = self._tools[tool_call.name]
         if (refusal := self.access.refusal(tool_call.name, func, tool_call.input)) is not None:
             return refusal
+        _schema_validation.validate_registered_call(self._schemas, tool_call)
         try:
             result = func(**tool_call.input)
             return result
@@ -384,6 +394,7 @@ class ExecutionLoop:
     # Prevents true runaway generation; intentionally large so it never fires in
     # normal use but caps an undetected infinite tool-loop before real damage is done.
     _TOKEN_SAFETY_CEILING: int = 2_000_000
+    _ask_before_guard: _safety_guards.AskBeforeGuard = _safety_guards.AskBeforeGuard(None, None)
 
     def __init__(
         self,
@@ -488,6 +499,11 @@ class ExecutionLoop:
         self._nudge_emitted: bool = False
         # Per-run wall-clock deadline (monotonic); set at the top of run(), cleared at end.
         self._wall_deadline: float | None = None
+        self._ask_before_guard = _safety_guards.AskBeforeGuard(None, None)
+
+    def configure_ask_before(self, policy: object, approver: object) -> None:
+        """Attach an ``AskBeforePolicy`` and ``ActionApprover`` to this loop."""
+        self._ask_before_guard = _safety_guards.AskBeforeGuard(policy, approver)  # type: ignore[arg-type]
 
     def _execute_single_tool(
         self,
@@ -520,6 +536,9 @@ class ExecutionLoop:
         try:
             with _bind_trace(_trace_ctx) if _trace_ctx is not None else contextlib.nullcontext():
                 try:
+                    denied = self._ask_before_guard.check_tool(tool_call)
+                    if denied is not None:
+                        return (denied, True, None)
                     with span("tool.call", tool=tool_call.name):
                         result = self.registry.execute(tool_call)
                     return (result, False, None)
@@ -540,9 +559,11 @@ class ExecutionLoop:
         finally:
             detach_otel_context(otel_token)
 
-    def add_user_message(self, text: str):
-        """Add a user query to the active session history via the MemoryManager."""
-        self.memory.add_message(Message(role="user", content=text))
+    def add_user_message(self, text: str) -> Message:
+        """Add a user query to the active session history, and return the message added."""
+        message = Message(role="user", content=text)
+        self.memory.add_message(message)
+        return message
 
     def _build_system_prompt(self) -> str:
         """Construct the full system prompt from the base prompt and the task ledger header.
@@ -757,6 +778,12 @@ class ExecutionLoop:
         if review.warning and scope.claim_warning(review.warning):
             logger.warning(review.warning)
             self.on_event(BUDGET_UNENFORCED, {"message": review.warning})
+        if (
+            review.refusal is not None
+            and "turn cost cap" in review.refusal.reason
+            and self._ask_before_guard.turn_spend_approved
+        ):
+            return None
         return review.refusal
 
     def _stop_at_cap(self, refusal: _spend_guard.Refusal, user_input: str) -> str:
@@ -841,7 +868,10 @@ class ExecutionLoop:
         the start of this ``run()`` call, so only the spend incurred by the current
         user message is counted, not earlier turns in the same session.
         """
-        return _spend_guard.reached_cap_reason(self._turn_caps())
+        reason = _spend_guard.reached_cap_reason(self._turn_caps())
+        if reason is None:
+            return None
+        return self._ask_before_guard.confirm_turn_budget(reason)
 
     @property
     def last_tool_calls(self) -> list[str]:
@@ -907,6 +937,7 @@ class ExecutionLoop:
         # Set when this run() ends by suspension, so the caller (AgentSession) can persist
         # a durable WAITING run + arm the wait registry. None on a normal turn.
         self._last_suspend: SuspendWorkflow | None = None
+        self._ask_before_guard.reset_turn()
 
         # Wall-clock deadline for this run() call (None when disabled).
         # Set before anything else so the streaming helper can read it.
@@ -1038,7 +1069,7 @@ class ExecutionLoop:
                 if dynamic_system is not None:
                     gen_kwargs["dynamic_system"] = dynamic_system
 
-                # BB-348: refuse a call that could cross a cap while it is still free.
+                # BB-1402: refuse a call that could cross a cap while it is still free.
                 refusal = self._refuse_next_call(gen_kwargs)
                 if refusal:
                     return self._stop_at_cap(refusal, user_input_for_turn)
@@ -1132,7 +1163,7 @@ class ExecutionLoop:
                         pass
 
                 # Stop before running tools if a per-turn budget cap is now exceeded. A
-                # finished answer is already paid for, so return it (BB-348).
+                # finished answer is already paid for, so return it (BB-1402).
                 turn_budget_reason = self._turn_budget_exceeded()
                 if response.tool_calls and turn_budget_reason:
                     self.on_event(BUDGET_EXCEEDED, {"reason": turn_budget_reason})

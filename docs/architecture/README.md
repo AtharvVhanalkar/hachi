@@ -234,7 +234,7 @@ These jobs run in `ci.yml` on every pull request and every push to `main`:
 
 | Job | What it checks |
 |-----|---------------|
-| `test` | `pytest -q --cov`: the full suite on Linux, with the coverage floor from `pyproject.toml` |
+| `test` | `pytest -q -n auto --maxprocesses=6 --cov`: the full suite on Linux, with the coverage floor from `pyproject.toml` |
 | `optional-extras` | The tests that skip without an optional extra, with every extra and a browser installed |
 | `sqlite-vec` | The sqlite memory backend's tests on Linux and Windows |
 | `security` | `hachi security-audit --fail-on-high --fail-on-medium`; pip-audit on every package in `uv.lock`, for all extras and platforms (blocking on PRs, a warning on `main`); bandit (high severity blocks) |

@@ -18,6 +18,8 @@ from hachi.core.sessions import SessionStore
 from hachi.gateway.control_plane import ConnectRequest, GatewayEvent, GatewayProtocolError
 from hachi.gateway.orchestrator import AgentSession, boot_agent
 from hachi.gateway.schedule_service import ScheduleService
+from hachi.gateway.shared_services import ProcessSharedServices
+from hachi.gateway.turns import TurnRequest
 
 _logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -394,7 +396,7 @@ class _RuntimeBase:
                 # This fresh agent was never published. No chat can be using it.
                 _shutdown_agent(fresh, session_id, "stale agent reload")
 
-    def chat(self, session_id: str, prompt: str) -> str:
+    def chat(self, session_id: str, prompt: str, *, turn: TurnRequest | None = None) -> str:
         """Send *prompt* to the session's agent and return the reply.
 
         Concurrent calls for the **same** session are serialized via a per-session
@@ -402,7 +404,7 @@ class _RuntimeBase:
         **different** sessions proceed concurrently (each session has its own lock).
         The current agent is read after acquiring the lock so a queued call can
         run on a replacement installed during a reload. A closed session or a
-        new session generation is rejected.
+        new session generation is rejected. *turn* passes through to the agent.
         """
         with self._agents_lock:
             registered = self._agents.get(session_id)
@@ -422,7 +424,7 @@ class _RuntimeBase:
                     if agent is None:
                         raise GatewayProtocolError("Unknown session_id")
 
-                return agent.chat(prompt)
+                return agent.chat(prompt, turn=turn)
         finally:
             self._finish_agent_retirement(session_lock)
 
@@ -552,3 +554,4 @@ class _RuntimeBase:
             self._agents.clear()
         for agent in agents:
             _shutdown_agent(agent, None, "runtime shutdown")
+        ProcessSharedServices.shutdown_all()  # The agents leave what they shared open.

@@ -109,7 +109,7 @@ describe('PermissionsSection level descriptions (BB-372)', () => {
   });
 });
 
-describe('PermissionsSection safety notice (BB-369)', () => {
+describe('PermissionsSection safety notice (BB-1427)', () => {
   async function show(safetyNotice: string | null) {
     useStore.setState({ safety: 'guarded', safetyNotice, configLoaded: true });
     const { default: PermissionsSection } = await import('./PermissionsSection');

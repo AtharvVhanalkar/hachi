@@ -49,7 +49,7 @@ def file_snapshot(index: MemoryIndex) -> str:
     """Build the memory block from the ``.og`` memory files.
 
     The user profile comes from ``profile.og`` and from the facts elsewhere that matter in
-    most conversations (BB-397), the agent's directives from ``agent.og``, and the facts
+    most conversations (BB-1446), the agent's directives from ``agent.og``, and the facts
     from the newest fact and task nodes elsewhere.
 
     Args:

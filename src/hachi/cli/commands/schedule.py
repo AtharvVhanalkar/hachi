@@ -11,11 +11,18 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
 
-from hachi.core.config import get_hachi_paths
+from hachi.core.config import get_hachi_paths, resolve_tzinfo
 from hachi.gateway.orchestrator import boot_agent
 from hachi.gateway.schedule_runs import boot_for_run, read_result
 from hachi.jobs import Schedule
-from hachi.jobs.scheduler import RunOutcome, RunResult, Scheduler, ScheduleRun, ScheduleStore
+from hachi.jobs.scheduler import (
+    RunOutcome,
+    RunResult,
+    Scheduler,
+    ScheduleRun,
+    ScheduleStore,
+    parse_schedule_time,
+)
 
 console = Console()
 
@@ -56,6 +63,18 @@ def schedule_add(
     kind = selected[0][0]
     scheduler = _get_scheduler()
     try:
+        if at is not None:
+            run_at = parse_schedule_time(at)
+            now = datetime.now(UTC)
+            if run_at <= now:
+                local = now.astimezone(resolve_tzinfo())
+                console.print(
+                    "[red]The time you gave for --at has already passed.[/red] "
+                    f"It is now {now:%Y-%m-%d %H:%M:%S} UTC "
+                    f"({local:%Y-%m-%d %H:%M:%S} local time). "
+                    "Choose a future time."
+                )
+                raise typer.Exit(2)
         schedule = scheduler.add(
             name=name,
             task=task,

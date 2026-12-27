@@ -1822,7 +1822,7 @@ export interface paths {
         };
         /**
          * List all file attachments
-         * @description Return all stored file metadata records, newest first.
+         * @description Return stored file metadata records accessible to the caller, newest first.
          */
         get: operations["list_files_files_get"];
         put?: never;
@@ -2261,6 +2261,8 @@ export interface components {
             rating?: string | null;
             /** Notes */
             notes?: string | null;
+            /** Rewound At */
+            rewound_at?: string | null;
         };
         /**
          * LimitsRequest
@@ -2603,6 +2605,8 @@ export interface components {
             attachment_ids: string[];
             /** Idempotency Key */
             idempotency_key?: string | null;
+            /** Rewind To Turn Id */
+            rewind_to_turn_id?: string | null;
         };
         /**
          * SessionMessageResponse
@@ -2659,6 +2663,22 @@ export interface components {
         SourceMessageList: {
             /** Items */
             items: components["schemas"]["SourceMessageItem"][];
+        };
+        /**
+         * StatusResponse
+         * @description Service descriptor returned by ``GET /status``.
+         */
+        StatusResponse: {
+            /** Service */
+            service: string;
+            /** Version */
+            version: string;
+            /** Health */
+            health: string;
+            /** Readiness */
+            readiness: string;
+            /** Docs */
+            docs: string;
         };
         /**
          * TaughtFactItem
@@ -3003,7 +3023,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["StatusResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */

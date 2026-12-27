@@ -10,6 +10,7 @@ import httpx
 from fastapi.responses import JSONResponse
 
 from hachi.core.config import SettingsFileError
+from hachi.core.errors import RewindError
 from hachi.core.llm import LLMNotConfiguredError, ProviderReplyError
 from hachi.core.security import redact_secrets
 from hachi.gateway.schemas.errors import ErrorResponse
@@ -232,3 +233,11 @@ def register_provider_error_handlers(app: FastAPI) -> None:
             code="provider_unavailable",
             message=f"AI provider unreachable: {detail}",
         )
+
+
+def register_conversation_error_handlers(app: FastAPI) -> None:
+    """Register the handler that returns a refused rewind as a 409 ``ErrorResponse``."""
+
+    @app.exception_handler(RewindError)
+    async def _rewind_error_handler(_request: Request, exc: RewindError) -> JSONResponse:
+        return error_response(status_code=exc.http_status, code=exc.code, message=exc.detail)
