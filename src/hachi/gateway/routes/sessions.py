@@ -493,13 +493,8 @@ def _add_history_routes(
             _preflight_session_stream, view, _check_session_ownership, after
         )
 
-        # BB-370: closing or refreshing an observer SSE tab must not interrupt a
-        # running turn; explicit cancellation uses POST /sessions/{id}/interrupt.
         window = StreamWindow(
-            after=after,
-            poll_interval=poll_interval,
-            max_idle_cycles=max_idle_cycles,
-            interrupt_on_disconnect=False,
+            after=after, poll_interval=poll_interval, max_idle_cycles=max_idle_cycles
         )
         return StreamingResponse(
             session_event_stream(control_plane, request, session_id, window, view),
