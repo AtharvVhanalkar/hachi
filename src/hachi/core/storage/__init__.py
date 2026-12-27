@@ -3,8 +3,9 @@
 Code outside this package imports only the names below. The modules inside are
 private: ``_atomic_io`` writes files so a crash never leaves half of one,
 ``_file_lock`` serializes writers across processes, ``_checkpoints`` keeps the
-copies that undo restores, ``_migrations`` upgrades SQLite schemas, and ``_files``
-stores, scans, and extracts uploaded files.
+copies that undo restores, ``_migrations`` upgrades SQLite schemas,
+``_damaged_databases`` finds a damaged one and moves it aside, ``_full_text`` sets how
+SQLite searches text, and ``_files`` stores, scans, and extracts uploaded files.
 """
 
 from typing import TYPE_CHECKING
@@ -20,6 +21,11 @@ if TYPE_CHECKING:
         quarantine_corrupt_file,
     )
     from hachi.core.storage._checkpoints import CheckpointManager
+    from hachi.core.storage._damaged_databases import (
+        is_damage,
+        is_damaged_database,
+        set_aside_database,
+    )
     from hachi.core.storage._file_lock import file_lock
     from hachi.core.storage._file_scanner import (
         ClamAVCommandScanner,
@@ -43,6 +49,7 @@ if TYPE_CHECKING:
         _build_extractor_chain,
         find_extractor,
     )
+    from hachi.core.storage._full_text import FTS_TOKENIZER, find_excerpt, match_any_word
     from hachi.core.storage._migrations import apply_migrations
     from hachi.core.storage._retention import (
         MaintenancePolicy,
@@ -62,6 +69,9 @@ _EXPORTS = {
     "atomic_write_text": "_atomic_io",
     "quarantine_corrupt_file": "_atomic_io",
     "CheckpointManager": "_checkpoints",
+    "is_damage": "_damaged_databases",
+    "is_damaged_database": "_damaged_databases",
+    "set_aside_database": "_damaged_databases",
     "file_lock": "_file_lock",
     "ClamAVCommandScanner": "_file_scanner",
     "RejectAllScanner": "_file_scanner",
@@ -81,6 +91,9 @@ _EXPORTS = {
     "VirusScanHook": "_files",
     "_build_extractor_chain": "_files",
     "find_extractor": "_files",
+    "FTS_TOKENIZER": "_full_text",
+    "find_excerpt": "_full_text",
+    "match_any_word": "_full_text",
     "apply_migrations": "_migrations",
     "MaintenancePolicy": "_retention",
     "MaintenanceReport": "_retention",
@@ -93,6 +106,7 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "FTS_TOKENIZER",
     "CheckpointManager",
     "ChecksumError",
     "ClamAVCommandScanner",
@@ -119,7 +133,11 @@ __all__ = [
     "atomic_write_text",
     "checkpoint_and_compact_sqlite",
     "file_lock",
+    "find_excerpt",
     "find_extractor",
+    "is_damage",
+    "is_damaged_database",
+    "match_any_word",
     "prune_dead_letter_jobs",
     "prune_files_and_orphan_blobs",
     "prune_old_sessions",
@@ -127,6 +145,7 @@ __all__ = [
     "quarantine_corrupt_file",
     "resolve_scanner",
     "run_storage_maintenance",
+    "set_aside_database",
 ]
 
 if not TYPE_CHECKING:

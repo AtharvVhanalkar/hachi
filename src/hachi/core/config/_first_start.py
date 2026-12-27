@@ -1,0 +1,102 @@
+"""What a start may do to the user's settings before setup has run.
+
+A start sets Hachi up by itself only while nobody has chosen a provider. These
+functions find out whether somebody has, and stop at a file that can't be used.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from typing import TYPE_CHECKING, Any
+
+from hachi.core.config._settings import ProviderSettings
+from hachi.core.config._settings_problems import SettingsFileError, load_settings
+from hachi.core.security import generate_permissions_og
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from hachi.core.config._paths import HachiPaths
+    from hachi.core.config._settings import PermissionTier, ResolvedConfig
+
+# A start records "lightning" when it sets Hachi up by itself. The guided setup records
+# another tier, so the same provider table is a choice when it comes from there.
+_AUTOMATIC_SETUP_TIERS = (None, "lightning")
+
+
+def load_saved_settings(paths: HachiPaths) -> ResolvedConfig:
+    """Read the user's settings file by itself, without environment variables.
+
+    Args:
+        paths: The Hachi folders to use.
+
+    Returns:
+        The saved settings, with the default for everything the file leaves out.
+
+    Raises:
+        SettingsFileError: If the file can't be parsed or holds an invalid value.
+    """
+    saved = _read_table(paths.global_config_toml)
+    return load_settings(saved, {str(paths.global_config_toml): saved})
+
+
+def has_chosen_provider(
+    paths: HachiPaths, project_dir: Path | None = None, *, setup_tier: str | None = None
+) -> bool:
+    """Whether a settings file holds a provider that automatic setup must not replace.
+
+    The provider that Hachi writes when it finds none isn't a choice, so a key that
+    appears later can still replace it. A file that can't be parsed counts as a choice,
+    because nobody can tell what it says (BB-1401).
+
+    Args:
+        paths: The Hachi folders to use.
+        project_dir: A project whose own settings file counts too.
+        setup_tier: The setup tier recorded for this home, or None if setup never ran.
+    """
+    try:
+        saved = _read_table(paths.global_config_toml).get("provider")
+        local = (
+            _read_table(project_dir / ".hachi" / "settings.toml").get("provider")
+            if project_dir
+            else None
+        )
+    except SettingsFileError:
+        return True
+    if saved and setup_tier in _AUTOMATIC_SETUP_TIERS and _is_written_by_default(saved):
+        return bool(local)
+    return bool(saved or local)
+
+
+def write_first_permissions(paths: HachiPaths, tier: PermissionTier) -> None:
+    """Write the device permissions for *tier* on a home where setup never ran.
+
+    Without that file the agent runs in the sandbox tier, whatever the settings say.
+    """
+    if paths.permissions_file.exists() or paths.onboarding_state_file.exists():
+        return
+    paths.permissions_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.permissions_file.write_text(generate_permissions_og(tier), encoding="utf-8")
+
+
+def _is_written_by_default(provider: object) -> bool:
+    """Whether *provider* is the complete table Hachi writes without a user's answer.
+
+    A table written by hand differs, because it has no empty ``allowed_models`` and
+    ``headers``. One from an earlier version lacks only the settings that came later.
+    """
+    if not isinstance(provider, dict) or not {"allowed_models", "headers"} <= provider.keys():
+        return False
+    default = ProviderSettings().model_dump(exclude_none=True)
+    complete = {**default, **provider}
+    return complete in (default, {**default, "api_key_env": "ANTHROPIC_API_KEY"})
+
+
+def _read_table(path: Path) -> dict[str, Any]:
+    """Parse a settings file, where a missing one is empty."""
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise SettingsFileError(f"{path}: {exc}") from exc

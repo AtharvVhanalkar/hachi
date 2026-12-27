@@ -1,4 +1,4 @@
-"""SQLite retention pruning, orphan blob cleanup, WAL checkpointing, and vacuum (BB-374)."""
+"""SQLite retention pruning, orphan blob cleanup, WAL checkpointing, and vacuum (BB-1436)."""
 
 from __future__ import annotations
 

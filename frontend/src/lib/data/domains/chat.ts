@@ -10,21 +10,29 @@
 //   because store.ts never statically imports chat.ts).
 // ============================================================
 
-import { apiGet, apiSend, USE_MOCKS, isNetworkError, ApiError } from '../client';
-import { streamSSE } from '../sse';
-import { registerLoader } from '../live';
-import { useStore } from '../../store/store';
 import {
-  approveFirstMatching,
-  denyFirstMatching,
+  allowAlways,
+  approve,
+  closeDecidedLeash,
+  decline,
   loadApprovals,
+  openLeash,
 } from '../../../features/approvals/data';
 import { loadDailySpend } from './spend';
 import { extractInjectedAttachments } from './injectedAttachments';
 import * as recovery from './chat_recovery';
 import { bindTurn, keepTurns, type TurnSend } from './chatTurns';
 import { ensureNotificationPermission, notifyApprovalPending } from '../../notifications';
-import type { Session, ActionCard } from '../types';
+import { useStore } from '../../store/store';
+import { ApiError, apiGet, apiSend, isNetworkError, USE_MOCKS } from '../client';
+import { registerLoader } from '../live';
+import type { components } from '../schema';
+import { streamSSE } from '../sse';
+import type { ActionCard, Session } from '../types';
+import * as budgetNotice from './budget_notice';
+import * as recovery from './chat_recovery';
+import { isFromStoppedTurn, requestStop } from './chat_stop';
+import { loadDailySpend } from './spend';
 
 // ============================================================
 // 1. Module-level session id, persisted to sessionStorage
@@ -274,7 +282,7 @@ function resetDeltaBuffer(): void {
 //   tick2: taskSpent=0.02, spent=0.07
 //   tick3: taskSpent=0.03, spent=0.08  ← correct; no double-count.
 let _costCumAtTurnStart = 0;
-let _spentAtTurnStart = 0;
+let _spentAtTurnStart: number | undefined;
 // Updated on every usage.updated tick so we always know the last cumulative
 // value; used to seed _costCumAtTurnStart when the next turn opens.
 let _lastKnownCumCost = 0;
@@ -543,7 +551,11 @@ function driveRunSlice(eventType: string, payload: Record<string, unknown>): voi
       _textLineActive = false;
       // Flush any pending buffered run-line text so it appears before "✓ done"
       flushRunLineBufferSync();
-      const doneLines = [...store.runLines, { text: '✓ done', tone: 'success' }];
+      const ending = recovery.withNotice('', payload.notice);
+      const doneLines = [
+        ...store.runLines,
+        ending ? { text: ending, tone: 'danger' } : { text: '✓ done', tone: 'success' },
+      ];
       const donePack = store.runPack.map((p) => ({ ...p, status: 'done' as const }));
       store.hydrate({
         runDone: true,
@@ -576,6 +588,8 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
   if (_streamSessionId !== null && _streamSessionId !== _liveSessionId) {
     return;
   }
+
+  if (isFromStoppedTurn(eventType, _hachiMsgId)) return;
 
   const store = useStore.getState();
   const isLive = store.dataMode === 'live';
@@ -621,14 +635,9 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
     }
 
     case 'permission.requested': {
-      const request =
-        typeof payload.request === 'string' ? payload.request : 'Permission requested';
-      const action = typeof payload.action === 'string' ? payload.action : '';
-      const why = typeof payload.why === 'string' ? payload.why : '';
-      const msgId = _hachiMsgId ?? 0;
-      store.hydrate({
-        inContext: { msgId, request, action, why },
-      });
+      const leash = openLeash(payload, _hachiMsgId ?? 0);
+      if (!leash) break;
+      const { request, action, why } = leash;
       // M10: notify the user if they've switched to another tab
       notifyApprovalPending(request);
       // Also refresh the formal approvals list from the authoritative registry
@@ -649,7 +658,8 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
     case 'permission.decided': {
       // A permission was approved/denied. The backend emits "permission.decided"
       // (there is no "permission.resolved" event). Refresh the approvals list so
-      // the now-resolved request drops off the Leash screen.
+      // the now-resolved request drops off the Leash screen and out of the chat.
+      closeDecidedLeash(payload);
       void loadApprovals();
       break;
     }
@@ -667,7 +677,10 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
         const turnDelta = Math.max(0, cumCost - _costCumAtTurnStart);
         store.hydrate({
           taskSpent: Math.round(turnDelta * 1000) / 1000,
-          spent: Math.round((_spentAtTurnStart + turnDelta) * 1000) / 1000,
+          // Without the day's total, one turn's cost would pass for today's spend (BB-1403).
+          ...(_spentAtTurnStart === undefined
+            ? {}
+            : { spent: Math.round((_spentAtTurnStart + turnDelta) * 1000) / 1000 }),
           ...(isLive ? { runSpent: Math.round(turnDelta * 1000) / 1000 } : {}),
         });
       }
@@ -694,7 +707,14 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
         store.hydrate({ lastUsedModel: completedModel });
       }
       // Turn is done: end streaming state
-      store.hydrate({ streaming: false });
+      store.hydrate({
+        streaming: false,
+        messages: recovery.endedTurnMessages(
+          useStore.getState().messages,
+          _hachiMsgId,
+          payload.notice,
+        ),
+      });
       // Reconcile today's spend with the durable backend ledger (GET /spend/daily)
       // so the live SSE-accumulated value can never drift from backend truth.
       void loadDailySpend();
@@ -720,6 +740,9 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
       break;
     }
 
+    case budgetNotice.BUDGET_UNENFORCED:
+      budgetNotice.budgetNoticeCards(payload).forEach(upsertCard);
+      break;
     default:
       // Unknown event types are silently ignored
       break;
@@ -777,7 +800,7 @@ export async function startTaskLive(
           status: 'working',
           progress: 0,
           spent: 0,
-          budget: store.budget ?? 1,
+          budget: store.taskCap,
         },
         runLines: [{ text: 'hachi ▸ working on your task', tone: 'muted' }],
         runPack: [],
@@ -794,7 +817,7 @@ export async function startTaskLive(
   try {
     sessionId = await ensureSession();
   } catch (err: unknown) {
-    recovery.applyPromptFailure(useStore.getState(), hachiMsgId, err);
+    failTurn(hachiMsgId, err);
     return;
   }
 
@@ -802,10 +825,6 @@ export async function startTaskLive(
   // that arrive after the user switched sessions (this is what actually prevents the
   // cross-session/cross-section leak; the guard at the top of handleSseMessage reads it).
   _streamSessionId = sessionId;
-
-  // Resume from the module-level cursor so a reused session only streams the
-  // NEW turn's events (see _cursor docs above), not the whole session history.
-  const startAfter = _cursor;
 
   // Snapshot cost baselines so the usage.updated handler can convert the
   // gateway's cumulative estimated_cost_usd into a per-turn delta.
@@ -817,10 +836,11 @@ export async function startTaskLive(
   _sseAbort = new AbortController();
   const signal = _sseAbort.signal;
 
+  let isAnswered = false;
   // Fire the POST in the background. We don't await the full response
   // because the turn streams via SSE. The POST response is the blocking
   // fallback; we rely on SSE events for incremental updates.
-  const postPromise = apiSend<{ session_id: string; response: string; turn_id?: string | null }>(
+  const postPromise = apiSend<components['schemas']['SessionMessageResponse']>(
     'POST',
     `/sessions/${sessionId}/messages`,
     // Ingress idempotency: key the turn on the (stable) assistant-bubble id.
@@ -844,9 +864,10 @@ export async function startTaskLive(
         // fill it in and end streaming.
         const msgs = store.messages;
         const msg = msgs.find((m) => m.id === hachiMsgId);
-        if (msg && msg.text === '' && res.response) {
+        const reply = res.notice || res.response;
+        if (msg && msg.text === '' && reply) {
           store.hydrate({
-            messages: msgs.map((m) => (m.id === hachiMsgId ? { ...m, text: res.response } : m)),
+            messages: msgs.map((m) => (m.id === hachiMsgId ? { ...m, text: reply } : m)),
             streaming: false,
           });
           _hachiMsgId = null;
@@ -887,7 +908,7 @@ export async function startTaskLive(
           try {
             const newSessionId = await ensureSession();
             const retryKey = buildTurnKey(_PAGE_NONCE + '-r', hachiMsgId);
-            const retry = await apiSend<{ session_id: string; response: string }>(
+            const retry = await apiSend<components['schemas']['SessionMessageResponse']>(
               'POST',
               `/sessions/${newSessionId}/messages`,
               { prompt: text, attachment_ids: attachmentIds, idempotency_key: retryKey },
@@ -898,7 +919,7 @@ export async function startTaskLive(
               messages: recovery.retriedPromptMessages(
                 retryMsgs,
                 hachiMsgId,
-                retry.response,
+                retry.notice || retry.response,
                 resetText,
               ),
             });
@@ -920,36 +941,18 @@ export async function startTaskLive(
         // HACHI-010: abort the SSE reader so it doesn't linger until idle timeout.
         abortSse();
 
-        // HACHI-002: set the error sentinel on the assistant bubble so the Retry
-        // button in conversation.tsx renders. The store's outer .catch is dead code
-        // (startTaskLive resolves even on POST failure), so we must set it here.
-        const msgs = store.messages;
-        store.hydrate({
-          streaming: false,
-          messages: msgs.map((m) =>
-            m.id === hachiMsgId && m.text === ''
-              ? { ...m, text: 'Something went wrong. Please try again.' }
-              : m,
-          ),
-        });
-        _hachiMsgId = null;
-
-        // Only flag reconnecting for real connectivity loss
-        // (fetch rejected / proxy-down 502-504), not ordinary gateway 5xx.
-        if (isNetworkError(err)) {
-          store.setReconnecting(true);
-        } else {
-          // HACHI-012: surface the gateway error message via toast so the user
-          // gets actionable feedback instead of a silent failure.
-          const msg =
-            err instanceof ApiError && err.message ? err.message : 'Send failed. Please try again';
-          store.showToast(msg, 'blocked');
-        }
+        // HACHI-002, HACHI-012: the store's outer .catch is dead code, because
+        // startTaskLive resolves on a failure, so report it here.
+        failTurn(hachiMsgId, err);
       }
+    })
+    .finally(() => {
+      isAnswered = true;
     });
 
-  // Open the SSE stream concurrently
-  try {
+  // Resume from the module-level cursor so a reused session only streams the
+  // NEW turn's events (see _cursor docs above), not the whole session history.
+  const openStream = async () => {
     await streamSSE(
       `/sessions/${sessionId}/stream`,
       {
@@ -966,8 +969,8 @@ export async function startTaskLive(
           }
 
           const eventType = envelope.event_type ?? msg.event;
-          const payload = envelope.payload ?? {};
-          handleSseMessage(eventType, payload);
+          budgetNotice.rememberBudgetNotice(envelope);
+          handleSseMessage(eventType, envelope.payload ?? {});
         },
         onError: (err) => {
           // Only treat real network failures as "reconnecting".
@@ -976,22 +979,21 @@ export async function startTaskLive(
           if (isNetworkError(err)) {
             useStore.getState().setReconnecting(true);
           }
-          // Flush any remaining buffered delta on stream error
-          flushDeltaBufferSync();
-        },
-        onClose: () => {
-          // Flush remaining buffered text before marking streaming done.
-          flushDeltaBufferSync();
-          // Stream closed: if still "streaming", end it
-          const store = useStore.getState();
-          if (store.streaming && _hachiMsgId === hachiMsgId) {
-            store.hydrate({ streaming: false });
-            _hachiMsgId = null;
-          }
         },
       },
-      { params: { after: startAfter }, signal },
+      { params: { after: _cursor }, signal },
     );
+    flushDeltaBufferSync();
+    // A stream that ends before the answer has come doesn't end the turn.
+    if (isAnswered && _hachiMsgId === hachiMsgId) {
+      useStore.getState().hydrate({ streaming: false });
+      _hachiMsgId = null;
+    }
+  };
+
+  // Open the SSE stream concurrently
+  try {
+    await recovery.followTurn(openStream, () => _hachiMsgId === hachiMsgId && !signal.aborted);
   } catch {
     // streamSSE never throws, but guard anyway
     useStore.getState().setReconnecting(true);
@@ -1007,25 +1009,26 @@ export async function startTaskLive(
 
 /** Live-mode implementation of stopStreaming. */
 export function stopStreamingLive(): void {
-  // Flush any pending delta before aborting so the partial text is preserved
+  // The stream stays open: it reports the end of the turn like that of any other.
   flushDeltaBufferSync();
-  // Fire-and-forget interrupt so the server-side worker thread stops as well as
-  // the SSE coroutine. abortSse() closes the stream first so the server
-  // can see is_disconnected(); the explicit interrupt guarantees the worker stops
-  // even on HTTP/1.1 where disconnect detection may lag.
   if (_liveSessionId) {
-    apiSend<{ interrupted: boolean }>('POST', `/sessions/${_liveSessionId}/interrupt`).catch(
-      () => void 0, // fire-and-forget: never block the UI
+    requestStop(_liveSessionId, _hachiMsgId, (message) =>
+      useStore.getState().showToast(message, 'blocked'),
     );
   }
-  abortSse();
+}
+
+/** End a turn that failed, and say why in the conversation and in the run. */
+function failTurn(hachiMsgId: number, err: unknown): void {
+  flushDeltaBufferSync(); // The reason follows the text that has already arrived.
+  const reason = recovery.applyPromptFailure(useStore.getState(), hachiMsgId, err);
+  driveRunSlice('session.chat.completed', { notice: reason });
   _hachiMsgId = null;
-  resetDeltaBuffer();
 }
 
 /**
  * Expose the SSE abort so the conversation component can call it on unmount.
- * This is the same as stopStreamingLive but does not reset streaming state
+ * It does not stop the turn, and it does not reset the streaming state
  * (the component is unmounting, so state updates are moot).
  */
 export function abortSseLive(): void {
@@ -1040,17 +1043,16 @@ export function abortSseLive(): void {
 //    and signal the gateway (fire-and-forget approval).
 // ============================================================
 
-export async function allowLeashLive(): Promise<void> {
+export async function allowLeashLive(always = false): Promise<void> {
   const store = useStore.getState();
   const ic = store.inContext;
   if (!ic) return;
   // Clear the leash immediately (optimistic UI update)
   store.hydrate({ inContext: null });
   // Best-effort: POST the decision to the gateway so the backend unblocks.
-  // We match by request text since InContextLeash carries no request_id.
   // Errors are soft: the SSE stream continues regardless.
   try {
-    await approveFirstMatching(ic.request);
+    if (ic.approvalId !== undefined) await (always ? allowAlways : approve)(ic.approvalId);
   } catch {
     // Gateway POST failed. SSE stream continues; decision is best-effort
   }
@@ -1062,7 +1064,7 @@ export async function denyLeashLive(): Promise<void> {
   store.hydrate({ inContext: null });
   // Best-effort: POST the deny decision to the gateway.
   try {
-    await denyFirstMatching(ic?.request);
+    if (ic?.approvalId !== undefined) await decline(ic.approvalId);
   } catch {
     // Gateway POST failed: proceed with local stream abort
   }
@@ -1177,7 +1179,7 @@ async function loadSessionEventsWindow(
     if (events.length < HISTORY_EVENTS_PAGE_SIZE) break;
   }
 
-  return { events: boundedEvents, lastSeq };
+  return { events: budgetNotice.withBudgetNotices(sessionId, boundedEvents), lastSeq };
 }
 
 export { extractInjectedAttachments };
@@ -1314,10 +1316,15 @@ export function reconstructMessagesFromEvents(events: GatewayEventRecord[]): {
       }
 
       case 'session.chat.completed': {
+        const ended = currentHachiIndex === null ? undefined : reconstructed[currentHachiIndex];
+        if (ended) ended.text = recovery.withNotice(ended.text, payload.notice);
         currentHachiIndex = null;
         break;
       }
 
+      case budgetNotice.BUDGET_UNENFORCED:
+        reconstructed.at(-1)?.cards.push(...budgetNotice.budgetNoticeCards(payload));
+        break;
       default:
         break;
     }
