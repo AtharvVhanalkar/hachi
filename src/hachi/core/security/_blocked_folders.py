@@ -10,19 +10,25 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from hachi.core.security._command_policy import command_words
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 _CASE_INSENSITIVE = sys.platform in {"darwin", "win32"}
 _HOME_VARIABLES = re.compile(r"\$\{?HOME\}?(?!\w)|\$env:USERPROFILE|%USERPROFILE%", re.IGNORECASE)
-_WORD_BREAKS = re.compile(r"[\s\"'`;&|()<>{},=:]+")
-_NO_OVERRIDE = "This restriction cannot be overridden."
+# Some programs read a file named after `@`, as in `curl -d @file`.
+_WORD_BREAKS = re.compile(r"[\s\"'`;&|()<>{},=:@]+")
+NO_OVERRIDE = "This restriction cannot be overridden."
 _LISTING_STEMS = frozenset({"ls", "dir"})
+# These go through all subfolders.
+SEARCH_PROGRAMS = frozenset({"find", "tree"})
+_JOINED_OPTIONS = re.compile(r"-\w+")
+_MAX_JOINED_OPTIONS = 16
 
 
 def _fold(text: str) -> str:
@@ -31,20 +37,61 @@ def _fold(text: str) -> str:
 
 
 def is_inside(path: Path, folder: Path) -> bool:
-    """Return whether *path* is *folder* or something in it.
+    """Return whether *path* is *folder* or something in it. See :func:`find_folder_of`."""
+    return find_folder_of(path, (folder,)) is not None
 
-    The folder is recognized by its name and by its identity on disk, so another
-    capitalization or a second mount point of the same folder counts as well.
+
+def find_folder_of(path: Path, folders: Iterable[Path]) -> Path | None:
+    """Return the first of *folders* that *path* is, or is in, else None.
+
+    A folder is recognized by its name and by its identity on disk, so another
+    capitalization or a second mount point of the same folder counts as well. A folder that
+    doesn't exist yet is recognized by the identity of the place where it would be.
+    """
+    resolved = path.resolve()
+    lineage = (resolved, *resolved.parents)
+    names = {_fold(str(part)) for part in lineage}
+    identities: list[tuple[Path, os.stat_result]] | None = None
+    for folder in folders:
+        target = folder.resolve()
+        if _fold(str(target)) in names:
+            return folder
+        if identities is None:
+            identities = [(part, info) for part in lineage if (info := _stat(part)) is not None]
+        found = ((place, info) for place in (target, *target.parents) if (info := _stat(place)))
+        place, info = next(found, (target, None))
+        if info is None:  # The folder is on a drive that isn't there.
+            continue
+        same = next((part for part, other in identities if os.path.samestat(other, info)), None)
+        if same is not None:
+            missing = [_fold(name) for name in target.relative_to(place).parts]
+            below = resolved.relative_to(same).parts[: len(missing)]
+            if [_fold(name) for name in below] == missing:
+                return folder
+    return None
+
+
+def _stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def is_same_or_in(path: Path, folder: Path) -> bool:
+    """Return whether *path* is certainly *folder* or something in it.
+
+    Unlike :func:`is_inside`, which closes what looks alike, this opens another spelling only if
+    the disk says that it's the same folder. A Mac can have disks that tell case apart.
     """
     resolved, target = path.resolve(), folder.resolve()
-    lineage = (resolved, *resolved.parents)
-    if _fold(str(target)) in {_fold(str(part)) for part in lineage}:
+    if resolved.is_relative_to(target):
         return True
     try:
         identity = target.stat()
     except OSError:
         return False
-    return any(_has_identity(part, identity) for part in lineage)
+    return any(_has_identity(part, identity) for part in (resolved, *resolved.parents))
 
 
 def _has_identity(path: Path, identity: os.stat_result) -> bool:
@@ -52,14 +99,6 @@ def _has_identity(path: Path, identity: os.stat_result) -> bool:
         return os.path.samestat(path.stat(), identity)
     except OSError:
         return False
-
-
-def _split(command: str) -> list[str]:
-    """Split *command* into arguments the way the terminal tool does."""
-    try:
-        return shlex.split(command, posix=(os.name != "nt"))
-    except ValueError:
-        return command.split()
 
 
 def unwrapped(command: str) -> str:
@@ -81,6 +120,23 @@ def _lists_one_folder(arguments: Sequence[str]) -> bool:
         or (flag[:1] == "-" and flag[1:2] != "-" and "R" in flag)
         for flag in arguments[1:]
     )
+
+
+def _starts_with_a_path(arguments: Sequence[str]) -> bool:
+    """Return whether a search names where to start, and doesn't use the working folder."""
+    return bool(arguments) and arguments[0][:1] not in {"", "-", "(", ")", "!", ","}
+
+
+def _joined_paths(words: Iterable[str]) -> list[str]:
+    """Return what can be the path after several short options in one word, as in ``-aF../x``."""
+    paths: list[str] = []
+    for word in words:
+        options = _JOINED_OPTIONS.match(word)
+        if options is None or not re.search(r"[/\\]", word):
+            continue
+        end = options.end()
+        paths += [word[start:] for start in (*range(2, min(end, _MAX_JOINED_OPTIONS)), end)]
+    return paths
 
 
 def _names_folder(text: str, folder: Path) -> bool:
@@ -120,7 +176,9 @@ def blocked_folder_exposure(command: str, cwd: Path, folders: Iterable[Path]) ->
     """Return why *command* must not run in *cwd* if it reaches a blocked folder, else None.
 
     A command reaches a folder when it runs inside it, names it or something in it, or
-    takes a folder that contains it. Listing the names in a containing folder is fine.
+    takes a folder that contains it. Listing the names in a containing folder is fine, but
+    not the names in its subfolders.
+    A blocked folder that doesn't exist counts too, because a command could create it.
 
     Args:
         command: The command line, or the shell and the script it runs.
@@ -128,21 +186,36 @@ def blocked_folder_exposure(command: str, cwd: Path, folders: Iterable[Path]) ->
         folders: The folders the user blocked.
     """
     expanded = _HOME_VARIABLES.sub("~", command)
-    arguments = _split(expanded)
+    arguments = command_words(expanded) or expanded.split()
     words = [word for word in _WORD_BREAKS.split(expanded) if word.strip("/.")]
-    named = _resolved([*arguments, *words], cwd)
+    # An argument with a space in it can be a script of its own, as after `bash -c`.
+    scripts = [argument for argument in arguments if re.search(r"\s", argument)]
+    upward = [word for text in scripts for word in _WORD_BREAKS.split(text) if ".." in word]
+    named = _resolved([*arguments, *words, *upward], cwd)
+    joined = _resolved(_joined_paths([*arguments, *words]), cwd)
+    is_search = bool(arguments) and Path(arguments[0]).stem.lower() in SEARCH_PROGRAMS
     containers = [] if _lists_one_folder(arguments) else named
+    if is_search and not _starts_with_a_path(arguments[1:]):
+        containers = [cwd, *named]
+    advice = "Name a more specific path."
+    if is_search:
+        advice = (
+            f"Name the folder right after {Path(arguments[0]).stem}, or use find_files, which "
+            "leaves blocked directories out."
+        )
     text = _fold(expanded)
     for folder in folders:
-        if (
+        is_contained = any(is_inside(folder, path) for path in containers)
+        is_used = (
             _names_folder(text, folder)
             or _wildcard_matches(words, cwd, folder)
-            or any(is_inside(path, folder) for path in (cwd, *named))
-        ):
-            return f"The command uses the blocked directory '{folder}'. {_NO_OVERRIDE}"
-        if any(is_inside(folder, path) for path in containers):
+            or any(is_inside(path, folder) for path in (cwd, *named, *joined))
+        )
+        if is_used and not (is_search and is_contained):
+            return f"The command uses the blocked directory '{folder}'. {NO_OVERRIDE}"
+        if is_contained:
             return (
                 f"The command uses a directory that contains the blocked directory '{folder}'. "
-                f"Name a more specific path. {_NO_OVERRIDE}"
+                f"{advice} {NO_OVERRIDE}"
             )
     return None
