@@ -1,4 +1,4 @@
-"""BB-386: which commands and generated tools the "Ask before…" switches cover."""
+"""BB-1438: which commands and generated tools the "Ask before…" switches cover."""
 
 from __future__ import annotations
 
