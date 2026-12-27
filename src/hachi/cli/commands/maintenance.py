@@ -12,7 +12,7 @@ from hachi.core.storage import MaintenancePolicy, run_storage_maintenance
 console = Console()
 
 
-def maintain(
+def maintain(  # noqa: PLR0913 - Typer exposes CLI flags as flat parameters
     sessions_days: int = typer.Option(
         90,
         "--sessions-days",
@@ -25,11 +25,17 @@ def maintain(
         min=0,
         help="Delete terminal runs older than this many days (0 disables).",
     ),
+    dead_letter_days: int = typer.Option(
+        14,
+        "--dead-letter-days",
+        min=0,
+        help="Delete dead-letter jobs older than this many days (0 disables).",
+    ),
     files_days: int = typer.Option(
         90,
         "--files-days",
         min=0,
-        help="Delete uploaded files and orphan blobs older than this many days (0 disables).",
+        help="Delete uploaded files and aged orphan blobs older than this many days (0 disables).",
     ),
     no_vacuum: bool = typer.Option(
         False,
@@ -57,6 +63,7 @@ def maintain(
     policy = MaintenancePolicy(
         sessions_retention_days=sessions_days,
         runs_retention_days=runs_days,
+        dead_letter_retention_days=dead_letter_days,
         files_retention_days=files_days,
         checkpoint_wal=True,
         vacuum=not no_vacuum,

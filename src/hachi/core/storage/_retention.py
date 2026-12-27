@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +26,7 @@ class MaintenancePolicy:
     runs_retention_days: int = 30
     dead_letter_retention_days: int = 14
     files_retention_days: int = 90
+    orphan_blob_grace_seconds: float = 300.0
     checkpoint_wal: bool = True
     vacuum: bool = True
 
@@ -142,18 +144,25 @@ def _safe_unlink_blob(blobs_dir: Path, relative_name: str) -> bool:
     return True
 
 
-def _prune_files_db(files_db: Path, *, older_than_days: int) -> tuple[int, set[str], list[str]]:
-    """Delete expired rows from *files_db* and return (pruned_count, kept_refs, expired_refs)."""
+def _prune_files_db(
+    files_db: Path, *, older_than_days: int
+) -> tuple[int, set[str] | None, list[str]]:
+    """Delete expired rows from *files_db* and return (pruned_count, kept_refs, expired_refs).
+
+    Returns ``kept_refs = None`` when *files_db* is missing, unreadable, or lacks
+    the ``files`` table so callers never treat live blobs as orphans.
+    """
     if not files_db.exists():
-        return 0, set(), []
+        return 0, None, []
     files_pruned = 0
     kept_refs: set[str] = set()
     expired_refs: list[str] = []
-    conn = sqlite3.connect(str(files_db), timeout=10)
+    conn: sqlite3.Connection | None = None
     try:
+        conn = sqlite3.connect(str(files_db), timeout=10)
         conn.execute("PRAGMA busy_timeout=5000")
         if not _table_exists(conn, "files"):
-            return 0, set(), []
+            return 0, None, []
         if older_than_days > 0:
             files_pruned, expired_refs = _delete_expired_file_rows(conn, older_than_days)
         for file_id, extracted_ref in conn.execute(
@@ -162,8 +171,12 @@ def _prune_files_db(files_db: Path, *, older_than_days: int) -> tuple[int, set[s
             kept_refs.add(str(file_id))
             if extracted_ref:
                 kept_refs.add(str(extracted_ref))
+    except sqlite3.Error as exc:
+        logger.warning("Skipping file retention sweep; cannot read %s: %s", files_db, exc)
+        return 0, None, []
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return files_pruned, kept_refs, expired_refs
 
 
@@ -194,13 +207,28 @@ def _delete_expired_file_rows(
     return int(cursor.rowcount or 0), expired_refs
 
 
+def _is_within_orphan_grace(entry: Path, cutoff_epoch: float | None) -> bool:
+    """Return True when *entry* is too recent (or unreadable) to treat as an orphan."""
+    if cutoff_epoch is None:
+        return False
+    try:
+        return entry.stat().st_mtime >= cutoff_epoch
+    except OSError:
+        return True
+
+
 def prune_files_and_orphan_blobs(
     files_db: Path,
     blobs_dir: Path,
     *,
     older_than_days: int,
+    orphan_grace_seconds: float = 300.0,
 ) -> tuple[int, int]:
-    """Prune expired file rows and delete their blobs plus unreferenced orphan blobs.
+    """Prune expired file rows and delete their blobs plus aged unreferenced orphan blobs.
+
+    Never sweeps orphan blobs when *files_db* is missing, unreadable, or lacks
+    the ``files`` table, and skips blobs newer than *orphan_grace_seconds* so
+    in-progress uploads are never deleted before their metadata row is committed.
 
     Returns:
         ``(files_pruned, orphan_blobs_removed)``.
@@ -208,18 +236,21 @@ def prune_files_and_orphan_blobs(
     files_pruned, kept_refs, expired_refs = _prune_files_db(
         files_db, older_than_days=older_than_days
     )
-    if not blobs_dir.exists() or not blobs_dir.is_dir():
+    if kept_refs is None or not blobs_dir.exists() or not blobs_dir.is_dir():
         return files_pruned, 0
 
     for ref in expired_refs:
         if ref not in kept_refs:
             _safe_unlink_blob(blobs_dir, ref)
 
+    cutoff_epoch = time.time() - orphan_grace_seconds if orphan_grace_seconds > 0 else None
     orphans_removed = 0
     for entry in blobs_dir.iterdir():
         if entry.name.startswith(".") or not entry.is_file():
             continue
-        if entry.name not in kept_refs and _safe_unlink_blob(blobs_dir, entry.name):
+        if entry.name in kept_refs or _is_within_orphan_grace(entry, cutoff_epoch):
+            continue
+        if _safe_unlink_blob(blobs_dir, entry.name):
             orphans_removed += 1
 
     return files_pruned, orphans_removed
@@ -270,6 +301,7 @@ def run_storage_maintenance(
         paths.files_db,
         paths.blobs_dir,
         older_than_days=cfg.files_retention_days,
+        orphan_grace_seconds=cfg.orphan_blob_grace_seconds,
     )
 
     compacted: list[str] = []

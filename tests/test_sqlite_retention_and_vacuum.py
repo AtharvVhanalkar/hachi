@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -195,19 +197,64 @@ def test_prune_files_and_orphan_blobs_cleans_expired_rows_and_unreferenced_blobs
     (blobs_dir / "old-file").write_bytes(b"hello")
     (blobs_dir / "old-file.extracted.txt").write_bytes(b"hello")
     (blobs_dir / "fresh-file").write_bytes(b"world")
-    (blobs_dir / "orphan-blob").write_bytes(b"stray")
+    aged_orphan = blobs_dir / "orphan-blob"
+    aged_orphan.write_bytes(b"stray")
+    old_mtime = time.time() - 600.0
+    os.utime(aged_orphan, (old_mtime, old_mtime))
+
+    in_progress_blob = blobs_dir / "uploading-now"
+    in_progress_blob.write_bytes(b"inflight")
 
     files_pruned, orphans_removed = prune_files_and_orphan_blobs(
-        files_db, blobs_dir, older_than_days=90
+        files_db, blobs_dir, older_than_days=90, orphan_grace_seconds=300.0
     )
     assert files_pruned == 1
     assert orphans_removed == 1
     assert not (blobs_dir / "old-file").exists()
     assert not (blobs_dir / "old-file.extracted.txt").exists()
-    assert not (blobs_dir / "orphan-blob").exists()
+    assert not aged_orphan.exists()
+    assert in_progress_blob.exists()
     assert (blobs_dir / "fresh-file").exists()
     assert meta_store.get("old-file") is None
     assert meta_store.get("fresh-file") is not None
+
+
+def test_orphan_blob_sweep_skips_when_files_db_missing_empty_or_corrupt(tmp_path: Path) -> None:
+    """Never delete blobs when files.db is missing, has no files table, or cannot be read."""
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    blob = blobs_dir / "keep-me"
+    blob.write_bytes(b"important")
+    old_mtime = time.time() - 3600.0
+    os.utime(blob, (old_mtime, old_mtime))
+
+    # Case 1: files.db does not exist.
+    missing_db = tmp_path / "missing.db"
+    assert prune_files_and_orphan_blobs(
+        missing_db, blobs_dir, older_than_days=90, orphan_grace_seconds=0.0
+    ) == (0, 0)
+    assert blob.exists()
+
+    # Case 2: files.db exists but has no `files` table.
+    empty_db = tmp_path / "empty.db"
+    conn = sqlite3.connect(str(empty_db))
+    try:
+        conn.execute("CREATE TABLE other (id TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+    assert prune_files_and_orphan_blobs(
+        empty_db, blobs_dir, older_than_days=90, orphan_grace_seconds=0.0
+    ) == (0, 0)
+    assert blob.exists()
+
+    # Case 3: files.db is corrupt / unreadable.
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not a valid sqlite database header")
+    assert prune_files_and_orphan_blobs(
+        corrupt_db, blobs_dir, older_than_days=90, orphan_grace_seconds=0.0
+    ) == (0, 0)
+    assert blob.exists()
 
 
 def test_checkpoint_and_compact_sqlite_reclaims_wal_and_deleted_space(tmp_path: Path) -> None:
@@ -267,3 +314,42 @@ def test_maintain_cli_runs_storage_maintenance_with_yes(tmp_path: Path) -> None:
         res = cli.invoke(app, ["maintain", "--yes"])
     assert res.exit_code == 0, res.output
     assert "sessions.db" in res.output
+
+
+def test_maintain_cli_supports_dead_letter_days_option(tmp_path: Path) -> None:
+    """`hachi maintain --dead-letter-days` controls dead-letter job retention."""
+    paths = _make_paths(tmp_path)
+    q = SQLiteJobQueue(db_path=paths.state_dir / "jobs.db", recover=False)
+    try:
+        q.enqueue(
+            Job(job_id="dl-aged", name="aged", handler_name="h", status=JobStatus.DEAD_LETTER)
+        )
+        with q._conn() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'dead_letter', completed_at = ?, created_at = ? "
+                "WHERE job_id = 'dl-aged'",
+                (_iso_days_ago(10), _iso_days_ago(10)),
+            )
+    finally:
+        q.shutdown()
+
+    cli = CliRunner()
+    # --dead-letter-days 0 disables dead-letter pruning.
+    with patch("hachi.cli.commands.maintenance.get_hachi_paths", return_value=paths):
+        res_keep = cli.invoke(app, ["maintain", "--dead-letter-days", "0", "--yes"])
+    assert res_keep.exit_code == 0, res_keep.output
+    q_check = SQLiteJobQueue(db_path=paths.state_dir / "jobs.db", recover=False)
+    try:
+        assert q_check.get_job("dl-aged") is not None
+    finally:
+        q_check.shutdown()
+
+    # --dead-letter-days 7 prunes the 10-day-old dead-letter job.
+    with patch("hachi.cli.commands.maintenance.get_hachi_paths", return_value=paths):
+        res_prune = cli.invoke(app, ["maintain", "--dead-letter-days", "7", "--yes"])
+    assert res_prune.exit_code == 0, res_prune.output
+    q_check2 = SQLiteJobQueue(db_path=paths.state_dir / "jobs.db", recover=False)
+    try:
+        assert q_check2.get_job("dl-aged") is None
+    finally:
+        q_check2.shutdown()
