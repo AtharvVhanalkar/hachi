@@ -149,7 +149,7 @@ class ModelRouter:
         self._max_tokens = max_tokens
         # Per-turn sticky cache: (Capability, constraints_key) → ResolvedModel
         self._sticky: dict[tuple[Capability, str], ResolvedModel] = {}
-        # Persistent client pool across turns with credential-aware eviction (BB-1437, BB-634).
+        # Persistent client pool across turns with credential-aware eviction (BB-1458, BB-634).
         self._client_pool = RouterClientPool()
         # Health recorders keyed by provider name.
         self._recorders: dict[str, HealthRecorder] = {}
@@ -166,6 +166,7 @@ class ModelRouter:
 
     def close(self) -> None:
         """Close and clear every pooled HTTP client held by this router."""
+        self._sticky.clear()
         self._client_pool.clear()
 
     def apply_snapshot(self, snap: RoutingSnapshot) -> None:
@@ -246,7 +247,12 @@ class ModelRouter:
 
         raw_client = self._build_client(desc)
         recorder = self._get_recorder(desc.provider)
-        return ResilientClient(inner=raw_client, policy=self._resilience, recorder=recorder)
+        return ResilientClient(
+            inner=raw_client,
+            policy=self._resilience,
+            recorder=recorder,
+            on_close=self._client_pool.remove,
+        )
 
     # ------------------------------------------------------------------
     # Internal
@@ -311,6 +317,7 @@ class ModelRouter:
             policy=self._resilience,
             recorder=self._get_recorder(primary_desc.provider),
             fallbacks=[(client, self._get_recorder(desc.provider)) for desc, client in built[1:]],
+            on_close=self._client_pool.remove,
         )
 
         logger.debug(

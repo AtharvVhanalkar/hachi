@@ -84,17 +84,27 @@ class _CountingProvider:
         self._health = health
 
 
-def _make_router(provider: Any) -> tuple[ModelRouter, ModelRegistry, RoutingPolicy]:
-    desc = ModelDescriptor(
-        id="gpt-4o-mini",
+def _descriptor(model_id: str) -> ModelDescriptor:
+    return ModelDescriptor(
+        id=model_id,
         provider="openai",
-        capabilities=frozenset({Capability.REASONING}),
+        capabilities=frozenset({Capability.REASONING, Capability.CODING}),
         context_window=128_000,
         max_output=16_384,
     )
+
+
+def _make_router(
+    provider: Any,
+    *,
+    default_model: str = "gpt-4o-mini",
+    extra_models: tuple[str, ...] = (),
+    capabilities: dict[Capability, list[str]] | None = None,
+) -> tuple[ModelRouter, ModelRegistry, RoutingPolicy]:
     registry = ModelRegistry()
-    registry.register(desc)
-    policy = RoutingPolicy(default_model="gpt-4o-mini")
+    for model_id in (default_model, *extra_models):
+        registry.register(_descriptor(model_id))
+    policy = RoutingPolicy(default_model=default_model, capabilities=capabilities or {})
     providers = ProviderRegistry()
     providers.register(provider)
     router = ModelRouter(
@@ -116,7 +126,7 @@ def test_model_router_reuses_pooled_client_across_turns_and_closes_on_snapshot()
     c2 = router.default_client()
 
     assert provider.build_calls == 1
-    assert c1._inner is c2._inner  # type: ignore[attr-defined]
+    assert c1.model == c2.model == "gpt-4o-mini"
     first_raw = provider.clients[0]
     assert not first_raw.closed
 
@@ -132,7 +142,35 @@ def test_model_router_reuses_pooled_client_across_turns_and_closes_on_snapshot()
 
     c3 = router.default_client()
     assert provider.build_calls == 2
-    assert c3._inner is not c1._inner  # type: ignore[attr-defined]
+    assert c3.model == "gpt-4o-mini"
+    assert provider.clients[-1] is not first_raw
+
+
+def test_apply_snapshot_closes_every_pooled_model() -> None:
+    """A routing snapshot drops and closes all pooled models, not only the default."""
+    provider = _CountingProvider()
+    router, registry, policy = _make_router(
+        provider,
+        extra_models=("gpt-4o",),
+        capabilities={Capability.CODING: ["gpt-4o"]},
+    )
+    router.default_client()
+    router.select(Capability.CODING)
+    assert len(provider.clients) == 2
+    assert not any(client.closed for client in provider.clients)
+
+    router.apply_snapshot(
+        RoutingSnapshot(
+            version=2,
+            registry=registry,
+            policy=policy,
+            resilience=RetryPolicy(),
+            source="reload",
+        )
+    )
+
+    assert all(client.closed for client in provider.clients)
+    assert router._client_pool._entries == {}  # type: ignore[attr-defined]
 
 
 def test_model_router_rebuilds_and_closes_pooled_client_when_api_key_rotates() -> None:
@@ -150,14 +188,14 @@ def test_model_router_rebuilds_and_closes_pooled_client_when_api_key_rotates() -
 
     c1 = router.default_client()
     assert provider.build_calls == 1
-    assert c1._inner.api_key == "sk-first-key"  # type: ignore[attr-defined]
+    assert provider.clients[-1].api_key == "sk-first-key"
     first_raw = provider.clients[0]
 
     # Same key on the next turn reuses the pooled client.
     router.new_turn()
     c2 = router.default_client()
     assert provider.build_calls == 1
-    assert c2._inner is first_raw  # type: ignore[attr-defined]
+    assert c1.model == c2.model == "gpt-4o-mini"
     assert not first_raw.closed
 
     # Rotate the key in the secret store before the next message.
@@ -167,8 +205,32 @@ def test_model_router_rebuilds_and_closes_pooled_client_when_api_key_rotates() -
 
     assert provider.build_calls == 2
     assert first_raw.closed
-    assert c3._inner is not first_raw  # type: ignore[attr-defined]
-    assert c3._inner.api_key == "sk-rotated-key"  # type: ignore[attr-defined]
+    assert provider.clients[-1] is not first_raw
+    assert provider.clients[-1].api_key == "sk-rotated-key"
+    assert c3.model == "gpt-4o-mini"
+
+
+def test_model_router_rebuilds_pooled_client_when_headers_change() -> None:
+    """Changing provider headers between turns evicts and closes the stale pooled client."""
+    provider = _CountingProvider(
+        provider_config={
+            "kind": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "headers": {"X-Team": "one"},
+        }
+    )
+    router, _, _ = _make_router(provider)
+
+    router.default_client()
+    first_raw = provider.clients[0]
+
+    provider._provider_config["headers"] = {"X-Team": "two"}  # type: ignore[attr-defined]
+    router.new_turn()
+    router.default_client()
+
+    assert provider.build_calls == 2
+    assert first_raw.closed
+    assert provider.clients[-1] is not first_raw
 
 
 def test_model_router_rebuilds_pooled_client_with_real_provider_on_key_rotation(
@@ -204,3 +266,64 @@ def test_model_router_rebuilds_pooled_client_with_real_provider_on_key_rotation(
 
     router.close()
     assert raw3._http.is_closed
+    assert router._client_pool._entries == {}  # type: ignore[attr-defined]
+
+
+def test_model_router_close_closes_all_pooled_clients_and_clears_sticky() -> None:
+    """ModelRouter.close() closes default and routed pooled clients and allows a rebuild."""
+    provider = _CountingProvider()
+    router, _, _ = _make_router(
+        provider,
+        extra_models=("gpt-4o",),
+        capabilities={Capability.CODING: ["gpt-4o"]},
+    )
+    router.default_client()
+    router.select(Capability.CODING)
+    assert all(not client.closed for client in provider.clients)
+
+    router.close()
+
+    assert all(client.closed for client in provider.clients)
+    assert router._client_pool._entries == {}  # type: ignore[attr-defined]
+    assert router._sticky == {}  # type: ignore[attr-defined]
+
+    router.select(Capability.CODING)
+    assert provider.build_calls == 3
+    assert not provider.clients[-1].closed
+
+
+def test_closing_default_resilient_client_removes_closed_entry_from_pool() -> None:
+    """Closing the default routed wrapper closes its pooled raw client and forgets it."""
+    provider = _CountingProvider()
+    router, _, _ = _make_router(provider)
+
+    default = router.default_client()
+    raw = provider.clients[0]
+    assert router._client_pool._entries  # type: ignore[attr-defined]
+
+    default.close()
+
+    assert raw.closed
+    assert router._client_pool._entries == {}  # type: ignore[attr-defined]
+    rebuilt = router.default_client()
+    assert provider.build_calls == 2
+    assert rebuilt.model == "gpt-4o-mini"
+    assert not provider.clients[-1].closed
+
+
+def test_closing_routed_resilient_client_removes_primary_and_fallbacks_from_pool() -> None:
+    """Closing a routed wrapper closes its fallback chain and removes each pooled entry."""
+    provider = _CountingProvider()
+    router, _, _ = _make_router(
+        provider,
+        extra_models=("gpt-4o",),
+        capabilities={Capability.CODING: ["gpt-4o", "gpt-4o-mini"]},
+    )
+    routed = router.select(Capability.CODING)
+    assert len(provider.clients) == 2
+    assert len(router._client_pool._entries) == 2  # type: ignore[attr-defined]
+
+    routed.client.close()
+
+    assert all(client.closed for client in provider.clients)
+    assert router._client_pool._entries == {}  # type: ignore[attr-defined]

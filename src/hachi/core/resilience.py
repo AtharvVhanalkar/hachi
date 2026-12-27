@@ -41,6 +41,7 @@ from hachi.core.llm import (
     require_pictures,
     worth_waiting_for,
 )
+from hachi.core.llm._client import close_llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +372,7 @@ class ResilientClient(BaseLLMClient):
         policy: Retry/breaker configuration.
         recorder: Health recorder for the primary provider.
         fallbacks: Optional ordered list of ``(client, recorder)`` fallback pairs.
+        on_close: Optional callback called with each client after it closes.
     """
 
     def __init__(
@@ -379,11 +381,13 @@ class ResilientClient(BaseLLMClient):
         policy: RetryPolicy,
         recorder: HealthRecorder,
         fallbacks: list[tuple[BaseLLMClient, HealthRecorder]] | None = None,
+        on_close: Callable[[BaseLLMClient], None] | None = None,
     ) -> None:
         self._inner = inner
         self._policy = policy
         self._recorder = recorder
         self._fallbacks: list[tuple[BaseLLMClient, HealthRecorder]] = fallbacks or []
+        self._on_close = on_close
         for client in (inner, *(fallback for fallback, _recorder in self._fallbacks)):
             limit_first_answer(client, policy.timeout_s)
         # Expose `model` attribute from inner for cost tracking / introspection.
@@ -497,9 +501,7 @@ class ResilientClient(BaseLLMClient):
                 raise
         return (yield from self._stream(request, others_look=False))
 
-    def _stream_past_breaker(
-        self, request: ModelRequest
-    ) -> Generator[str, None, LLMResponse]:
+    def _stream_past_breaker(self, request: ModelRequest) -> Generator[str, None, LLMResponse]:
         """Stream one answer while the breaker keeps the primary from being asked first."""
         limit = self._recorder.limit
         error = limit or RuntimeError(
@@ -518,9 +520,7 @@ class ResilientClient(BaseLLMClient):
                 error = exc
         if limit is None:
             raise error
-        return (
-            yield from self._stream(request, others_look=False, others_error=error)
-        )
+        return (yield from self._stream(request, others_look=False, others_error=error))
 
     def _stream(
         self,
@@ -596,9 +596,9 @@ class ResilientClient(BaseLLMClient):
     def close(self) -> None:
         """Close the connections of each client in the chain that holds any."""
         for client in (self._inner, *(client for client, _recorder in self._fallbacks)):
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+            close_llm_client(client)
+            if self._on_close is not None:
+                self._on_close(client)
 
     def list_models(self) -> list[str]:
         """Delegate to the inner client (no retry needed for model listing)."""
