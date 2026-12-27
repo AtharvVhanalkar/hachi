@@ -50,6 +50,6 @@ def build_spend_router(
     )
     async def get_spend_daily() -> Any:
         """Return today's accumulated spend from the daily ledger plus the caps in force."""
-        return control_plane.spend_daily()
+        return await anyio.to_thread.run_sync(control_plane.spend_daily)
 
     return spend_router

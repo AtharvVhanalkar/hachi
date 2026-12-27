@@ -104,5 +104,5 @@ def test_a_required_argument_that_is_null_is_named() -> None:
 
     registry.register(schema, _note)
 
-    with pytest.raises(TypeError, match="'text'"):
+    with pytest.raises(ValueError, match="missing required argument.*text"):
         _call(registry, "note", {"text": None})

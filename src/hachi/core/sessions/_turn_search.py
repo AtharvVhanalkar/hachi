@@ -58,7 +58,7 @@ _SCHEMA = (
     "CREATE TRIGGER turn_added AFTER INSERT ON messages"
     " WHEN new.role IN ('user', 'assistant') BEGIN"
     " INSERT INTO turn_text(rowid, content) VALUES (new.id, new.content);"
-    # Until ``record_origin`` runs, nobody knows who sent the message (BB-381).
+    # Until ``record_origin`` runs, nobody knows who sent the message (BB-1425).
     " INSERT INTO turn_origin SELECT id, session_id, 0, new.role = 'user', tools"
     " FROM logged_origin WHERE id = new.id; END",
     "CREATE TRIGGER turn_removed AFTER DELETE ON messages"

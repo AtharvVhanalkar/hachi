@@ -65,7 +65,7 @@ describe('loadConfig: safety tier resilience (BB-15)', () => {
     // /config never succeeded → safe default is acceptable here.
     expect(useStore.getState().safety).toBe('standard');
     expect(useStore.getState().configLoaded).toBe(true);
-    // The level isn't known, so it mustn't look like the one in force (BB-369).
+    // The level isn't known, so it mustn't look like the one in force (BB-1427).
     expect(useStore.getState().safetyNotice).toMatch(/is unknown/);
   });
 
@@ -97,7 +97,7 @@ describe('loadConfig: safety tier resilience (BB-15)', () => {
   });
 });
 
-describe('the safety level in force (BB-369)', () => {
+describe('the safety level in force (BB-1427)', () => {
   const NOTICE = 'settings.toml says guided and device-permissions.og says sandbox.';
 
   function answerWith(permissions: Record<string, unknown>) {

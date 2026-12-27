@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Protocol
 
 from hachi.core.security import AskBefore, InteractivePermissionGate, PermissionResult, SwitchGate
-from hachi.tools._terminal_path_guard import check_terminal_paths, names_another_repository
+from hachi.tools._terminal_path_guard import (
+    check_shell_script,
+    check_terminal_paths,
+    names_another_repository,
+)
 from hachi.tools._terminal_workspace_guard import (
     WorkspaceGate,
     check_workspace,
@@ -198,8 +202,9 @@ def shell_script_denial(gate: TerminalGate, shell: str, script: str, cwd: str) -
     if isinstance(gate, InteractivePermissionGate) and not isinstance(gate, SwitchGate):
         concerns = [] if switch.allowed else [switch.reason]
         denied = _command_denial(gate, gate.check_command(text, cwd, concerns))
+        denied = denied or check_shell_script(gate, script, cwd)
     else:
-        denied = _command_denial(gate, gate.check_command(shell)) or _ask_about(
-            switch, gate, text, cwd
-        )
+        denied = _command_denial(gate, gate.check_command(shell))
+        denied = denied or check_shell_script(gate, script, cwd)
+        denied = denied or _ask_about(switch, gate, text, cwd)
     return denied or _changed_since(switch, gate, script, cwd)
