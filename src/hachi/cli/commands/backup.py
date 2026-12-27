@@ -25,7 +25,7 @@ _INCOMPLETE_BACKUP = ".incomplete"
 
 
 def _hot_backup_sqlite(source: Path, dest: Path) -> None:
-    """Create a consistent SQLite snapshot using the online backup API (BB-1434)."""
+    """Create a consistent SQLite snapshot using the online backup API (BB-1455)."""
     src_conn = sqlite3.connect(str(source), timeout=10)
     try:
         dest_conn = sqlite3.connect(str(dest), timeout=10)
@@ -352,11 +352,16 @@ def restore(
         help="Skip the confirmation prompt (required for non-interactive / CI use).",
     ),
 ) -> None:
-    """Restore session history and long-term memory from a backup directory.
+    """Restore sessions, memory, config, and durable stores from a backup directory.
+
+    Restores ``sessions.db``, the memory files and memory records, non-secret
+    config files, ``runs.db``, ``jobs.db``, ``files.db``, ``blobs/``,
+    ``schedules.json``, ``skills/``, and ``brain.og``.
 
     WARNING: This operation overwrites live data.  The current sessions database,
-    memory files, and memory records will be replaced with the contents of the
-    backup.  Any data created after the backup was taken will be lost.
+    memory files, memory records, and durable stores will be replaced with the
+    contents of the backup.  Any data created after the backup was taken will be
+    lost.
 
     Requires ``--yes`` or interactive confirmation to proceed.
 

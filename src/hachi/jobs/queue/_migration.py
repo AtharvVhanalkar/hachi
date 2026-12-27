@@ -1,4 +1,4 @@
-"""One-time WAL-checkpointed migration from legacy ``jobs.db`` locations (BB-1434)."""
+"""One-time WAL-checkpointed migration from legacy ``jobs.db`` locations (BB-1455)."""
 
 from __future__ import annotations
 

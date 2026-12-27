@@ -4290,13 +4290,6 @@ for (const logo of logos) {
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
 
-### BB-1434: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
-
-- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Root cause: `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
-- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
-- Locked by: `tests/test_channels_reliability_and_sqlite_backup.py`.
 ### BB-1428: Two Hachi processes that started together could fail on a new installation
 
 - Symptom: When `hachi serve` and `hachi run` started at the same moment for the first time, one of them could stop with `database is locked`, `table mem_fts already exists`, or `duplicate column name`.
@@ -11464,6 +11457,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: It reads pages of 100 until it has `limit` issues, up to 1,000 entries, and says so when it stops there.
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
+
+### BB-1455: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
+
+- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Root cause: `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
+- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
+- Locked by: `tests/test_backup_and_jobs_db_migration.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

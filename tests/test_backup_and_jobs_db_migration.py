@@ -1,4 +1,4 @@
-"""Regression tests for full SQLite/asset backup-restore and unified jobs.db path (BB-372)."""
+"""Regression tests for full SQLite/asset backup-restore and unified jobs.db path (BB-1455)."""
 
 from __future__ import annotations
 
