@@ -61,7 +61,7 @@ def search(store: SessionStore) -> Callable[..., str]:
 
 
 def test_words_match_wherever_they_are_in_a_message(say: Say, search: Callable[..., str]) -> None:
-    """BB-395: the whole query had to be in a message word for word."""
+    """BB-1443: the whole query had to be in a message word for word."""
     say("2026-10-28", "My sister Meera is a cardiologist, and her husband can't eat shellfish.")
 
     found = search(query="Meera's husband shellfish")
@@ -71,7 +71,7 @@ def test_words_match_wherever_they_are_in_a_message(say: Say, search: Callable[.
 
 
 def test_a_period_lists_what_was_said_in_it(say: Say, search: Callable[..., str]) -> None:
-    """BB-395: "what did we talk about at the end of October?" searched for "October"."""
+    """BB-1443: "what did we talk about at the end of October?" searched for "October"."""
     say("2026-10-21", "I lead a project called Kestrel.")
     say("2026-10-28", "Suggest two dinners without shellfish.")
     say("2026-10-31", "Which candy keeps longest?")
@@ -89,7 +89,7 @@ def test_a_period_lists_what_was_said_in_it(say: Say, search: Callable[..., str]
 def test_a_long_period_shows_as_many_messages_as_were_asked_for(
     say: Say, search: Callable[..., str], limit: int, shown: int
 ) -> None:
-    """BB-400: 5 of 7 messages were asked for, and 4 were shown."""
+    """BB-1444: 5 of 7 messages were asked for, and 4 were shown."""
     for day in range(1, 8):
         say(f"2026-10-0{day}", f"Message number {day}.")
 

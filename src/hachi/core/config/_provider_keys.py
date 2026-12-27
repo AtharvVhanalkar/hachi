@@ -1,7 +1,7 @@
 """Which address a provider's key belongs to.
 
 Chat, setup, ``hachi doctor``, and the web chat's connection test ask here, so a key goes only
-to the vendor that issued it or to the address that the settings name it for (BB-334, BB-383).
+to the vendor that issued it or to the address that the settings name it for (BB-334, BB-1434).
 """
 
 from __future__ import annotations

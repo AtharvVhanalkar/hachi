@@ -1,4 +1,4 @@
-"""Speech sends audio and text only to a provider that the user chose (BB-382).
+"""Speech sends audio and text only to a provider that the user chose (BB-1433).
 
 The network is replaced: every request is answered here, and its address and key are kept.
 """
@@ -162,7 +162,7 @@ def test_a_key_in_the_environment_does_not_choose_a_speech_provider(
     settings: str,
     environment: dict[str, str],
 ) -> None:
-    """BB-382: text and voice notes went to OpenAI, though the user had chosen Ollama."""
+    """BB-1433: text and voice notes went to OpenAI, though the user had chosen Ollama."""
     _save(OLLAMA_CHAT + settings)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
@@ -254,7 +254,7 @@ def test_speech_goes_to_the_provider_that_the_user_chose(
 def test_the_chat_key_stays_with_the_chat_provider(
     network: Network, tmp_path: Path, voice: str
 ) -> None:
-    """BB-382: the key of one company went to the speech server of another."""
+    """BB-1433: the key of one company went to the speech server of another."""
     _save(OPENAI_CHAT + voice)
 
     assert _try_each(SPEAK, tmp_path, network)[0] == {name: [] for name in SPEAK}
@@ -289,7 +289,7 @@ def test_a_direction_without_a_server_says_what_to_set(network: Network, tmp_pat
 def test_the_speech_key_stays_with_the_saved_provider(
     network: Network, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BB-382: a test of ElevenLabs in the web settings sent it the key for OpenAI."""
+    """BB-1433: a test of ElevenLabs in the web settings sent it the key for OpenAI."""
     _save(OLLAMA_CHAT)
     monkeypatch.delenv("ELEVENLABS_API_KEY")
     monkeypatch.setenv("HACHI_TTS_API_KEY", "speech-key")

@@ -70,7 +70,7 @@ def build_job_context(
 
     # --- LLM client ---
     # Reconstructed from app config so fact-extraction survives a restart.
-    # Goes to the provider that the conversation used, in any process (BB-350).
+    # Goes to the provider that the conversation used, in any process (BB-1420).
     if _llm_client_factory is not None:
         try:
             ctx.llm_client = _llm_client_factory()
@@ -215,7 +215,7 @@ def retry_extract_fact(**payload: Any) -> str:
     """Run :func:`handle_extract_fact`, and raise if it failed, so the worker tries again.
 
     Raises:
-        FactExtractionError: If the model call or the write failed (BB-399).
+        FactExtractionError: If the model call or the write failed (BB-1447).
     """
     result = handle_extract_fact(**payload)
     if result.startswith("error:"):
@@ -258,8 +258,11 @@ def handle_generate_title(
 
         # Durable context: no LLM client available; use deterministic fallback.
         title = fallback_title(user_message)
+        store = SessionStore()
+        existing = store.get_session(session_id) if hasattr(store, "get_session") else None
+        if existing and existing.get("title"):
+            return str(existing["title"])
         if title:
-            store = SessionStore()
             store.set_session_title(session_id, title)
             logger.debug("handle_generate_title: set title %r for session %r", title, session_id)
         return title or "no title generated"

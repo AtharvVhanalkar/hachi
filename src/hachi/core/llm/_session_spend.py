@@ -21,7 +21,7 @@ def record_session_spend(
     """Save the session's totals, and add what is new to today's ledger.
 
     A session calls this after each turn and after its title, which can finish at the same
-    time. The ledger gets each dollar once (BB-368).
+    time. The ledger gets each dollar once (BB-1423).
 
     Args:
         tracker: The session's cost tracker.
@@ -43,7 +43,7 @@ def record_session_spend(
 
 
 def record_late_spend(tracker: CostTracker) -> None:
-    """Save what a sub-agent spent after its session stopped waiting for it (BB-385).
+    """Save what a sub-agent spent after its session stopped waiting for it (BB-1436).
 
     The session's turn can be over by then, and the session can have closed its database,
     so this opens the database again. A session that hasn't finished a turn yet saves the
@@ -67,7 +67,7 @@ def record_late_spend(tracker: CostTracker) -> None:
 def record_last_spend(
     tracker: CostTracker | None, store: SessionStore | None, session_id: str | None
 ) -> None:
-    """Save what a tool spent after the last turn, when its session ends (BB-385).
+    """Save what a tool spent after the last turn, when its session ends (BB-1436).
 
     Without new spend nothing is written, because an agent that was replaced still has the
     totals from before the session's later turns.
