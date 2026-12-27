@@ -12,7 +12,8 @@ from unittest.mock import patch
 from typer.testing import CliRunner
 
 from hachi.cli.main import app
-from hachi.core.config import HachiPaths
+from hachi.core.config import HachiPaths, get_hachi_paths
+from hachi.core.runtime.forgetting import open_stores
 from hachi.core.runtime.state import RunState, RunStatus
 from hachi.core.runtime.store import RunStateStore
 from hachi.core.sessions import SessionStore
@@ -49,10 +50,12 @@ def _make_paths(tmp_path: Path) -> HachiPaths:
     return paths
 
 
-def test_prune_old_sessions_removes_expired_sessions_and_messages(tmp_path: Path) -> None:
+def test_prune_old_sessions_removes_expired_sessions_and_messages(
+    isolated_hachi_home: Path,
+) -> None:
     """prune_old_sessions removes old sessions and their messages while keeping recent ones."""
-    db_path = tmp_path / "sessions.db"
-    store = SessionStore(db_path=str(db_path))
+    paths = get_hachi_paths()
+    store = SessionStore(db_path=str(paths.sessions_db))
     try:
         old_id = store.start_session(model="m")
         store.log_message(old_id, "user", "old prompt")
@@ -67,10 +70,11 @@ def test_prune_old_sessions_removes_expired_sessions_and_messages(tmp_path: Path
     finally:
         store.shutdown()
 
-    removed = prune_old_sessions(db_path, older_than_days=90)
+    with open_stores(paths=paths) as stores:
+        removed = prune_old_sessions(stores, older_than_days=90)
     assert removed == 1
 
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(paths.sessions_db))
     try:
         session_ids = {r[0] for r in conn.execute("SELECT id FROM sessions").fetchall()}
         msg_sids = {r[0] for r in conn.execute("SELECT session_id FROM messages").fetchall()}
@@ -78,6 +82,58 @@ def test_prune_old_sessions_removes_expired_sessions_and_messages(tmp_path: Path
         conn.close()
     assert session_ids == {recent_id}
     assert msg_sids == {recent_id}
+
+
+def test_prune_old_sessions_removes_waiting_run_with_its_expired_session(
+    isolated_hachi_home: Path,
+) -> None:
+    """Deleting an expired session also removes its paused/waiting run."""
+    paths = get_hachi_paths()
+    store = SessionStore(db_path=str(paths.sessions_db))
+    try:
+        expired_id = store.start_session(model="m")
+        recent_id = store.start_session(model="m")
+        store.flush_sync()
+        with store._lock, store._conn:
+            store._conn.execute(
+                "UPDATE sessions SET started_at = ? WHERE id = ?",
+                (_iso_days_ago(120), expired_id),
+            )
+    finally:
+        store.shutdown()
+
+    runs = RunStateStore()
+    try:
+        old_ts = _iso_days_ago(120)
+        runs.upsert(
+            RunState(
+                run_id="run-waiting",
+                session_id=expired_id,
+                status=RunStatus.WAITING,
+                updated_at=old_ts,
+            )
+        )
+        runs.upsert(
+            RunState(
+                run_id="run-kept",
+                session_id=recent_id,
+                status=RunStatus.WAITING,
+                updated_at=old_ts,
+            )
+        )
+    finally:
+        runs.close()
+
+    with open_stores(paths=paths) as stores:
+        removed = prune_old_sessions(stores, older_than_days=90)
+    assert removed == 1
+
+    verify = RunStateStore()
+    try:
+        assert verify.get("run-waiting") is None
+        assert verify.get("run-kept") is not None
+    finally:
+        verify.close()
 
 
 def test_prune_terminal_runs_preserves_waiting_and_running_runs(tmp_path: Path) -> None:
@@ -217,6 +273,38 @@ def test_prune_files_and_orphan_blobs_cleans_expired_rows_and_unreferenced_blobs
     assert (blobs_dir / "fresh-file").exists()
     assert meta_store.get("old-file") is None
     assert meta_store.get("fresh-file") is not None
+
+
+def test_prune_files_and_orphan_blobs_zero_days_disables_sweeps(tmp_path: Path) -> None:
+    """older_than_days=0 keeps expired file rows and aged orphan blobs."""
+    files_db = tmp_path / "files.db"
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    meta_store = FileMetaStore(files_db)
+    meta_store.save(
+        FileMeta(
+            file_id="old-file",
+            name="old.txt",
+            media_type="text/plain",
+            size=5,
+            status="stored",
+            created_at=_iso_days_ago(120),
+        )
+    )
+    old_blob = blobs_dir / "old-file"
+    old_blob.write_bytes(b"hello")
+    aged_orphan = blobs_dir / "orphan-blob"
+    aged_orphan.write_bytes(b"stray")
+    old_mtime = time.time() - 3600.0
+    os.utime(aged_orphan, (old_mtime, old_mtime))
+    os.utime(old_blob, (old_mtime, old_mtime))
+
+    assert prune_files_and_orphan_blobs(
+        files_db, blobs_dir, older_than_days=0, orphan_grace_seconds=0.0
+    ) == (0, 0)
+    assert old_blob.exists()
+    assert aged_orphan.exists()
+    assert meta_store.get("old-file") is not None
 
 
 def test_orphan_blob_sweep_skips_when_files_db_missing_empty_or_corrupt(tmp_path: Path) -> None:

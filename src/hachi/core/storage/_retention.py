@@ -1,4 +1,4 @@
-"""SQLite retention pruning, orphan blob cleanup, WAL checkpointing, and vacuum (BB-1436)."""
+"""SQLite retention pruning, orphan blob cleanup, WAL checkpointing, and vacuum (BB-1457)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from hachi.core.config import HachiPaths
+    from hachi.core.runtime.forgetting import Stores
 
 logger = logging.getLogger(__name__)
 
@@ -65,27 +66,20 @@ def _db_disk_bytes(db_path: Path) -> int:
     return total
 
 
-def prune_old_sessions(sessions_db: Path, *, older_than_days: int) -> int:
-    """Delete sessions (and their messages) older than *older_than_days* days."""
-    if older_than_days <= 0 or not sessions_db.exists():
+def prune_old_sessions(stores: Stores, *, older_than_days: int) -> int:
+    """Delete sessions older than *older_than_days* days and what belongs to them.
+
+    Uses ``forget_conversations_before`` so paused or waiting runs, jobs,
+    digests, and other leftovers of deleted conversations go too.
+
+    Returns:
+        The number of conversations deleted.
+    """
+    if older_than_days <= 0:
         return 0
-    cutoff = _cutoff_iso(older_than_days)
-    conn = sqlite3.connect(str(sessions_db), timeout=10)
-    try:
-        conn.execute("PRAGMA busy_timeout=5000")
-        if not _table_exists(conn, "sessions"):
-            return 0
-        with conn:
-            if _table_exists(conn, "messages"):
-                conn.execute(
-                    "DELETE FROM messages WHERE session_id IN "
-                    "(SELECT id FROM sessions WHERE started_at < ?)",
-                    (cutoff,),
-                )
-            cursor = conn.execute("DELETE FROM sessions WHERE started_at < ?", (cutoff,))
-            return int(cursor.rowcount or 0)
-    finally:
-        conn.close()
+    from hachi.core.runtime.forgetting import forget_conversations_before
+
+    return forget_conversations_before(stores, _cutoff_iso(older_than_days))
 
 
 def prune_terminal_runs(runs_db: Path, *, older_than_days: int) -> int:
@@ -230,9 +224,14 @@ def prune_files_and_orphan_blobs(
     the ``files`` table, and skips blobs newer than *orphan_grace_seconds* so
     in-progress uploads are never deleted before their metadata row is committed.
 
+    When *older_than_days* is zero or less, both the expired-row sweep and the
+    orphan-blob sweep are skipped.
+
     Returns:
         ``(files_pruned, orphan_blobs_removed)``.
     """
+    if older_than_days <= 0:
+        return 0, 0
     files_pruned, kept_refs, expired_refs = _prune_files_db(
         files_db, older_than_days=older_than_days
     )
@@ -290,9 +289,14 @@ def run_storage_maintenance(
     runs_db = getattr(paths, "runs_db", paths.data_dir / "runs.db")
     jobs_db = getattr(paths, "jobs_db", paths.state_dir / "jobs.db")
 
-    sessions_pruned = prune_old_sessions(
-        paths.sessions_db, older_than_days=cfg.sessions_retention_days
-    )
+    sessions_pruned = 0
+    if cfg.sessions_retention_days > 0 and paths.sessions_db.exists():
+        from hachi.core.runtime.forgetting import open_stores
+
+        with open_stores(paths=paths) as stores:
+            sessions_pruned = prune_old_sessions(
+                stores, older_than_days=cfg.sessions_retention_days
+            )
     runs_pruned = prune_terminal_runs(runs_db, older_than_days=cfg.runs_retention_days)
     dead_letter_pruned = prune_dead_letter_jobs(
         jobs_db, older_than_days=cfg.dead_letter_retention_days
