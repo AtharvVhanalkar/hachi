@@ -118,8 +118,8 @@ __all__ = [
     "is_damaged_database",
     "match_any_word",
     "quarantine_corrupt_file",
-    "set_aside_database",
     "resolve_scanner",
+    "set_aside_database",
 ]
 
 if not TYPE_CHECKING:
