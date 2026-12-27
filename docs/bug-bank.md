@@ -11467,6 +11467,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: `_make_delegate_parallel_tasks` passes `skill_engine` and `lease_manager` to `_make_delegate_task`; `DELEGATE_PARALLEL_TASKS_SCHEMA` exposes `write_targets` and `model` and `_parallel_delegation` forwards both to each task; `_finished_status` maps `TurnOutcome.CANCELLED` to `SubAgentStatus.ERROR`, so `_persist_delegation_result` saves no fact for a stopped sub-agent.
 - Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
 - Locked by: `tests/test_cancellation_and_subagent_isolation.py`.
+### BB-1453: A quiet gateway SSE turn polled about 20 times a second
+
+- Symptom: While a turn ran and the model was quiet, `session_event_stream` read the session event log every 50 ms.
+  When a client disconnected, `_handle_disconnect` called `control_plane.interrupt` on the asyncio event loop thread.
+- Root cause: `session_event_stream` in `src/hachi/gateway/session_stream.py` slept for `_BUSY_PAUSE_SECONDS` whenever a session was running, even when no events arrived, and called `_handle_disconnect` directly from its async loop.
+- Fix: The stream waits on the `RunningTurns.bell()` event for up to `window.poll_interval` while a turn is quiet, yields when `poll_interval <= 0`, and offloads `_handle_disconnect` through `anyio.to_thread.run_sync`.
+- Avoid: Don't busy-poll a running turn while its stream is quiet, and don't call `control_plane.interrupt` on the asyncio event loop.
+- Locked by: `tests/test_gateway_stream_wait.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
