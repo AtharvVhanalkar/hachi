@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from hachi.cli.gateway_runtime._base import _RuntimeBase
+from hachi.cli.gateway_runtime._reload import reload_for_access
 from hachi.core.config import (
     InvalidCostCapError,
     edit_saved_settings,
@@ -164,8 +165,8 @@ class _PermissionsMixin(_RuntimeBase):
             is_modified = change(permissions_file, kind, item)
         except GrantError as exc:
             raise GatewayProtocolError(str(exc)) from exc
-        if is_modified:
-            self._reload_agents()  # An open chat has the rules from when it started.
+        if is_modified or self.outdated_agents:
+            reload_for_access(self)  # An open chat has the rules from when it started.
         granted = describe_access(permissions_in_force(permissions_file).gate)
         return {"ok": True, "modified": is_modified, "granted": asdict(granted)}
 

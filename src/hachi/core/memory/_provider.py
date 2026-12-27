@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from hachi.core.memory._profiles import Profile
     from hachi.core.memory._records import Delegation, LoggedDelegation
     from hachi.core.memory._writer import MemoryWriter
+    from hachi.core.sessions import TurnSpan
 
 
 class MemoryUnavailableError(HachiError):
@@ -155,8 +156,19 @@ class MemoryProvider(ABC):
         """
         return FactHistory((), ()) if self.delete(fact_id) else None
 
-    def read_facts_of(self, session_id: str) -> dict[str, str]:  # noqa: ARG002 (a default; a backend that keeps sources overrides it)
-        """Return the current facts that only one conversation taught, by id."""
+    # A default, so ARG002 doesn't apply: a backend that keeps sources overrides it.
+    def read_facts_of(
+        self,
+        session_ids: Collection[str],  # noqa: ARG002
+        *,
+        with_ended: bool = False,  # noqa: ARG002
+    ) -> dict[str, str]:
+        """Return the facts that only some conversations taught, by id.
+
+        Args:
+            session_ids: The conversations, by their ids in the session store.
+            with_ended: Also return those that a newer version replaced.
+        """
         return {}
 
     def forget_sessions(self, session_ids: Collection[str], *, with_facts: bool) -> int:  # noqa: ARG002 (a default; a backend that keeps digests overrides it)
@@ -170,6 +182,17 @@ class MemoryProvider(ABC):
             How many facts were removed.
         """
         return 0
+
+    def forget_delegations(self, span: TurnSpan) -> list[str]:  # noqa: ARG002 (a default; a backend with a log overrides it)
+        """Remove the tasks that a turn gave to sub-agents, and what was learned from the answers.
+
+        Args:
+            span: The turn.
+
+        Returns:
+            What the removed facts said.
+        """
+        return []
 
     def sync_turn(self, user_content: str, assistant_content: str) -> None:  # noqa: B027
         """Optional: called after every completed turn for background extraction."""

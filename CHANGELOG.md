@@ -149,6 +149,54 @@ Until 1.0, a minor version can include breaking changes.
 - A setting that you save while a task waits no longer makes the model forget what the task waits for.
 - A long chat no longer ends for good at 2,000,000 tokens.
   Hachi counts them since your last message, and says that another message goes on.
+- On a full disk, an answer that couldn't be saved says so, and a setting that couldn't be saved names the cause.
+- A task that goes on in a resting chat, or after a restart, shows its progress there, and you can stop it.
+  If you delete the chat in the meantime, nothing of the task stays on the disk.
+- A setting that you save while a resting chat opens again no longer makes that chat start with an empty conversation.
+- After a restart, a long chat still knows how it began, and not only its last 40 messages.
+- The spending report of a chat that rests, or that a restart ended, shows what this chat has cost, and not another one.
+- With Ollama, a saved setting no longer waits until the model is loaded.
+- A task that waited is no longer lost when every open chat is busy at that moment.
+  It goes on as soon as one of them is quiet.
+- `GET /spend?session_id=...` answers only a token that may use the chat.
+- A chat that opens at the moment in which you save a stricter permission tier, or another setting, gets the new one.
+- A scheduled run that waits for an approval or a time goes on with its own task only.
+  Its answer goes where the schedule sends its results.
+- You can stop a scheduled run in its conversation, and a conversation that you delete during a run stays deleted.
+- Hachi no longer crashes when a chat ends while another request reads the list of chats.
+- A chat that you open while many others work always belongs to you.
+  Sometimes it answered every message with `unknown_session`.
+- Deleting a conversation also removes its summary from the logs of chats that recalled it.
+  Chats go on without a pause while `hachi session clean` deletes many conversations.
+- The Review page says how many earlier messages and chats an answer recalled, instead of showing their ids.
+- The session spending cap counts everything that a scheduled run did before it waited, instead of starting again at each wake.
+- A scheduled run that a stop, a cap, or a failed call cut off knows at its next attempt what it had already done.
+- Deleting a conversation with its facts also removes them from the logs of chats that recalled them.
+- A task that waits for a free place is no longer listed as running, and a resumed task is listed while it runs.
+- A schedule that you delete while its run starts, and a background job that Hachi gave up, no longer look as if they were still running.
+- A conversation that you delete during `hachi schedule run-now` or `run-due` stays deleted.
+- A chat saves its messages again after another program has locked the database for a while.
+- A running gateway shows the restored chats after `hachi restore`.
+- A stricter tier also applies to a scheduled run that is just starting, and Hachi says so when an open chat couldn't take it over.
+  The same holds for a folder or a command that you remove, and saving the change again reaches that chat.
+- The cleanup of empty chats no longer deletes one that is open.
+- A chat that is opening gets a tool server that you add, turn off, or delete at that moment.
+- `hachi run --resume` keeps the conversation when a setting is saved at the same time.
+- Canceling a task that is working now stops the model too.
+- Spending caps now also hold when a paid model stands in for one without a known price, such as a local one.
+- A key that you type for a server of your own is saved under a name with its address, and no longer replaces or deletes your `OPENAI_API_KEY`.
+- The Test button checks the server that chats use, also when `OPENAI_BASE_URL` names it.
+- An answer keeps its text when it has unusual line separators in it, and a key that a server repeats in an error is never shown.
+- Tools without arguments, and several tool calls at once, work with more model servers.
+- A task that waits for a time goes on after the next start of Hachi, even if Hachi was killed or the disk was full just as the task began to wait.
+- If Hachi can't save a task that waits, the answer says that the task won't go on by itself.
+- The notice of a task that waits for a time says when Hachi goes on by itself, instead of asking you to reply 'continue'.
+- The web UI's editor no longer overwrites a file that changed since you opened it.
+- A change of the permissions in the web UI's editor applies to open chats too.
+- Erasing a message also erases what its sub-agents were asked and answered.
+- Erasing a message also erases why its task waits, and the task still goes on.
+- `hachi permissions --block` and `--allow` change the section that Hachi reads, also if another section has a line with the same name.
+- Removing an allowed folder also works with other capitalization, if the disk treats both names as one folder.
 - An answer that begins with words such as `[CANCELLED]` or `[INCOMPLETE]` is an answer like any other, not a stopped task.
 - The plain terminal chat (`hachi run --repl`) says why an answer stopped and what to do, instead of printing a marker such as `[INCOMPLETE]`.
 - Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.

@@ -167,7 +167,10 @@ Keep files that must stay private out of the allowed folders.
 
 When you choose a tier with `hachi config-set safety_tier`, `hachi permissions --tier`, setup, or either UI, Hachi saves it in both `settings.toml` and `device-permissions.og`.
 A choice in a UI applies to open sessions too, once the turn that is running ends.
+A scheduled run in progress also keeps the tier that it started with, so stop it if it shouldn't go on.
 Every other choice applies to the next session.
+The same goes for your folders and commands: a change in a UI, also in the editor of the web UI, applies to open sessions too.
+A folder that you allow or block with `hachi permissions` in a terminal reaches an open chat only when you open the chat again or restart Hachi.
 
 If you edit one of the two files by hand and they name different tiers, Hachi uses the stricter one, because it can't tell which one you meant.
 `hachi doctor`, `hachi permissions`, and both UIs show the tier in force and which file says what.
@@ -229,7 +232,7 @@ Turning one off allows nothing that the tier asks about or refuses.
 
 Change one in the web UI, or with `hachi config-set permissions.ask_before.delete_files false`.
 A change in the web UI applies to open sessions too, once the turn that is running ends.
-When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, or a channel, Hachi refuses the action.
+When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, a channel, or a task that goes on after a wait, Hachi refuses the action.
 The refusal names the setting and this file, and `hachi schedule show <id>` shows it for a schedule's last runs.
 To let a schedule send messages or delete files in the `"unrestricted"` tier, turn the setting off.
 
@@ -581,6 +584,7 @@ This is the closest Windows equivalent of the `export VAR=...` pattern used in U
 |----------|---------|---------|
 | `ANTHROPIC_API_KEY` | unset | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | unset | API key for the `openai-compatible` provider. |
+| `HACHI_SERVER_<ADDRESS>_API_KEY` | unset | API key for a server of your own. Hachi saves the key that you type for it under this name, for example `HACHI_SERVER_LLM_EXAMPLE_COM_API_KEY` for `https://llm.example.com/v1`. |
 | `OPENROUTER_API_KEY` | unset | API key for the `openrouter` provider (200+ models). |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Server for the `anthropic` provider, for chats and for connection checks. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for `openai-compatible`, for chats and for connection checks. |
@@ -858,7 +862,10 @@ The messages of all runs of a schedule are saved in one conversation, which has 
 | `limit` | A spending, step, or time [limit](#limits) stopped it. The caps for one session count for each run |
 | `failed` | The model or Hachi reported an error |
 | `waiting` | The task waits for something before it can go on |
-| `interrupted` | Hachi stopped or crashed during the run, or you deleted the schedule |
+| `interrupted` | Hachi stopped or crashed during the run, or you stopped it or deleted the schedule or its conversation |
+
+A run that waits goes on after its wake with only what was said in that run, and its answer goes where the schedule sends its results.
+If you delete the schedule before that, the run doesn't go on.
 
 Hachi doesn't repeat an interrupted run, because it may have sent a message already.
 A recurring schedule goes on with its next time.

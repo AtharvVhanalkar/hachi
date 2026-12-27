@@ -8,7 +8,9 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from hachi.core.runtime.state import RunStatus
 from hachi.core.runtime.store import RunStateStore
 from tests.integration.gateway_restarts import (
     COST_OF_A_TURN,
+    TOKEN,
     Gateway,
     World,
     run_gateway,
@@ -34,9 +37,9 @@ _WAIT_SECONDS = 20.0
 
 
 @contextmanager
-def serve(world: World) -> Iterator[Gateway]:
+def serve(world: World, token: str | None = TOKEN) -> Iterator[Gateway]:
     """Run a gateway that also carries on tasks, as `hachi serve` does."""
-    with run_gateway() as running:
+    with run_gateway(token) as running:
         set_active_runtime(running.runtime)
         yield running
         if world.model.hold is not None:
@@ -203,6 +206,80 @@ def test_a_run_that_was_cancelled_while_it_went_on_stays_cancelled(
     assert read_run(gateway, run)["status"] == "cancelled"
 
 
+def test_canceling_a_task_stops_its_turn(world: World, gateway: Gateway) -> None:
+    """The turn went on, with its tools and its cost."""
+    session = gateway.open_session()
+    run = suspend(gateway, session)
+    release = hold_the_model(world, gateway, run)
+    canceled_at = time.monotonic()
+
+    gateway.http.delete(f"/runs/{run}").raise_for_status()
+
+    wait_for(lambda: job_statuses() == ["completed"], "the turn ends")
+    assert time.monotonic() - canceled_at < 15  # The model gives up after 20 seconds.
+    assert read_run(gateway, run)["status"] == "cancelled"
+    release.set()
+    world.model.hold = None
+    assert gateway.say(session, "hello") == "RESULT hello"
+
+
+def test_canceling_a_task_that_waits_leaves_the_answer_in_progress(
+    world: World, gateway: Gateway
+) -> None:
+    session = gateway.open_session()
+    run = suspend(gateway, session)
+    asked = len(world.model.requests)
+    world.model.hold = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(gateway.say, session, "hello")
+        wait_for(lambda: len(world.model.requests) > asked, "the chat asks")
+
+        gateway.http.delete(f"/runs/{run}").raise_for_status()
+        world.model.hold.set()
+
+        assert answer.result(timeout=30) == "RESULT hello"
+
+
+def test_canceling_a_woken_task_that_queues_leaves_the_answer_in_progress(
+    world: World, gateway: Gateway
+) -> None:
+    """The user's own answer was stopped, and the canceled task ran after it."""
+    session = gateway.open_session()
+    run = suspend(gateway, session)
+    asked = len(world.model.requests)
+    world.model.hold = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(gateway.say, session, "hello")
+        wait_for(lambda: len(world.model.requests) > asked, "the chat asks")
+        wake(gateway, run)
+        wait_for_status(gateway, run, "running")
+
+        gateway.http.delete(f"/runs/{run}").raise_for_status()
+        time.sleep(1)  # Long enough for a stop to reach the wrong turn.
+        world.model.hold.set()
+
+        assert answer.result(timeout=30) == "RESULT hello"
+    wait_for(lambda: job_statuses() == ["completed"], "the woken turn ends")
+    assert len(world.model.requests) == asked + 1
+    assert read_run(gateway, run)["status"] == "cancelled"
+
+
+def test_canceling_a_task_in_another_program_stops_its_turn(world: World, gateway: Gateway) -> None:
+    """Another Hachi on the same computer shows the task too, and can only save the change."""
+    run = suspend(gateway, gateway.open_session())
+    release = hold_the_model(world, gateway, run)
+    canceled_at = time.monotonic()
+    with closing(RunStateStore()) as store:
+        running = store.get(run)
+        assert running is not None
+
+        assert store.replace(running, running.moved_to(RunStatus.CANCELLED))
+
+    wait_for(lambda: job_statuses() == ["completed"], "the turn ends")
+    assert time.monotonic() - canceled_at < 15  # The model gives up after 20 seconds.
+    release.set()
+
+
 def test_a_task_of_a_closed_chat_is_not_woken(world: World, gateway: Gateway) -> None:
     session = gateway.open_session()
     run = suspend(gateway, session)
@@ -293,6 +370,30 @@ def test_another_tool_cannot_say_that_a_task_waits(
     replies = world.model.reply_texts()
     assert replies
     assert not any(text.startswith("[WORKFLOW SUSPENDED]") for text in replies)
+
+
+def test_a_task_without_a_place_for_its_chat_waits_until_one_is_free(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BB-716: it was given up after three seconds, and nothing said so."""
+    monkeypatch.setenv("HACHI_GATEWAY_MAX_SESSIONS", "1")
+    with serve(world) as gateway:
+        gateway.plane.resolve_wake_queue()
+        run = suspend(gateway, gateway.open_session())
+        other = gateway.open_session()  # The first chat rests now.
+        world.model.hold = threading.Event()
+        turn = threading.Thread(target=gateway.say, args=(other, "a long answer"))
+        turn.start()
+        wait_for(lambda: len(world.model.requests) == 2, "the other chat asks the model")
+
+        wake(gateway, run)
+        threading.Event().wait(4)
+        assert read_run(gateway, run)["status"] != "completed"
+        world.model.hold.set()
+        turn.join()
+
+        wait_for_status(gateway, run, "completed")
+    assert "[RESUME] " in world.model.user_texts()[-1]
 
 
 def test_a_task_that_wakes_itself_again_and_again_ends_at_the_token_ceiling(

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from hachi.core.agent import TurnOutcome, read_ending
 from hachi.core.events import JOB_COMPLETED, JOB_FAILED, JOB_STARTED, now_iso
+from hachi.core.runtime.state import ScheduledRun
 from hachi.core.security import UNTRUSTED_MARK, redact_secrets
 from hachi.core.sessions import SessionStore
 from hachi.jobs.scheduler import RunNotStartedError, RunOutcome, RunResult, deliver_result
@@ -49,6 +50,11 @@ _REFUSAL = re.compile(
 _ALL_TOOL_CALLS = 500  # As many as an agent keeps.
 
 
+def conversation_of(schedule_id: str) -> str:
+    """Return the gateway id of the conversation that the runs of a schedule are saved in."""
+    return f"schedule-{schedule_id}"
+
+
 def boot_for_run(
     schedule: Schedule,
     boot: Callable[..., AgentSession],
@@ -64,11 +70,12 @@ def boot_for_run(
         boot: ``boot_agent``, or what stands in for it.
         on_event: Receives the agent's events.
     """
-    gateway_id = f"schedule-{schedule.schedule_id}"
+    gateway_id = conversation_of(schedule.schedule_id)
     saved_id = _find_conversation(gateway_id)
     agent = boot(on_event=on_event, session_id=gateway_id, resume_session_id=saved_id)
     agent.memory.reset()
     agent.surface = SCHEDULE_SURFACE
+    agent.scheduled_run = ScheduledRun(schedule_id=schedule.schedule_id)
     agent._title_generated = True
     store = agent._session_store
     if saved_id is None and store is not None and agent._session_id is not None:
@@ -81,6 +88,8 @@ def _find_conversation(gateway_id: str) -> str | None:
     store = SessionStore()
     try:
         saved = store.links.find(gateway_id)
+        if saved is not None:  # Without this mark, a run counts what the others cost.
+            store.links.save_surface(gateway_id, SCHEDULE_SURFACE)
     finally:
         store.shutdown()
     return None if saved is None or saved.is_closed else saved.saved_id
@@ -167,6 +176,7 @@ def announced_run(schedule: Schedule, emit: Emit, run: Callable[[], RunResult]) 
     try:
         result = run()
     except RunNotStartedError:
+        emit(JOB_COMPLETED, job)  # Otherwise it stays in the list of active jobs.
         raise
     except Exception as exc:  # A boundary: one failed run must not stop the other schedules.
         result = _failure(schedule, exc)

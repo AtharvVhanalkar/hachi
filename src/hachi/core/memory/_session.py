@@ -387,6 +387,7 @@ class MemoryManager(HistoryRewindMixin):
         #   2. HACHI_MAX_ACTIVE_TOKENS env var
         #   3. The budget that fits the model's context window
         self._find_window: Callable[[], int | None] | None = None
+        self._is_restored = False  # Whether the history can be longer than an open chat's.
         if max_active_tokens is not None:
             self._max_active_tokens: int = max_active_tokens
         elif env_val := read_env("HACHI_MAX_ACTIVE_TOKENS"):
@@ -528,6 +529,7 @@ class MemoryManager(HistoryRewindMixin):
                 the model. Otherwise :meth:`prepare_for_turn` does it.
         """
         if message.role == "user" and isinstance(message.content, str):
+            self.fit_restored()
             self._last_user_query = message.content
             if self._open_question:
                 text = f"{self._open_question}\n\n{message.content}"
@@ -805,7 +807,7 @@ class MemoryManager(HistoryRewindMixin):
         self._last_user_query = self._open_question = ""
         self._request = None
         self._before_turn = ([], 0)
-        self._notes_asked = False
+        self._notes_asked = self._is_restored = False
         self._compaction_in_flight = False
 
     def prepare_for_turn(self) -> IterationState:
@@ -938,6 +940,33 @@ class MemoryManager(HistoryRewindMixin):
                 break
         return len(messages)
 
+    def restore_conversation(self, messages: list[Message]) -> int:
+        """Start from a saved conversation, which :meth:`fit_restored` shortens if necessary.
+
+        Args:
+            messages: The conversation so far, oldest first.
+
+        Returns:
+            How many messages the history got.
+        """
+        self._is_restored = True
+        return self.seed_history(messages)
+
+    def fit_restored(self) -> None:
+        """Keep as much of a restored conversation as an open chat keeps.
+
+        The next message of the user does this, and not the start of the agent. A server such
+        as Ollama has to load the model before it says how much the model accepts.
+        """
+        if not self._is_restored:
+            return
+        self._is_restored = False
+        self._fit_to_window()
+        with self._history_lock:
+            self._history[:] = _checkpoint.shorten_saved(
+                self._history, self._max_active_messages, self._max_active_tokens
+            )
+
     def hold_conversation(self, messages: list[Message]) -> None:
         """Start from a conversation that the client keeps, and don't compact it.
 
@@ -951,15 +980,22 @@ class MemoryManager(HistoryRewindMixin):
             messages: The conversation so far, oldest first.
         """
         self._fit_to_window()
+        self._find_window = None  # The limits below are for this conversation only.
         self.seed_history(messages)
         self._max_active_messages += len(messages)
         self._max_active_tokens += self.estimate_token_count()
         self._open_question = take_open_question(self._history)
 
     def _fit_to_window(self) -> None:
-        """Find out how much the model accepts, once, and size the history for it."""
-        if self._find_window is not None:
-            self._max_active_tokens = _history_window.choose_budget(self._find_window())
+        """Find out how much the model accepts, and size the history for it.
+
+        A server that doesn't say it now is asked again before the next call to the model.
+        """
+        if self._find_window is None:
+            return
+        window = self._find_window()
+        self._max_active_tokens = _history_window.choose_budget(window)
+        if window is not None:
             self._find_window = None
 
     def _sliding_window_compact(self) -> None:

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
+from hachi.cli.gateway_runtime import set_active_runtime
 from hachi.cli.main import app
 from hachi.core.config import get_hachi_paths
 from hachi.core.runtime.forgetting import Stores, open_stores
+from hachi.core.runtime.store import RunStateStore
 from hachi.core.sessions import ERASED
 from tests.integration.gateway_restarts import OTHER_TOKEN, Gateway, run_gateway
 from tests.integration.model_server import ModelServer, configure
@@ -172,6 +176,93 @@ def test_a_fact_forgotten_with_its_messages_leaves_nothing(
     assert _files_with_the_secret(isolated_hachi_home) == []
 
 
+_TASK = {"role": "researcher", "task": f"Find out what {SECRET} means"}
+
+
+@pytest.mark.parametrize("at_once", [True, False], ids=["at once", "later"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"name": "delegate_task", "input": _TASK},
+        {"name": "delegate_parallel_tasks", "input": {"tasks": [_TASK, _TASK]}},
+    ],
+    ids=["one", "parallel"],
+)
+def test_an_erased_message_takes_the_tasks_of_its_sub_agents_with_it(
+    isolated_hachi_home: Path,
+    model: ModelServer,
+    stores: Stores,
+    call: dict[str, object],
+    at_once: bool,
+) -> None:
+    """BB-765: `GET /subagents/reports` still said what the sub-agent was asked and answered."""
+    model.answer = f"I looked it up, and {SECRET} is the word for the locker in the hall."
+    with run_gateway() as gateway:
+        chat = gateway.open_session()
+        model.calls = [call]
+        gateway.say(chat, MESSAGE)
+        _finish_jobs()
+        model.calls = [{"name": "delegate_task", "input": _TASK | {"task": "Find the weather"}}]
+        model.answer, model.facts = "It will be sunny and warm in the whole country.", {"nodes": []}
+        gateway.say(chat, "How is the weather?")
+        _finish_jobs()
+        assert "memory_records.db" in _files_with_the_secret(isolated_hachi_home)
+
+        fact = f"/memory/facts/{_fact_id(stores)}"
+        gateway.http.delete(fact, params={"erase_messages": at_once}).raise_for_status()
+        gateway.http.delete("/memory/forgotten").raise_for_status()
+
+        reports = gateway.http.get("/subagents/reports").text
+        assert SECRET not in reports
+        assert "Find the weather" in reports
+        assert _files_with_the_secret(isolated_hachi_home) == []
+        _fact_id(stores, f"[delegation:researcher] {model.answer}")
+    assert _files_with_the_secret(isolated_hachi_home) == []
+
+
+@pytest.mark.parametrize("at_once", [True, False], ids=["at once", "later"])
+def test_an_erased_message_takes_the_reason_of_its_waiting_task_with_it(
+    isolated_hachi_home: Path, model: ModelServer, stores: Stores, at_once: bool
+) -> None:
+    """BB-766: `runs.db` kept the sentence that the model wrote from the message."""
+
+    def _wait_for(reason: str, message: str) -> None:
+        model.calls = [{"name": "core_suspend_workflow", "input": {"reason": reason}}]
+        gateway.say(chat, message)
+        _finish_jobs()
+
+    with run_gateway() as gateway:
+        set_active_runtime(gateway.runtime)
+        chat = gateway.open_session()
+        _wait_for(f"Clara confirms the word {SECRET}", MESSAGE)
+        model.facts = {"nodes": []}
+        _wait_for("Clara is back", "Tell me when Clara is back.")
+        assert any(
+            name.startswith("runs.db") for name in _files_with_the_secret(isolated_hachi_home)
+        )
+        later, first = gateway.http.get("/runs").json()["runs"]
+
+        fact = f"/memory/facts/{_fact_id(stores)}"
+        gateway.http.delete(fact, params={"erase_messages": at_once}).raise_for_status()
+        gateway.http.delete("/memory/forgotten").raise_for_status()
+
+        assert _files_with_the_secret(isolated_hachi_home) == []
+        with closing(RunStateStore()) as runs:
+            reasons = {run.run_id: run.payload["reason"] for run in runs.waiting()}
+        assert reasons == {first["run_id"]: "", later["run_id"]: "Clara is back"}
+
+        # The person asked to erase a text, and not to stop the task.
+        gateway.http.post(f"/runs/{first['run_id']}/wake").raise_for_status()
+        _finish_jobs()
+        [woken] = [
+            run
+            for run in gateway.http.get("/runs").json()["runs"]
+            if run["run_id"] == first["run_id"]
+        ]
+        assert woken["status"] == "completed"
+        set_active_runtime(None)
+
+
 def test_the_turn_that_forgets_a_fact_does_not_teach_it_again(
     isolated_hachi_home: Path, model: ModelServer, stores: Stores
 ) -> None:
@@ -245,6 +336,86 @@ def test_a_conversation_deleted_while_hachi_answers_leaves_nothing(
         _finish_jobs()
         assert _files_with_the_secret(isolated_hachi_home) == []
     assert _files_with_the_secret(isolated_hachi_home) == []
+
+
+def test_a_deleted_conversation_is_not_in_what_another_one_recalled(
+    isolated_hachi_home: Path, model: ModelServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BB-725: the log of the other conversation's turn kept the digest of the deleted one."""
+    monkeypatch.setenv("HACHI_GATEWAY_MAX_SESSIONS", "1")  # So the first one rests.
+    model.facts = _facts("dog", OTHER_FACT)
+    with run_gateway() as gateway:
+        saved = _tell(gateway)
+        model.answer, model.title = "I don't know.", "A question"
+        _tell(gateway, "Which locker word should you please keep in mind?")
+        assert f"episode-{saved}" in _recalled()[-1]
+
+        gateway.http.delete(f"/sessions/{saved}").raise_for_status()
+
+    assert _files_with_the_secret(isolated_hachi_home) == []
+
+
+def test_a_deletion_removes_the_digest_that_an_older_version_logged(
+    isolated_hachi_home: Path, model: ModelServer, stores: Stores
+) -> None:
+    """BB-725: 0.4.0 logged the text of each digest that a turn recalled."""
+    model.facts = _facts("dog", OTHER_FACT)
+    with run_gateway() as gateway:
+        saved = _tell(gateway)
+        model.answer, model.title = "I don't know.", "A question"
+        other = _tell(gateway, "How are you?")
+        fact = "Episode: 12 of the podcast is recorded on Friday."
+        kept = [
+            OTHER_FACT,
+            fact,
+            "Episode: 1 turn(s)\n- User: How are you?\n  Agent: Fine",
+            "turn:1",
+        ]
+        digest = (
+            f"Episode: 2 turn(s)\n- User: {MESSAGE}\n  Agent: Noted.\n- User: Bye\n  Agent: Bye"
+        )
+        stores.sessions.log_interaction(
+            session_id=other,
+            turn_id="t",
+            user_input="Hi",
+            agent_output="Hi",
+            memory_hits=[digest, *kept],
+        )
+
+        gateway.http.delete(f"/sessions/{saved}").raise_for_status()
+
+    assert json.loads(_recalled()[-1]) == kept
+    assert _files_with_the_secret(isolated_hachi_home) == []
+
+
+def test_a_conversation_deleted_with_its_facts_is_not_in_what_another_one_recalled(
+    isolated_hachi_home: Path, model: ModelServer, stores: Stores
+) -> None:
+    """BB-729: the log of the other conversation's turn kept the text of the fact."""
+    with run_gateway() as gateway:
+        saved = _tell(gateway)
+        model.answer, model.title, model.facts = "I don't know.", "A question", {}
+        other = _tell(gateway, "Which locker word should you please keep in mind?")
+        stores.sessions.log_interaction(
+            session_id=other,
+            turn_id="t",
+            user_input="Hi",
+            agent_output="Hi",
+            memory_hits=[OTHER_FACT, FACT],
+        )
+
+        answer = gateway.http.delete(f"/sessions/{saved}", params={"with_facts": True})
+        answer.raise_for_status()
+
+    assert json.loads(_recalled()[-1]) == [OTHER_FACT]
+    assert _files_with_the_secret(isolated_hachi_home) == []
+
+
+def _recalled() -> list[str]:
+    """Return what each logged turn recalled, oldest first."""
+    with closing(sqlite3.connect(get_hachi_paths().sessions_db)) as database:
+        rows = database.execute("SELECT memory_hits FROM interaction_log ORDER BY rowid")
+        return [str(hits) for (hits,) in rows]
 
 
 @pytest.mark.parametrize("refused", ["DELETE ON sessions", "UPDATE OF closed_at ON sessions"])
