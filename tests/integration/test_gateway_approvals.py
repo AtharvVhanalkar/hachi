@@ -488,8 +488,19 @@ def test_a_schedule_in_a_gateway_session_is_refused_at_once(
 
         with gateway.client() as client:
             assert client.post(f"/schedules/{schedule.schedule_id}/run-now").status_code == 200
-        _wait_for(lambda: gateway.events(session_id, "session.chat.completed") or None)
+            [run] = _wait_for(
+                lambda: (
+                    [
+                        run
+                        for job in client.get("/schedules").json()["schedules"]
+                        for run in job["runs"]
+                        if run["outcome"] != "running"
+                    ]
+                    or None
+                )
+            )
 
+        assert run["outcome"] == "refused"
         assert gateway.events(session_id, "permission.requested") == []
         assert not made.exists()
 
@@ -510,6 +521,20 @@ def test_a_sub_agent_is_refused_at_once(gateway: _Gateway) -> None:
 
     assert "Permission Denied" in reply.result(timeout=_WAIT_SECONDS)
     assert len(gateway.events(session_id, "permission.requested")) == 1
+    assert not made.exists()
+
+
+def test_a_parallel_sub_agent_is_refused_at_once(gateway: _Gateway) -> None:
+    """It runs in the context of a turn that a person watches, and still can't ask them."""
+    session_id = gateway.open_session()
+    made = gateway.allowed / "made"
+    call = {"name": "run_terminal_command", "input": {"command": f"touch {made}"}}
+    tasks = [{"role": "coder", "task": "CALL " + json.dumps(call)}]
+
+    reply = gateway.start_turn(session_id, "delegate_parallel_tasks", tasks=tasks)
+
+    assert "Permission Denied" in reply.result(timeout=_WAIT_SECONDS)
+    assert gateway.events(session_id, "permission.requested") == []
     assert not made.exists()
 
 

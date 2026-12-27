@@ -13,6 +13,7 @@ from hachi.core._lazy_exports import lazy_exports
 if TYPE_CHECKING:
     from hachi.core.events._bus import EventBus
     from hachi.core.events._read_models import (
+        EVENTS_PER_RUN,
         JobFailureSnapshot,
         JobSnapshot,
         MCPInventorySnapshot,
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
         SESSION_BUSY,
         SESSION_CANCELLED,
         SESSION_CHAT_COMPLETED,
+        SESSION_CHAT_FAILED,
         SESSION_CHAT_STARTED,
         SESSION_ITERATION_LIMIT,
         SESSION_PERSISTED,
@@ -91,6 +93,7 @@ _EXPORTS = {
     "MCPServerSnapshot": "_read_models",
     "MemoryRecallSnapshot": "_read_models",
     "PermissionAuditSnapshot": "_read_models",
+    "EVENTS_PER_RUN": "_read_models",
     "RuntimeEventSnapshot": "_read_models",
     "RuntimeReadModelStore": "_read_models",
     "SessionStateSnapshot": "_read_models",
@@ -130,6 +133,7 @@ _EXPORTS = {
     "SESSION_BUSY": "_taxonomy",
     "SESSION_CANCELLED": "_taxonomy",
     "SESSION_CHAT_COMPLETED": "_taxonomy",
+    "SESSION_CHAT_FAILED": "_taxonomy",
     "SESSION_CHAT_STARTED": "_taxonomy",
     "SESSION_ITERATION_LIMIT": "_taxonomy",
     "SESSION_PERSISTED": "_taxonomy",
@@ -161,6 +165,7 @@ __all__ = [
     "BUDGET_UNENFORCED",
     "COMPACTION",
     "EVAL_REPORT_GENERATED",
+    "EVENTS_PER_RUN",
     "FILE_EXTRACTED",
     "FILE_UPLOADED",
     "JOB_COMPLETED",
@@ -184,6 +189,7 @@ __all__ = [
     "SESSION_BUSY",
     "SESSION_CANCELLED",
     "SESSION_CHAT_COMPLETED",
+    "SESSION_CHAT_FAILED",
     "SESSION_CHAT_STARTED",
     "SESSION_ITERATION_LIMIT",
     "SESSION_PERSISTED",

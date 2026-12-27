@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -18,7 +19,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.memory._validity import has_ended, read_node_edges
-from hachi.core.storage import FTS_TOKENIZER, is_damage, match_any_word, set_aside_database
+from hachi.core.storage import (
+    FTS_TOKENIZER,
+    file_lock,
+    is_damage,
+    match_any_word,
+    set_aside_database,
+    split_unspaced,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,7 +42,8 @@ CREATE TABLE IF NOT EXISTS mem_nodes (
     keywords    TEXT NOT NULL DEFAULT '',
     dense       TEXT NOT NULL DEFAULT '',
     updated_at  TEXT NOT NULL,
-    from_chat   INTEGER NOT NULL DEFAULT 0
+    from_chat   INTEGER NOT NULL DEFAULT 0,
+    always      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS mem_meta (
@@ -43,9 +52,45 @@ CREATE TABLE IF NOT EXISTS mem_meta (
 );
 
 """
+# Another way to split text needs another column name: an index that was created with other SQL
+# is replaced. Only version 0.4.0 fills "text", after someone goes back to it (BB-577).
 _CREATE_TEXT_INDEX = (
-    f'CREATE VIRTUAL TABLE mem_fts USING fts5(node_id, text, tokenize="{FTS_TOKENIZER}")'
+    f'CREATE VIRTUAL TABLE mem_fts USING fts5(node_id, pieces, text, tokenize="{FTS_TOKENIZER}")'
 )
+# So many facts that matter in most conversations come before what the user asked to save.
+_ALWAYS_SHOWN_FIRST = 10
+_A_MARK = re.compile(r"^::", re.MULTILINE)  # The first line of each part of a memory file.
+_USER_FACTS = """
+SELECT node_id, node_type, dense, name, updated_at FROM (
+    SELECT *, always AND from_chat AND :reserved >= row_number() OVER (
+        PARTITION BY always AND from_chat ORDER BY updated_at DESC
+    ) AS is_first
+    FROM mem_nodes WHERE node_id LIKE 'profile:%' OR always
+) ORDER BY is_first DESC, from_chat, always DESC, updated_at DESC LIMIT :limit
+"""
+
+
+def _read_text(og_file: Path) -> tuple[str, str]:
+    """Return a file's text, and what is wrong with it, or an empty string.
+
+    The text has a mark in place of each byte that isn't UTF-8.
+    """
+    try:
+        text = og_file.read_text(encoding="utf-8-sig")  # Notepad can add a byte order mark.
+    except UnicodeDecodeError:
+        return og_file.read_text(encoding="utf-8-sig", errors="replace"), (
+            "holds bytes that aren't UTF-8. Hachi shows \ufffd in their place. "
+            "Save the file as UTF-8 to fix it."
+        )
+    # Hachi leaves the header even in a file whose facts are all deleted (BB-538).
+    lines = [line for line in text.splitlines() if line.strip()]
+    has_only_comments = bool(lines) and all(line.startswith("#") for line in lines)
+    if "\0" in text or not (_A_MARK.search(text) or has_only_comments):
+        return text, (
+            "is damaged, or holds nothing that Hachi can read as memory. If facts are missing, "
+            "copy the file from a backup."
+        )
+    return text, ""
 
 
 class MemoryIndex:
@@ -69,7 +114,7 @@ class MemoryIndex:
         self._memory_dir = memory_dir
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._files_with_bad_bytes: set[Path] = set()
+        self._files_with_a_warning: set[Path] = set()
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -80,6 +125,7 @@ class MemoryIndex:
     def _conn(self) -> Generator[sqlite3.Connection, None, None]:
         conn = sqlite3.connect(str(self._db_path), timeout=10, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA secure_delete = ON")  # Overwrite forgotten facts on disk.
         try:
             yield conn
             conn.commit()
@@ -90,6 +136,10 @@ class MemoryIndex:
             conn.close()
 
     def _init_db(self) -> None:
+        with file_lock(self._db_path):  # Another process may be creating it now (BB-1428).
+            self._create_or_replace_tables()
+
+    def _create_or_replace_tables(self) -> None:
         try:
             self._create_tables()
         except sqlite3.DatabaseError as exc:
@@ -108,33 +158,30 @@ class MemoryIndex:
         with self._conn() as conn:
             conn.executescript(_FTS5_SCHEMA)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(mem_nodes)")}
-            if "from_chat" not in columns:
-                conn.execute(
-                    "ALTER TABLE mem_nodes ADD COLUMN from_chat INTEGER NOT NULL DEFAULT 0"
-                )
+            for name in {"from_chat", "always"} - columns:
+                conn.execute(f"ALTER TABLE mem_nodes ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
             row = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'mem_fts'").fetchone()
-            # An index that splits words another way is replaced; the next refresh fills it.
+            # An index that splits words another way is replaced.
             if row is None or row["sql"] != _CREATE_TEXT_INDEX:
                 conn.execute("DROP TABLE IF EXISTS mem_fts")
                 conn.execute(_CREATE_TEXT_INDEX)
+                nodes = conn.execute("SELECT node_id, name, keywords, dense FROM mem_nodes")
+                conn.executemany(
+                    "INSERT INTO mem_fts (node_id, pieces) VALUES (?, ?)",
+                    [(node_id, _pieces(*text)) for node_id, *text in nodes],
+                )
 
     # ------------------------------------------------------------------
     # Indexing
     # ------------------------------------------------------------------
 
-    def _read_text(self, og_file: Path) -> str:
-        """Return a file's text, with a mark in place of each byte that isn't UTF-8."""
-        try:
-            return og_file.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            if og_file not in self._files_with_bad_bytes:
-                self._files_with_bad_bytes.add(og_file)
-                logger.warning(
-                    "%s holds bytes that aren't UTF-8. Hachi shows \ufffd in their place. "
-                    "Save the file as UTF-8 to fix it.",
-                    og_file,
-                )
-            return og_file.read_text(encoding="utf-8", errors="replace")
+    def _report(self, og_file: Path, problem: str) -> None:
+        """Log the *problem* of a file once, until the file is fine again."""
+        if not problem:
+            self._files_with_a_warning.discard(og_file)
+        elif og_file not in self._files_with_a_warning:
+            self._files_with_a_warning.add(og_file)
+            logger.warning("%s %s", og_file, problem)
 
     def refresh(self) -> int:
         """Re-scan the memory dir and rebuild the FTS5 index. Returns node count."""
@@ -152,14 +199,15 @@ class MemoryIndex:
             rel = og_file.relative_to(self._memory_dir)
             file_stem = rel.stem  # e.g. "profile" from "profile.og"
             try:
-                text = self._read_text(og_file)
+                text, problem = _read_text(og_file)
                 parsed = parse_og_text(text, str(og_file))
                 edges = read_node_edges(text)
                 # A node added by hand has no time of its own.
                 edited_at = datetime.fromtimestamp(og_file.stat().st_mtime, UTC).isoformat()
             except Exception as exc:
-                logger.debug("MemoryIndex: skipping %s: %s", og_file, exc)
+                self._report(og_file, f"can't be read, so its facts are missing: {exc}")
                 continue
+            self._report(og_file, problem)
 
             for node in parsed.nodes:
                 written = edges.get(node.name, {})
@@ -168,7 +216,6 @@ class MemoryIndex:
                 # The same id on every OS, so it reads as a URL path (BB-144).
                 node_id = f"{rel.with_suffix('').as_posix()}:{node.name}"
                 kw_text = " ".join(node.keywords)
-                searchable = f"{node.name} {kw_text} {node.dense}".strip()
                 nodes.append(
                     {
                         "node_id": node_id,
@@ -179,7 +226,8 @@ class MemoryIndex:
                         "dense": node.dense or "",
                         "updated_at": written.get("updated", edited_at),
                         "from_chat": int("evidence" in written),
-                        "searchable": searchable,
+                        "always": int("always" in written),
+                        "searchable": _pieces(node.name, kw_text, node.dense),
                     }
                 )
 
@@ -193,13 +241,14 @@ class MemoryIndex:
             if nodes:
                 conn.executemany(
                     "INSERT OR REPLACE INTO mem_nodes"
-                    " (node_id, file_stem, node_type, name, keywords, dense, updated_at, from_chat)"
+                    " (node_id, file_stem, node_type, name, keywords, dense, updated_at,"
+                    " from_chat, always)"
                     " VALUES (:node_id, :file_stem, :node_type,"
-                    " :name, :keywords, :dense, :updated_at, :from_chat)",
+                    " :name, :keywords, :dense, :updated_at, :from_chat, :always)",
                     nodes,
                 )
                 conn.executemany(
-                    "INSERT INTO mem_fts (node_id, text) VALUES (:node_id, :searchable)",
+                    "INSERT INTO mem_fts (node_id, pieces) VALUES (:node_id, :searchable)",
                     nodes,
                 )
 
@@ -245,7 +294,7 @@ class MemoryIndex:
                     ORDER BY bm25(mem_fts)
                     LIMIT ?
                     """,
-                    (f"text : ({words})", file_name, f"{file_name}:%", episodes, top_k),
+                    (f"pieces : ({words})", file_name, f"{file_name}:%", episodes, top_k),
                 ).fetchall()
         except sqlite3.OperationalError as exc:
             logger.debug("MemoryIndex search error (%s): %s", query, exc)
@@ -283,6 +332,24 @@ class MemoryIndex:
                 "SELECT node_id, node_type, dense, name, updated_at FROM mem_nodes"
                 " WHERE node_id LIKE ? ORDER BY from_chat * ?, updated_at DESC LIMIT ?",
                 (f"{file_name}:%", int(requested_first), limit),
+            ).fetchall()
+        return [_result(row) for row in rows]
+
+    def read_user_facts(self, limit: int) -> list[dict[str, str]]:
+        """Return the facts about the user that belong in every prompt.
+
+        First come the newest facts from chats that matter in most conversations, whichever
+        file they are in, then what the user asked to save, and then the others.
+
+        Args:
+            limit: The most facts to return.
+
+        Returns:
+            Facts shaped like search results.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                _USER_FACTS, {"limit": limit, "reserved": _ALWAYS_SHOWN_FIRST}
             ).fetchall()
         return [_result(row) for row in rows]
 
@@ -362,12 +429,21 @@ class MemoryIndex:
         found = {row["node_id"]: _result(row) for row in rows}
         return [found[node_id] for node_id in node_ids if node_id in found]
 
+    def overwrite_deleted(self) -> None:
+        """Merge the word index, which otherwise keeps the words of deleted nodes for a while."""
+        with self._conn() as conn:
+            conn.execute("INSERT INTO mem_fts(mem_fts) VALUES ('optimize')")
+
     @property
     def node_count(self) -> int:
         """Number of indexed memory nodes."""
         with self._conn() as conn:
             row = conn.execute("SELECT COUNT(*) FROM mem_nodes").fetchone()
             return int(row[0]) if row else 0
+
+
+def _pieces(name: str, keywords: str, dense: str) -> str:
+    return split_unspaced(f"{name} {keywords} {dense}".strip())
 
 
 def _result(row: sqlite3.Row) -> dict[str, str]:

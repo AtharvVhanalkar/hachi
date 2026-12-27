@@ -48,6 +48,7 @@ def find_damaged(*, thorough: bool = False) -> list[HachiDatabase]:
         HachiDatabase(paths.memory_records_db, "the memory changes that Hachi blocked"),
         HachiDatabase(paths.files_db, "the list of files attached to chats", needed=False),
         HachiDatabase(paths.runs_db, "paused tasks", needed=False),
+        HachiDatabase(paths.channels_db, "which chat messages were handled", needed=False),
     )
     return [db for db in databases if is_damaged_database(db.path, thorough=thorough)]
 
