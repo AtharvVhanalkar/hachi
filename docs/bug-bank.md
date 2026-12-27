@@ -4715,6 +4715,16 @@ The agent pays far more attention to a comment beside the function than to a doc
   Check the shape of everything that a model returns, item by item.
 - Locked by: `tests/integration/test_failed_fact_jobs.py` and `tests/unit/core/test_memory_fact_extraction.py`.
 
+### BB-1448: Gmail replies were refused, or went to the wrong address
+
+- Symptom: `google_reply_thread` refused any thread whose last message has a name in its From header, such as `Sam Lee <sam@example.com>`.
+  When the user had written last, it picked the user as the recipient, and it ignored `Reply-To`.
+- Root cause: `reply_thread` took the From header of the last message, even one that the user had sent, and passed the whole header to a validator that accepts only a bare address.
+  The tests used `bob@example.com` as the header, so they passed.
+- Fix: It answers a message that the user sent at its To header, and any other at `Reply-To` or else From, and reads the addresses out of the header with `getaddresses`.
+- Avoid: Parse an address header before you validate it or send to it, and test with a header that has a name in it.
+- Locked by: `tests/unit/integrations/test_gmail_reply_recipient.py`.
+
 ### BB-402: What you deleted stayed in other files
 
 - Symptom: After you deleted a conversation, its text was still in its digest, in finished jobs, in the write-ahead log of the job queue, and in the word index of the memory files.
