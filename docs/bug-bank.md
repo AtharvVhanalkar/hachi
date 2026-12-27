@@ -2822,10 +2822,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: validate control chars/newlines before writing `.og` templates, enforce `PermissionGate` interpreter and action checks when registering MCP servers, and mark agent-authored MCP nodes untrusted so `_configure_mcp_servers` requires explicit allowlisting or `unrestricted` tier.
 - Locked by: `tests/test_mcp_trust_security.py::TestAddMcpServerSecurityBoundaries` and `tests/test_mcp_trust_security.py::TestAgentAuthoredMcpBootTrust`.
 
-
-
-
-
 ### BB-253: Interrupted file uploads left stale metadata rows and temp blobs
 
 - Symptom: Scanner exceptions left metadata stuck at `received`, storage write errors left metadata stuck at `validated` without a blob, failed re-uploads downgraded healthy records, failed `LocalStorageProvider.put` calls leaked `.tmp_*.part` files, and `GET /files/{id}/content` could serve `failed` records.
@@ -2834,9 +2830,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: Never mark file metadata `validated` or `stored` before the blob write succeeds, and always unlink temporary `.part` files after closing them on error.
 - Locked by: `tests/test_file_lifecycle_consistency.py`.
 
-
-
-
 ### BB-254: File uploads duplicated full payloads in memory during ingest
 
 - Symptom: Concurrent file uploads multiplied RAM consumption because `POST /files` read up to `max_size_bytes + 1` into memory and `FilePipeline._sha256_stream` copied the stream again into a `BytesIO` and `.getvalue()` buffer.
@@ -2844,8 +2837,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Fix: Added `spool_and_hash` and `FileTooLargeError` in `src/hachi/core/storage/_file_spool.py`, updated `FilePipeline.ingest` to hash, scan, and store via streaming chunks, and updated `POST /files` to pass `file.file` directly without calling `file.read(max_bytes + 1)`.
 - Avoid: Never buffer an entire uploaded file into `bytes` or `BytesIO` in gateway routes or `FilePipeline`; stream in fixed chunks with `spool_and_hash`.
 - Locked by: `tests/test_file_upload_streaming_memory.py`.
-
-
 
 ### BB-255: `browser_screenshot` bypassed `PermissionGate` write, allowed-path, and blocked-path checks
 
@@ -3815,7 +3806,15 @@ for (const logo of logos) {
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
 
-### BB-369: `hachi reauth` deleted your model provider's key without asking
+### BB-369: The CLI saved one-shot schedules that were already due
+
+- Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
+- Root cause: the CLI passed the time to the scheduler, which checked the format but allowed tasks that were already due.
+- Fix: compare the parsed time with the current time before adding the schedule and show the current UTC and local times on rejection.
+- Avoid: check that a one-shot time is in the future at the CLI boundary before saving it.
+- Locked by: `tests/test_cli_schedule.py` (`test_add_rejects_past_time_without_saving`).
+
+### BB-370: `hachi reauth` deleted your model provider's key without asking
 
 - Symptom: `hachi reauth` spoke of integration tokens only, but it deleted every saved key, so no chat worked afterward.
   It didn't ask first, and it didn't say what it had deleted.

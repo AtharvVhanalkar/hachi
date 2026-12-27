@@ -30,7 +30,7 @@ def _saved_names() -> list[str]:
 
 
 def test_declining_keeps_every_key() -> None:
-    """BB-369: `hachi reauth` deleted every saved key without asking."""
+    """BB-370: `hachi reauth` deleted every saved key without asking."""
     result = runner.invoke(app, ["reauth"], input="n\n")
 
     assert result.exit_code == 0
