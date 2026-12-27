@@ -168,7 +168,7 @@ describe('loadWork durable run placement and control actions (BB-240)', () => {
   });
 });
 
-describe('loadWork: run budgets (BB-349)', () => {
+describe('loadWork: run budgets (BB-1403)', () => {
   it('gives jobs and durable runs no budget, because the gateway reports none', async () => {
     apiGetMock.mockImplementation((path: string) => {
       if (path === '/jobs/active') {

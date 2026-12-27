@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -10,8 +11,10 @@ from hachi.core.security import PermissionGate, generate_permissions_og
 
 
 def _gate(tmp_path: Path, tier: str = "guided") -> PermissionGate:
+    """Return a gate that lists npm and npx too, as the files from before 0.4.1 do."""
     permissions = tmp_path / "device-permissions.og"
     content = generate_permissions_og(tier, custom_paths=[str(tmp_path)])
+    content = re.sub(r"(?m)^(allowed_commands=[^*\n]+)$", r"\1, npm, npx", content)
     permissions.write_text(content, encoding="utf-8")
     return PermissionGate(permissions)
 
@@ -171,7 +174,7 @@ ALLOWED = [
 
 @pytest.mark.parametrize("command", BLOCKED)
 def test_guided_tier_blocks_forms_that_can_run_code(tmp_path: Path, command: str) -> None:
-    """BB-345: an allowlisted name doesn't make every form of the command safe."""
+    """BB-1404: an allowlisted name doesn't make every form of the command safe."""
     result = _gate(tmp_path).check_command(command)
     assert result.allowed is False
     assert "blocked" in result.reason
@@ -201,7 +204,7 @@ def test_sandbox_tier_with_a_terminal_uses_the_same_rules(tmp_path: Path) -> Non
     "name", [".git/config", "sub/.git/hooks/pre-commit", ".GIT/config", ".git"]
 )
 def test_guided_tier_does_not_write_a_repository_s_own_data(tmp_path: Path, name: str) -> None:
-    """BB-345: a hook or a setting written there runs the next time Git does."""
+    """BB-1404: a hook or a setting written there runs the next time Git does."""
     gate = _gate(tmp_path)
     assert gate.check_path(str(tmp_path / name), "write").allowed is False
     assert gate.check_path(str(tmp_path / name), "read").allowed is True
