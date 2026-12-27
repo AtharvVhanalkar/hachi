@@ -17,7 +17,7 @@ def record_session_spend(
     """Save the session's totals, and add what is new to today's ledger.
 
     A session calls this after each turn and after its title, which can finish at the same
-    time. The ledger gets each dollar once (BB-368).
+    time. The ledger gets each dollar once (BB-1423).
 
     Args:
         tracker: The session's cost tracker.

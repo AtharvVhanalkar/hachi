@@ -404,7 +404,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "title": "Response Get Status Status Get"
+                  "$ref": "#/components/schemas/StatusResponse"
                 }
               }
             }
@@ -4392,7 +4392,7 @@
           "files"
         ],
         "summary": "List all file attachments",
-        "description": "Return all stored file metadata records, newest first.",
+        "description": "Return stored file metadata records accessible to the caller, newest first.",
         "operationId": "list_files_files_get",
         "responses": {
           "200": {
@@ -5196,6 +5196,17 @@
               }
             ],
             "title": "Notes"
+          },
+          "rewound_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rewound At"
           }
         },
         "type": "object",
@@ -5757,6 +5768,18 @@
               }
             ],
             "title": "Idempotency Key"
+          },
+          "rewind_to_turn_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rewind To Turn Id"
           }
         },
         "type": "object",
@@ -5803,6 +5826,17 @@
               }
             ],
             "title": "Notice"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
           }
         },
         "type": "object",
@@ -5840,6 +5874,40 @@
         ],
         "title": "SkillAddRequest",
         "description": "Body for POST /skills/add (G1-T6)."
+      },
+      "StatusResponse": {
+        "properties": {
+          "service": {
+            "type": "string",
+            "title": "Service"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version"
+          },
+          "health": {
+            "type": "string",
+            "title": "Health"
+          },
+          "readiness": {
+            "type": "string",
+            "title": "Readiness"
+          },
+          "docs": {
+            "type": "string",
+            "title": "Docs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "service",
+          "version",
+          "health",
+          "readiness",
+          "docs"
+        ],
+        "title": "StatusResponse",
+        "description": "Service descriptor returned by ``GET /status``."
       },
       "TurnOutcome": {
         "type": "string",

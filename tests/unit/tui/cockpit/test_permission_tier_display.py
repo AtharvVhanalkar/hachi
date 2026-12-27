@@ -1,4 +1,4 @@
-"""Tests for what the cockpit says about the permission tier (BB-369, BB-372)."""
+"""Tests for what the cockpit says about the permission tier (BB-1427, BB-372)."""
 
 from __future__ import annotations
 

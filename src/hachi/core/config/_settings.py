@@ -380,8 +380,10 @@ class FileSettings(BaseModel):
         storage_backend: ``"local"`` (default).  ``"s3"`` / ``"gcs"`` are seams for
                          future :class:`~hachi.core.storage.StorageProvider`
                          implementations.
-        scan_hook:       ``"noop"`` (default).  ``"clamav"`` / ``"cloudmersive"`` are
-                         future :class:`~hachi.core.storage.VirusScanHook` impls.
+        scan_hook:       ``"noop"`` (default; marks uploads ``scan_status="unscanned"``),
+                         ``"clamav"`` (scans via local ``clamscan`` and fails closed with
+                         HTTP 503 if unavailable or failing), or ``"reject"`` (quarantines
+                         all uploads by policy). Unknown values fail closed with HTTP 503.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -400,7 +402,9 @@ class SearchSettings(BaseModel):
     tools (``web_search``, ``extract_url``) are registered automatically.
 
     Attributes:
-        provider:          Provider name.  ``"tavily"`` is the only built-in.
+        provider:          Provider name. Supported built-ins are ``"tavily"``
+                           (requires an API key) and opt-in ``"webrouter"``
+                           (keyless; requires ``hachi-og[webrouter]``).
                            ``None`` (default) = search tools not registered.
         max_calls_per_turn: Hard cap on outbound search/extract calls per agent turn.
                            ``0`` = disabled (no per-turn cap).

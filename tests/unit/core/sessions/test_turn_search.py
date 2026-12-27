@@ -151,7 +151,7 @@ def test_a_message_that_no_person_typed_is_not_the_users(store: SessionStore, su
 
 
 def test_a_message_is_not_the_users_until_its_origin_is_recorded(store: SessionStore) -> None:
-    """BB-381: a turn that failed before it recorded the origin left an app's text as typed."""
+    """BB-1425: a turn that failed before it recorded the origin left an app's text as typed."""
     session = store.start_session()
     store.log_message(session, "user", "Kyoto is booked.")
     before = store.turns.search("Kyoto", 1)[0]

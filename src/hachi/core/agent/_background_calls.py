@@ -1,7 +1,7 @@
 """Keep model calls that run in the background, outside a turn, under the spending caps.
 
 The execution loop checks the caps before each call of a turn. Titles, summaries, and fact
-extraction don't go through the loop, so a client from this module checks for them (BB-368).
+extraction don't go through the loop, so a client from this module checks for them (BB-1423).
 """
 
 from __future__ import annotations
