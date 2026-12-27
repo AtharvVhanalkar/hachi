@@ -63,7 +63,7 @@ The profiles hold at most 25 facts each; a save past that is refused, so the age
 
 ## Reading and recall
 
-- Per-turn recall ([ADR-0011](../architecture/adr/0011-recall-what-was-said.md)): the message you just sent is searched for in the memory files and in every past conversation.
+- Per-turn recall ([ADR-0011](../architecture/adr/0012-recall-what-was-said.md)): the message you just sent is searched for in the memory files and in every past conversation.
   Up to 5 facts and 50 messages, most of them as short excerpts, go into the per-turn (non-cached) system block, sorted by date, each with its date and who said it.
   A long message is cut to the part that matches, and messages still in the conversation aren't repeated.
   `memory.graph_recall` adds a short graph-expanded section.

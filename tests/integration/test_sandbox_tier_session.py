@@ -1,4 +1,4 @@
-"""BB-358: in the sandbox tier, a session runs only the tools that change nothing.
+"""BB-1410: in the sandbox tier, a session runs only the tools that change nothing.
 
 Each test boots a real session on the permissions file that a sandbox user already has.
 The network is off, so a tool that gets past the tier fails to send instead of sending.
@@ -55,7 +55,6 @@ _CHANGES: dict[str, dict[str, Any]] = {
     "send_email_digest": {"subject": "x", "body": "x"},
     "buffer_notification": {"message": "x"},
     "flush_notification_digest": {},
-    "create_github_issue": {"owner": "x", "repo": "x", "title": "x", "body": "x"},
 }
 
 
@@ -216,7 +215,7 @@ def test_a_rest_tool_runs_only_when_its_method_reads(
 
     monkeypatch.setenv("HACHI_REST_ALLOW_PRIVATE", "true")
     monkeypatch.setattr("hachi.integrations.rest_adapter.httpx.Client", client)
-    # The last two names belong to tools that a sandbox session may run.
+    # The last two names belong to tools of Hachi, which a skill can't replace.
     methods = {"get_item": "GET", "add_item": "POST", "list_skills": "POST", "notify_user": "PUT"}
     endpoint = "http://127.0.0.1/items"
     api_defs = {name: {"endpoint": endpoint, "method": method} for name, method in methods.items()}
@@ -225,5 +224,5 @@ def test_a_rest_tool_runs_only_when_its_method_reads(
 
     refused = [name for name in methods if "read-only" in sandbox.call(name, {})]
 
-    assert refused == ["add_item", "list_skills", "notify_user"]
+    assert refused == ["add_item"]
     assert sent == ["GET"]

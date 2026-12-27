@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 from hachi.core.config import read_env
 from hachi.core.llm import Message
+from hachi.core.memory._rewind import HistoryRewindMixin
 
 if TYPE_CHECKING:
     from hachi.core.memory._conversation import IterationState
@@ -206,9 +207,10 @@ def extract_facts(
         ``"extracted_typed:2"`` or ``"skipped:no_writer"``.
     """
     from hachi.core.llm import Message as _LLMMessage
+    from hachi.core.llm import UnconfiguredLLMClient as _UnconfiguredLLMClient
 
-    if not read_env("ANTHROPIC_API_KEY"):
-        logger.debug("extract_facts: ANTHROPIC_API_KEY not set; skipping")
+    if llm_client is None or isinstance(llm_client, _UnconfiguredLLMClient):
+        logger.debug("extract_facts: no configured llm_client; skipping")
         return "skipped:no_api_key"
 
     if not text or len(text.strip()) < 10:
@@ -395,7 +397,7 @@ class TaskRecord:
         return f"[{self.skill_name}] {self.user_query} → {self.summary}"
 
 
-class MemoryManager:
+class MemoryManager(HistoryRewindMixin):
     """Production-grade session memory for the Hachi agent.
 
     Responsibilities:
