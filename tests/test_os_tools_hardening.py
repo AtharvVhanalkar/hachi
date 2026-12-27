@@ -399,12 +399,14 @@ def test_run_shell_script_denied_at_guided_tier(tmp_path: Path) -> None:
 
 
 def test_notifier_windows_dispatch_is_non_blocking() -> None:
-    """Windows toast must return before the PowerShell call ends (daemon thread)."""
+    """BB-1150: the Windows toast must return before the PowerShell call ends (daemon thread)."""
+    started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def _slow_runner(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:  # type: ignore[override]
         # Hold the call like the ~4.5s PowerShell balloon wait, until the test releases it.
+        started.set()
         release.wait(timeout=5)
         finished.set()
         return subprocess.CompletedProcess(cmd, 0)
@@ -418,6 +420,7 @@ def test_notifier_windows_dispatch_is_non_blocking() -> None:
         # The call must return while the simulated subprocess is still running.
         assert not finished.is_set(), "send() waited for the PowerShell call to end"
         assert "queued" in result.lower()
+        assert started.wait(timeout=5), "the PowerShell call never ran"
     finally:
         release.set()
 
@@ -461,7 +464,7 @@ def test_notifier_windows_user_content_via_env_vars_not_interpolated() -> None:
 
 
 def test_notifier_prewarm_does_not_block(tmp_path: Path) -> None:
-    """DesktopNotifier constructor must return before the prewarm call ends on Windows."""
+    """BB-1150: on Windows, the DesktopNotifier constructor must not wait for the prewarm call."""
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -472,16 +475,16 @@ def test_notifier_prewarm_does_not_block(tmp_path: Path) -> None:
         finished.set()
         return subprocess.CompletedProcess(cmd, 0)
 
-    # Prewarm only runs with the default runner, so replace that one.
+    # Prewarm only runs with the default runner, so replace the subprocess call under it.
     try:
         with (
             mock.patch("sys.platform", "win32"),
-            mock.patch("hachi.core.devices._notifier._default_runner", _slow_runner),
+            mock.patch("subprocess.run", _slow_runner),
         ):
             DesktopNotifier(prewarm=True)
 
-        assert not finished.is_set(), "the constructor waited for the prewarm call to end"
-        assert started.wait(timeout=5), "the prewarm call never ran"
+            assert not finished.is_set(), "the constructor waited for the prewarm call to end"
+            assert started.wait(timeout=5), "the prewarm call never ran"
     finally:
         release.set()
 

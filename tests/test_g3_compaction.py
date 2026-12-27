@@ -82,10 +82,10 @@ def _fill_to_trigger(mm: MemoryManager, extra: int = 1) -> None:
 
 
 def test_prepare_for_turn_does_not_block_on_llm(tmp_path):
-    """prepare_for_turn() must not call the LLM, even when compaction is due.
+    """BB-1150: neither compaction nor prepare_for_turn() may call the LLM.
 
-    The compaction summary goes on the job queue instead of the hot path, so neither
-    _sliding_window_compact() nor prepare_for_turn() may call the slow LLM client.
+    The compaction summary goes on the job queue instead of the hot path, so the
+    slow LLM client must not be called by _sliding_window_compact() or by the next turn.
     Counting the calls proves that without comparing the time with a short limit.
     """
     slow_client = _SlowLLMClient(sleep_seconds=2.0)
