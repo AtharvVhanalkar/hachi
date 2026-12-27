@@ -19,6 +19,9 @@ ProviderKind = Literal[
 ]
 PermissionTier = Literal["sandbox", "guided", "unrestricted"]
 
+# The model when nobody chose one. _PROVIDER_DEFAULTS has those of the other providers.
+DEFAULT_MODEL = "claude-haiku-5-5"
+
 
 class ConfigMeta(BaseModel):
     """The config file's version, and whether it was imported from a legacy file."""
@@ -46,7 +49,7 @@ class ProviderSettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     kind: ProviderKind = "anthropic"
-    model: str = "claude-haiku-4-5"
+    model: str = DEFAULT_MODEL
     base_url: str | None = None
     api_key_ref: str | None = None
     api_key_env: str | None = None
@@ -66,10 +69,11 @@ class ProviderSettings(BaseModel):
 class AskBeforeSettings(BaseModel):
     """User-facing "Ask before…" confirmation preferences.
 
-    Each flag controls whether the agent must pause and ask for confirmation
-    before a class of sensitive action. These are surfaced in the web UI
-    (Settings → Permissions & safety) and persisted to ``settings.toml`` so they
-    survive a reload. ``True`` = ask first (safer); ``False`` = proceed silently.
+    A flag that is on makes Hachi ask before a class of action in every permission tier, and
+    refuse the action when nobody can answer. A flag that is off adds nothing: what the tier
+    asks about or refuses stays that way. ``AskBefore`` in ``hachi.core.security`` enforces
+    ``network_egress`` and ``delete_files``. The web UI shows the flags in Settings →
+    Permissions & safety.
 
     The keys mirror the toggle ids the frontend sends, so a single
     ``PUT /config/permissions`` round-trips the panel state.
@@ -77,11 +81,11 @@ class AskBeforeSettings(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    # Ask before a single task spends over the per-task cost cap.
+    # Nothing reads this one. A task always stops at its cost cap.
     spend_over_threshold: bool = True
-    # Ask before any tool sends data off the local machine (network egress).
+    # Ask before a tool or a command sends data off this machine. Opening a page doesn't count.
     network_egress: bool = True
-    # Ask before deleting files.
+    # Ask before a tool or a command deletes files.
     delete_files: bool = True
 
 
@@ -102,6 +106,7 @@ class MemorySettings(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    # Has no effect: Hachi always saves conversations (BB-609). Saved files name it.
     enable_session_history: bool = True
     enable_semantic_memory: bool = True
     # Download the ~90 MB embedding model when semantic memory first embeds text.
@@ -136,7 +141,7 @@ class LimitsSettings(BaseModel):
     (rather than written to a key nothing reads).
 
     Field semantics:
-        max_daily_cost_usd:   Rolling calendar-day total spend cap (local date).
+        max_daily_cost_usd:   Total spend cap for one calendar day (UTC).
                               Exposed to the frontend as ``daily_cap_usd``.
         max_session_cost_usd: Per-individual-session cumulative cap.
         max_turn_cost_usd:    Per-turn cap (frontend: ``per_task_cap_usd``).
@@ -307,10 +312,8 @@ class EvalReportSettings(BaseModel):
 class VoiceSettings(BaseModel):
     """Optional ``[voice]`` config section for the voice platform.
 
-    Provides STT/TTS configuration with the established HACHI_STT_* / HACHI_TTS_*
-    env-var precedence as the fallback.  All fields are optional; when absent the
-    :class:`~hachi.core.providers.speech.OpenAICompatibleSpeechProvider` reads
-    directly from the env vars (same precedence order, back-compat guaranteed).
+    All fields are optional.  Without a key here, the HACHI_STT_* and HACHI_TTS_* env
+    vars apply, and then the OpenAI-compatible provider that the settings name for chat.
 
     Attributes:
         stt_model: Whisper model name (e.g. ``"whisper-1"``).
@@ -350,17 +353,18 @@ class RoutingSettings(BaseModel):
     synthesizes back-compat behavior (single model for every capability).
 
     Attributes:
-        default_model: The fallback / session model id.
+        default_model: The fallback / session model id. None follows the provider's model, also
+            after that changes.
         auto: When ``True``, derive smart-default policy from the registry (A1).
         capabilities: Explicit ordered candidate list per capability name.
-        model_overrides: Extra :class:`~hachi.core.llm.ModelDescriptor`
-            dicts to register (highest precedence in the registry).
+        model_overrides: What Hachi should know about a model, such as its price, as in an
+            entry of ``model-registry.json``. A key that is left out keeps its value.
         resilience: Retry / circuit-breaker settings.
     """
 
     model_config = ConfigDict(extra="ignore")
 
-    default_model: str = "claude-haiku-4-5"
+    default_model: str | None = None
     auto: bool = False
     capabilities: dict[str, list[str]] = Field(default_factory=dict)
     model_overrides: list[Any] = Field(default_factory=list)

@@ -11,11 +11,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
+
 from hachi.core.config._first_start import _read_table
-from hachi.core.config._loader import read_env, write_tier_setting
+from hachi.core.config._loader import read_env
 from hachi.core.config._paths import get_hachi_paths
+from hachi.core.config._saved_settings import write_tier_setting
+from hachi.core.config._settings import PermissionsSettings
 from hachi.core.config._settings_problems import SettingsFileError
-from hachi.core.security import PermissionGate, read_permissions_tier, set_permissions_tier
+from hachi.core.security import (
+    AskBefore,
+    PermissionGate,
+    lock_permissions,
+    read_permissions_tier,
+    require_one_item,
+    set_permissions_tier,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -80,7 +91,7 @@ def permissions_in_force(
     file = _read_file_source(path)
 
     limits = [source.tier for source in (settings, environment) if source.speaks]
-    gate = PermissionGate(path, at_most=limits)
+    gate = PermissionGate(path, at_most=limits, asks=_read_switches(paths))
     sources = [source for source in (settings, environment, file) if source.speaks]
     if all(source.tier == gate.tier for source in sources if source.problem != _MISSING):
         # A missing file is the sandbox tier too, so it disagrees only with a looser setting.
@@ -109,12 +120,27 @@ def write_missing_permissions(
     path.write_text(generate_permissions_og(tier), encoding="utf-8")
 
 
+def read_folder_answer(answer: object) -> list[str] | None:
+    """Return the allowed folders that a setup plan names, or None if it names none.
+
+    Raises:
+        GrantError: If the permissions file can't hold one of them.
+    """
+    if not isinstance(answer, list):
+        return None
+    folders = [str(folder) for folder in answer if str(folder).strip()]
+    for folder in folders:
+        require_one_item(folder)
+    return folders or None
+
+
 def save_permission_tier(
     tier: str,
     folders: Sequence[str] | None = None,
     *,
     permissions_file: Path | None = None,
     paths: HachiPaths | None = None,
+    from_scratch: bool = False,
 ) -> TierChange:
     """Save the tier the user chose in the permissions file and in settings.toml.
 
@@ -123,18 +149,33 @@ def save_permission_tier(
         folders: The allowed folders, if the user chose them too.
         permissions_file: The permissions file, if it isn't the one in *paths*.
         paths: The Hachi folders to use. Defaults to the platform folders.
+        from_scratch: Whether to drop the user's earlier rules.
 
     Returns:
         Which of the user's earlier rules were kept.
 
     Raises:
         SettingsFileError: If settings.toml can't be read. Nothing is saved then.
+        GrantError: If the permissions file can't be changed. Nothing is saved then.
     """
     paths = paths or get_hachi_paths()
-    _read_table(paths.global_config_toml)
-    change = set_permissions_tier(permissions_file or paths.permissions_file, tier, folders)
-    write_tier_setting(tier, paths)
+    path = permissions_file or paths.permissions_file
+    # Both files change under the lock, so that two choices at once can't leave them different.
+    with lock_permissions(path):
+        _read_table(paths.global_config_toml)
+        change = set_permissions_tier(path, tier, folders, from_scratch=from_scratch)
+        write_tier_setting(tier, paths)
     return change
+
+
+def _read_switches(paths: HachiPaths) -> AskBefore:
+    """Return the saved switches, which are on unless the settings clearly turn them off."""
+    try:
+        permissions = _read_table(paths.global_config_toml).get("permissions", {})
+        saved = PermissionsSettings.model_validate(permissions).ask_before
+    except (SettingsFileError, ValidationError):
+        return AskBefore(sending=True, deleting=True)
+    return AskBefore(sending=saved.network_egress, deleting=saved.delete_files)
 
 
 def _read_settings_source(paths: HachiPaths) -> _Source:
