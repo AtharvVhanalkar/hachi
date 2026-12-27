@@ -659,6 +659,33 @@ tests/integration/test_older_copies_of_a_key.py,Security & Trust
 tests/unit/tools/test_questions_about_several_files.py,Files & Workspace
 tests/integration/test_pictures_after_failures.py,LLM & Providers
 tests/integration/test_pictures_and_fallbacks.py,LLM & Providers
+tests/unit/core/agent/test_unknown_tools.py,Agent Orchestration
+tests/unit/tools/test_questions_about_amounts.py,Files & Workspace
+tests/unit/tools/test_amounts_with_units.py,Files & Workspace
+tests/unit/tools/test_codes_like_amounts.py,Files & Workspace
+tests/unit/tools/test_second_answers.py,Files & Workspace
+tests/unit/tools/test_conditions_about_amounts.py,Files & Workspace
+tests/unit/tools/test_words_among_numbers.py,Files & Workspace
+tests/unit/tools/test_questions_about_lines.py,Files & Workspace
+tests/unit/tools/test_refused_file_commands.py,Files & Workspace
+tests/unit/tools/test_forgetting_messages.py,Files & Workspace
+tests/unit/core/storage/test_word_forms.py,Memory & Context
+tests/unit/core/runtime/test_same_facts.py,Memory & Context
+tests/unit/tools/test_needless_refusals.py,Files & Workspace
+tests/unit/tools/test_names_of_columns.py,Files & Workspace
+tests/unit/tools/test_amounts_in_brackets.py,Files & Workspace
+tests/unit/tools/test_unclear_amounts.py,Files & Workspace
+tests/unit/tools/test_times_and_durations.py,Files & Workspace
+tests/unit/tools/test_unknown_units.py,Files & Workspace
+tests/unit/tools/test_hours_or_minutes.py,Files & Workspace
+tests/unit/tools/test_dates_in_files.py,Files & Workspace
+tests/unit/core/memory/test_known_facts.py,Memory & Context
+tests/unit/tools/test_ways_to_write_a_date.py,Files & Workspace
+tests/unit/tools/test_dates_beside_versions.py,Files & Workspace
+tests/unit/tools/test_questions_about_today.py,Files & Workspace
+tests/unit/tools/test_dates_without_a_name.py,Files & Workspace
+tests/unit/tools/test_words_among_dates.py,Files & Workspace
+tests/unit/tools/test_empty_cells_first.py,Files & Workspace
 tests/e2e/test_first_run.py,CLI & Terminal UI
 tests/integration/test_session_rewind.py,Memory & Context
 tests/integration/test_session_turn_ids.py,API & Gateway

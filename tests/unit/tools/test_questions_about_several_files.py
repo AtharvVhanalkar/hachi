@@ -371,3 +371,122 @@ def test_a_question_that_calls_itself_comes_to_an_end(desk: _Desk) -> None:
     sql = "WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT x FROM n LIMIT 3"
 
     assert _rows(desk.ask("jan.csv", sql)) == ["1", "2", "3"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "last"),
+    [
+        (
+            "SELECT 'Jan' AS month, * FROM \"jan.csv\" UNION ALL SELECT 'Feb', * FROM \"feb.csv\"",
+            "Feb,2026-02-01,Ann,80.50",
+        ),
+        (
+            "SELECT *, 'jan' AS source FROM \"jan.csv\" UNION ALL SELECT *, 'feb' FROM \"feb.csv\"",
+            "2026-02-01,Ann,80.50,feb",
+        ),
+        ("SELECT * FROM data UNION ALL SELECT 'Total', '', COUNT(*) FROM data", "Total,,2"),
+    ],
+)
+def test_only_the_first_select_has_to_name_a_label(desk: _Desk, sql: str, last: str) -> None:
+    """BB-838: a label or a total row was called a column in another order."""
+    answer = desk.ask("jan.csv", sql, "all.csv")
+
+    assert answer.startswith("Saved"), answer
+    assert last in desk.read("all.csv").splitlines()
+
+
+def test_columns_are_not_mixed_by_a_with_inside_of_brackets(desk: _Desk) -> None:
+    desk.put("mar.csv", "date,amount,customer\n2026-03-01,5.00,Bo\n")
+    both = 'WITH a AS (SELECT * FROM "jan.csv"), b AS (SELECT * FROM "mar.csv")'
+    sql = f"SELECT * FROM ({both} SELECT * FROM a UNION ALL SELECT * FROM b)"
+
+    assert "same order" in desk.ask("jan.csv", sql, "all.csv")
+
+
+@pytest.mark.parametrize(
+    ("cells", "sql", "expected"),
+    [
+        (["+49 170 1234567", "+49 30 5550142"], "MAX(x)", "+49 30 5550142"),
+        (["0041", "0042"], "MAX(x)", "0042"),
+        (["01067", "01069"], "MIN(x)", "01067"),
+        (["+1200.00", "20.50"], "SUM(x)", "1220.5"),
+        (["12.50 €", "2.00 €"], "SUM(x)", "14.5"),
+        (["5%", "7%"], "AVG(x)", "6"),
+    ],
+)
+def test_what_sqlite_reads_right_is_answered(
+    desk: _Desk, cells: list[str], sql: str, expected: str
+) -> None:
+    """BB-839: the latest phone number and invoice number were refused as amounts."""
+    desk.put("a.csv", "x\n" + "\n".join(cells) + "\n")
+
+    assert _rows(desk.ask("a.csv", f"SELECT {sql} AS found FROM data"))[-1] == expected
+
+
+def test_amounts_that_were_made_numbers_keep_their_name(desk: _Desk) -> None:
+    """BB-839: the refusal told the model to do what it had just done."""
+    desk.put("bank.csv", 'text,amount\nRent,"1,200.00"\nTea,20.00\n')
+    clean = "SELECT text, CAST(REPLACE(amount, ',', '') AS REAL) AS amount FROM data"
+
+    answer = desk.ask("bank.csv", f"WITH c AS ({clean}) SELECT SUM(amount) AS total FROM c")
+
+    assert _rows(answer) == ["1220"]
+    assert "to_number" in desk.ask("bank.csv", "SELECT SUM(amount) AS amount FROM data")
+
+
+def test_a_sign_in_front_of_an_amount_is_no_obstacle(desk: _Desk) -> None:
+    """CAST makes 0 of $1,200.00."""
+    desk.put("bank.csv", 'text,amount\nRent,"$1,200.00"\nTea,"$20.00"\n')
+
+    assert "which is 1200 for '$1,200.00'" in desk.ask("bank.csv", "SELECT SUM(amount) FROM data")
+    assert _rows(desk.ask("bank.csv", "SELECT SUM(to_number(amount)) FROM data")) == ["1220"]
+
+
+def test_a_check_for_a_missing_value_compares_nothing(desk: _Desk) -> None:
+    desk.put("old.csv", _OLD)
+    desk.put("new.csv", _NEW)
+    both = 'SELECT * FROM "old.csv" UNION ALL SELECT * FROM "new.csv"'
+
+    answer = desk.ask("old.csv", f"SELECT * FROM ({both}) WHERE id IS NOT NULL", "all.csv")
+
+    assert answer.startswith("Saved 6 rows")
+    assert "CAST" in desk.ask("old.csv", f"SELECT * FROM ({both}) WHERE id = 101")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH p AS ({both}) SELECT a.id FROM p a LEFT JOIN p b ON a.id = b.id WHERE b.id IS NULL",
+        "SELECT x.id FROM ({both}) x JOIN ({both}) y USING (id)",
+        "SELECT x.id FROM ({both}) x NATURAL JOIN ({both}) y",
+        "SELECT SUM(CASE WHEN id = 101 THEN 1 END) AS found FROM ({both})",
+        "SELECT SUM(101 = p.id) AS found FROM ({both}) p",
+        "SELECT '101' IN ({ids}) AS found FROM lines",
+        "SELECT number FROM lines WHERE text NOT IN ({ids})",
+        "SELECT COUNT(*) OVER (PARTITION BY id) AS found FROM ({both})",
+        "SELECT MAX(p.id) AS found FROM ({both}) p",
+    ],
+)
+def test_each_way_to_compare_is_refused_for_mixed_kinds(desk: _Desk, sql: str) -> None:
+    """BB-849: a join found nothing for 101 in one file and '101' in the other one."""
+    desk.put("old.csv", _OLD)
+    desk.put("new.csv", _NEW)
+    both = 'SELECT * FROM "old.csv" UNION ALL SELECT * FROM "new.csv"'
+
+    answer = desk.ask("old.csv", sql.format(both=both, ids=both.replace("*", "id")))
+
+    assert '"id" has numbers in one SELECT and texts in another' in answer
+
+
+def test_prices_are_compared_as_numbers(desk: _Desk) -> None:
+    """BB-838: as texts, 80.50 and 80.5 were different prices."""
+    desk.put("old.csv", "sku,price\nA1,80.50\nA2,7.00\n")
+    desk.put("new.csv", "sku,price\nA1,80.50\nA2,on request\n")
+
+    answer = desk.ask("old.csv", 'SELECT * FROM "new.csv" EXCEPT SELECT * FROM "old.csv"')
+
+    assert "Use to_number(...) for this column" in answer
+    assert "AS TEXT" not in answer
+    price = "sku, to_number(price) AS price"
+    changed = f'SELECT {price} FROM "new.csv" EXCEPT SELECT {price} FROM "old.csv"'
+    assert _rows(desk.ask("old.csv", f"SELECT sku FROM ({changed})")) == ["A2"]

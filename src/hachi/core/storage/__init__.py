@@ -66,7 +66,6 @@ if TYPE_CHECKING:
     from hachi.core.storage._full_text import (
         FTS_TOKENIZER,
         find_excerpt,
-        find_words,
         match_any_word,
         read_words,
         split_unspaced,
@@ -74,6 +73,13 @@ if TYPE_CHECKING:
     )
     from hachi.core.storage._live_marks import LiveMarks
     from hachi.core.storage._migrations import apply_migrations
+    from hachi.core.storage._word_forms import (
+        find_words,
+        has_same_words,
+        holds_most,
+        read_content,
+        read_names,
+    )
 
 _EXPORTS = {
     "ChecksumError": "_atomic_io",
@@ -119,7 +125,11 @@ _EXPORTS = {
     "find_extractor": "_files",
     "FTS_TOKENIZER": "_full_text",
     "find_excerpt": "_full_text",
-    "find_words": "_full_text",
+    "find_words": "_word_forms",
+    "has_same_words": "_word_forms",
+    "holds_most": "_word_forms",
+    "read_content": "_word_forms",
+    "read_names": "_word_forms",
     "match_any_word": "_full_text",
     "read_words": "_full_text",
     "split_unspaced": "_full_text",
@@ -165,6 +175,8 @@ __all__ = [
     "find_excerpt",
     "find_extractor",
     "find_words",
+    "has_same_words",
+    "holds_most",
     "is_damage",
     "is_damaged_database",
     "is_document",
@@ -172,7 +184,9 @@ __all__ = [
     "lock_to_replace",
     "match_any_word",
     "quarantine_corrupt_file",
+    "read_content",
     "read_lines",
+    "read_names",
     "read_words",
     "resolve_media_type",
     "resolve_scanner",

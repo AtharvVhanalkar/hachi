@@ -5,37 +5,118 @@ from __future__ import annotations
 import csv
 import io
 import re
-import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
 
+from hachi.tools._amounts import (
+    DATE,
+    NUMBER,
+    AmountFinder,
+    describe_conversion,
+    describe_reading,
+    is_amount,
+    is_missing,
+    read_unit,
+)
+from hachi.tools._dates import DateFinder
+from hachi.tools._parts_of_amounts import describe_clock
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Set as AbstractSet
+
+    from hachi.tools._amounts import Sign
 
 _MOST_COLUMNS = 500
+_MOST_CHARS_SHOWN = 30
 _ROWS_TO_COMPARE = 20
 _CHARS_TO_COMPARE = 65_536
 _CELLS_TO_LOOK_AT = 1_000
+_MOST_WORDS = 20  # Different ones among amounts, such as TBD, free, and on request.
 
 _SHEET = "# Sheet: "
 _SEPARATORS = "\t;|,"  # The first one wins if several fit, because 1,5 can be a number.
-_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,2})?")
-_THOUSANDS = re.compile(r"-?[1-9][0-9]{0,2}(?:\.[0-9]{3})+")
+THOUSANDS = re.compile(r"-?[1-9][0-9]{0,2}(?:\.[0-9]{3})+")
 _VERSION = re.compile(
     r"(?i:(?<![a-z])(?:versions?|releases?|ver)(?![a-z]))|(?<=[a-z])(?:Version|Release)(?![a-z])"
 )
-_DATE = re.compile(r"[0-9][-/:][0-9]|[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4}")
 _MONTH = re.compile(
     r"(?:(?:0?[1-9]|1[0-2])[-./])?(?:19|20)[0-9]{2}|(?:19|20)[0-9]{2}[-/][01]?[0-9]"
 )
-_UP_TO_A_DATE = re.compile(rf".*?(?:{_DATE.pattern})[0-9./:-]*")
+_UP_TO_A_DATE = re.compile(rf".*?(?:{DATE.pattern})[0-9./:-]*")
 _PLAIN_NAME = re.compile(r"[^\W\d]\w*")
-_AMOUNT_SIGNS = re.compile(r"[0-9.,'%+()\-\s]")
-_CURRENCIES = frozenset({"EUR", "USD", "INR", "GBP", "RS", "CHF", "JPY", "CNY", "KR", "CR", "DR"})
-_NO_VALUE = frozenset({"", "-", "n/a", "na", "nan", "none", "null"})
+# SQLite doesn't take these as a name without quotes.
+_SQL_WORDS = frozenset(
+    {
+        "add",
+        "all",
+        "alter",
+        "and",
+        "as",
+        "autoincrement",
+        "between",
+        "case",
+        "cast",
+        "check",
+        "collate",
+        "commit",
+        "constraint",
+        "create",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "default",
+        "deferrable",
+        "delete",
+        "distinct",
+        "drop",
+        "else",
+        "escape",
+        "except",
+        "exists",
+        "foreign",
+        "from",
+        "group",
+        "having",
+        "in",
+        "index",
+        "insert",
+        "intersect",
+        "into",
+        "is",
+        "isnull",
+        "join",
+        "limit",
+        "not",
+        "nothing",
+        "notnull",
+        "null",
+        "on",
+        "or",
+        "order",
+        "primary",
+        "raise",
+        "references",
+        "returning",
+        "select",
+        "set",
+        "table",
+        "then",
+        "to",
+        "transaction",
+        "union",
+        "unique",
+        "update",
+        "using",
+        "values",
+        "when",
+        "where",
+    }
+)
 _MOSTLY = 0.9
+_HALF = 0.5
 
 
 @dataclass
@@ -52,28 +133,50 @@ class Column:
     date: str = ""  # The first cell with a date or a time, if it is among the first cells.
     grouped: str = ""
     is_code: bool = False  # Whether 3.1 and 3.10 are different here.
+    is_named_version: bool = False
+    writing: AmountFinder = field(default_factory=AmountFinder)
+    decimal: Sign | None = None  # The sign before the decimals, if the amounts tell.
+    gaps: set[str] = field(default_factory=set)  # The texts in its cells without a value.
+    words: int = 0  # How many cells have no digit, such as TBD.
+    different_words: set[str] = field(default_factory=set)
+    has_mixed_cells: bool = False  # Whether some have digits, but are no amount, such as 12a.
+    dates: DateFinder = field(default_factory=DateFinder)
 
     def add(self, cell: str) -> None:
         """Count a cell, which has no spaces around it."""
-        if _is_missing(cell):
+        if is_missing(cell):
+            self.gaps.add(cell.lower())
             return
         self.values += 1
-        if _NUMBER.fullmatch(cell):
+        if NUMBER.fullmatch(cell):
             self.numbers += 1
             if "." in cell:
                 self.points += 1
-                self.groups += _THOUSANDS.fullmatch(cell) is not None
+                self.groups += THOUSANDS.fullmatch(cell) is not None
                 self.grouped = self.grouped or cell
-        elif self.values <= _CELLS_TO_LOOK_AT:
+            return
+        if self.values <= _CELLS_TO_LOOK_AT or not self.dates.is_empty:
+            self.dates.add(cell)
+        if not self.has_mixed_cells:
+            is_word = not any(map(str.isdigit, cell))
+            self.words += is_word
+            if is_word and len(self.different_words) < _MOST_WORDS:
+                self.different_words.add(cell)
+            self.has_mixed_cells = not is_word and not is_amount(cell)
+        if self.values <= _CELLS_TO_LOOK_AT:
             self._look_at(cell)
-        elif not self.amount and _is_amount(cell):
-            self.amount = cell
+        else:
+            if not self.amount and is_amount(cell):
+                self.amount = cell
+            if not self.writing.others:  # Otherwise, it isn't a column of amounts.
+                self.writing.add(cell)
 
     def _look_at(self, cell: str) -> None:
-        if _is_amount(cell):
+        self.writing.add(cell)
+        if is_amount(cell):
             self.amounts += 1
             self.amount = self.amount or cell
-        elif not self.date and _DATE.search(cell):
+        if not self.date and DATE.search(cell):
             self.date = cell
 
     @property
@@ -81,38 +184,125 @@ class Column:
         return 0 < self.numbers == self.values and not self.is_code
 
     @property
+    def is_date(self) -> bool:
+        """Whether at least half of its values are dates, and it is clear how they are written."""
+        return self.dates.are_dates(self.values, is_named_version=self.is_named_version)
+
+    @property
+    def has_words_among_dates(self) -> bool:
+        """Whether it is a column of dates in which some cells have a word, such as ``n/a``."""
+        return self.is_date and (self.dates.has_words or any(self.gaps))
+
+    @property
     def seems_a_number(self) -> bool:
         """Whether it counts as text, although some of its values are numbers or amounts."""
         return bool(self.numbers or self.amount) and not self.is_number and not self.is_code
 
     @property
+    def is_amount(self) -> bool:
+        """Whether it holds nothing but numbers and amounts, and it is clear what they are."""
+        is_clear = self.decimal is not None or not self.writing.is_unclear
+        return self.seems_a_number and bool(self.amount) and self.writing.is_readable() and is_clear
+
+    @property
     def has_mostly_amounts(self) -> bool:
         """Whether it holds amounts for people, and not texts of which some look like one."""
         first = min(self.values, _CELLS_TO_LOOK_AT)
-        return bool(self.amount) and self.amounts + self.numbers >= first * _MOSTLY
+        # Two units that can be converted are no accident, so 3 stone beside them is a weight too.
+        are_measured = len(self.writing.known_units) > 1 and not self.writing.mixes_measures
+        least = first * (_HALF if are_measured else _MOSTLY)
+        is_most = bool(self.amount) and self.amounts + self.numbers >= least
+        return is_most or self.has_words
 
-    def finish(self, name: str, separator: str) -> None:
+    @property
+    def mixes_measures(self) -> bool:
+        """Whether all its values have a unit, and these can't be converted: ``5 kg`` and ``2 l``.
+
+        It is a text for the order and for comparisons, but its numbers can't be added up.
+        """
+        return self.writing.mixes_measures and not self.writing.others
+
+    @property
+    def has_words(self) -> bool:
+        """Whether it holds numbers or amounts, and fewer words, such as TBD in most cells."""
+        amounts = self.values - self.words
+        has_few = self.words <= amounts or len(self.different_words) < min(amounts, _MOST_WORDS)
+        return self.seems_a_number and not self.has_mixed_cells and self.words > 0 and has_few
+
+    @property
+    def signs(self) -> set[Sign]:
+        """The signs that are certainly before decimals in it."""
+        found: set[Sign] = {"."} if self.points > self.groups or self.writing.only_point else set()
+        return found | {","} if self.writing.only_comma else found
+
+    def finish(self, name: str, separator: str, signs: AbstractSet[Sign]) -> None:
         """Name the column, and look again at what seems to be a number.
 
         A file with semicolons comes from a country that writes 1,5 and 1.200.
+
+        Args:
+            name: Its name.
+            separator: What is between two cells.
+            signs: The signs that are certainly before decimals in the file.
         """
         self.name = name
-        self.is_code = self.points > 0 and bool(_VERSION.search(name))
-        if separator == ";" and 0 < self.points == self.groups:
+        self.is_named_version = bool(_VERSION.search(name))
+        self.is_code = self.points > 0 and self.is_named_version
+        usual: Sign = "," if separator == ";" or signs == {","} else "."
+        if usual == "," and 0 < self.points == self.groups and signs != {"."}:
             self.amount, self.amounts, self.numbers = self.grouped, self.numbers, 0
+        self.writing.only_point += self.points - self.groups
+        self.writing.with_point += self.groups
+        self.writing.example = self.writing.example or self.grouped
+        is_known = signs == {usual} or not (signs or self._can_have_three_decimals(usual))
+        self.decimal = self.writing.find_decimal(usual if is_known else None)
+        if self.numbers:
+            self.writing.units[None] += self.numbers
+        self.has_mixed_cells = self.has_mixed_cells or self.writing.is_named_only
+        if self.writing.mixes_measures or self.writing.is_named_only:
+            self.amount, self.amounts = "", 0
+
+    def _can_have_three_decimals(self, usual: Sign) -> bool:
+        """Return whether each cell is like 52.520, which can be a latitude or a weight."""
+        is_money = any(unit.is_money for unit in self.writing.known_units)
+        return usual == "," and not is_money and self.writing.with_point == self.values
 
     def describe(self) -> str:
-        name = self.name if _PLAIN_NAME.fullmatch(self.name) else quote(self.name)
+        name = show_name(self.name)
+        if self.is_date and self.dates.example:
+            use = self.dates.advise(name)
+            return f"{name} (dates; to sort, compare, or calculate use {use})"
         if self.is_number:
             return f"{name} (number)"
+        if self.is_amount:
+            return f"{name} (amounts, sorted by their value; to calculate use {self.advise()})"
         if self.numbers and not self.is_code:
-            return f"{name} (text, because only {self.numbers} of {self.values} are numbers)"
+            use = f"; to calculate use {self.advise()}" if self.amount else ""
+            return f"{name} (text, because only {self.numbers} of {self.values} are numbers{use})"
         if self.amount:
-            return (
-                f"{name} (text such as {self.amount[:30]!r}, so use REPLACE and CAST before "
-                "you calculate)"
-            )
+            return f"{name} (text; to calculate use {self.advise()})"
         return name
+
+    def advise(self) -> str:
+        """Return how a question gets the numbers in the amounts of this column."""
+        if len(units := self.writing.known_units) > 1:
+            use = describe_conversion(show_name(self.name), units)
+            others = f"all but texts such as {self.writing.other[:_MOST_CHARS_SHOWN]!r}"
+            return use.replace("all of them", others) if self.writing.others else use
+        if self.writing.mixes_clocks:
+            return describe_clock(show_name(self.name), self.writing.open_clock)
+        if not self.amount:
+            return f"to_number({show_name(self.name)})"
+        is_unclear = self.writing.is_unclear and self.decimal is None
+        example = self.writing.example if is_unclear else self.writing.below_zero or self.amount
+        return describe_reading(show_name(self.name), example, self.decimal, is_unclear=is_unclear)
+
+
+def choose_kind(column: Column) -> str:
+    """Return what SQLite is told about a column when its table is made."""
+    if column.is_number:
+        return "NUMERIC"
+    return "TEXT COLLATE amount" if column.is_amount else "TEXT"
 
 
 class Row(NamedTuple):
@@ -241,8 +431,9 @@ def _measure(table: Table) -> bool:
     else:
         _count_row(table, head)
     names = _name_columns(head if table.heading else [], len(table.columns))
+    signs = {sign for column in table.columns for sign in column.signs}
     for column, name in zip(table.columns, names, strict=True):
-        column.finish(name, table.separator)
+        column.finish(name, table.separator, signs)
     return len(table.columns) <= _MOST_COLUMNS
 
 
@@ -262,7 +453,7 @@ def _holds_names(cells: Sequence[str], table: Table) -> bool:
 
 
 def _looks_like_a_value(cell: str) -> bool:
-    is_number = _NUMBER.fullmatch(cell) or _is_amount(cell) or _DATE.search(cell)
+    is_number = NUMBER.fullmatch(cell) or is_amount(cell) or DATE.search(cell)
     return bool(is_number) and not _MONTH.fullmatch(cell)
 
 
@@ -272,27 +463,22 @@ def _is_value(cell: str, column: Column) -> bool:
     A number is one, except a year or a month. ``65+``, ``7%``, and a date can be names, so they
     are only values above others that are written like them.
     """
-    if _is_missing(cell) or _MONTH.fullmatch(cell):
+    if is_missing(cell) or _MONTH.fullmatch(cell):
         return False
-    if _DATE.search(cell):
+    if DATE.search(cell):
         return _show_date_form(cell) == _show_date_form(column.date)
-    if _NUMBER.fullmatch(cell):
+    if NUMBER.fullmatch(cell):
         return True
-    if not _is_amount(cell):
+    if not is_amount(cell):
         return False
-    unit = _read_unit(cell)
-    return not unit or unit == _read_unit(column.amount)
+    unit = read_unit(cell)
+    return not unit or unit == read_unit(column.amount)
 
 
 def _show_date_form(cell: str) -> str:
     """Return how a cell is written up to its date, such as ``a 0.0.0`` for ``Mon 02.01.2026``."""
     found = _UP_TO_A_DATE.match(cell)
     return re.sub(r"[0-9]+", "0", re.sub(r"[^\W\d]+", "a", found[0])) if found else ""
-
-
-def _read_unit(amount: str) -> str:
-    """Return what is beside the number in an amount, such as ``%`` and ``€``."""
-    return re.sub(r"^[-+]|[0-9.,'()\s]", "", amount)
 
 
 def _name_columns(cells: Sequence[str], width: int) -> list[str]:
@@ -311,34 +497,23 @@ def _name_columns(cells: Sequence[str], width: int) -> list[str]:
     return names
 
 
-def _is_missing(cell: str) -> bool:
-    """Return whether a cell says that there is no value."""
-    return cell.lower() in _NO_VALUE
-
-
-def _is_amount(cell: str) -> bool:
-    """Return whether the cell is an amount in a form for people, such as ``1.200,50 €``."""
-    if not any(sign.isdigit() for sign in cell) or _DATE.search(cell):
-        return False
-    rest = _AMOUNT_SIGNS.sub("", cell)
-    return all(unicodedata.category(sign) == "Sc" for sign in rest) or rest.upper() in _CURRENCIES
-
-
 def quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
 def show_name(name: str) -> str:
-    """Return the name of a table as a question has to write it."""
-    return name if _PLAIN_NAME.fullmatch(name) else quote(name)
+    """Return the name of a table or a column as a question has to write it."""
+    is_plain = _PLAIN_NAME.fullmatch(name) and name.lower() not in _SQL_WORDS
+    return name if is_plain else quote(name)
 
 
 def read_cells(table: Table) -> Iterator[list[str | None]]:
     """Yield the cells of each row without spaces around them, and None for a missing value."""
+    are_numbers = [column.is_number or column.is_amount for column in table.columns]
     for _, cells in table.rows():
         yield [
-            None if not cell or (column.is_number and _is_missing(cell)) else cell
-            for cell, column in zip(map(str.strip, cells), table.columns, strict=True)
+            None if not cell or (is_number and is_missing(cell)) else cell
+            for cell, is_number in zip(map(str.strip, cells), are_numbers, strict=True)
         ]
 
 

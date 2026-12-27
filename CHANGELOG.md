@@ -67,6 +67,7 @@ Until 1.0, a minor version can include breaking changes.
 - Stopping an answer while a sub-agent waits for its model counts what that call cost.
 - A sub-agent that reached a spending limit before its first tool ran reports an error, also when it had written a sentence before.
 - The history of a chat and `/model` in the web chat name the model that answers, also when a list or a fallback chose it.
+- A long chat with a Claude model costs less, because each turn finds the conversation in the prompt cache instead of paying for all of it again.
 - A list in `[routing.capabilities]` keeps working when one of its models has no key or a broken server address.
   Hachi also starts when such an address is in `[provider]` or belongs to a list for titles or summaries.
 - A model that you set with `hachi config-set provider.model` or in the settings is used for chats, also when a list in `[routing.capabilities]` already names it further down.
@@ -262,6 +263,20 @@ Until 1.0, a minor version can include breaking changes.
 - Hachi cancels a reminder without a question about sending data.
 - If the model's thinking uses up its output limit, Hachi asks it once more instead of ending the turn without an answer.
 - With a list of models, a limit of one that lasts for hours no longer ends the turn when another one failed only for a moment.
+- Hachi no longer remembers a reminder as a habit of yours, so canceling or moving it in a later chat changes the reminder itself.
+- When you ask Hachi to forget something, a second copy of it goes too, and Hachi looks at everything else from the same message, so the next chat doesn't know it any more.
+- Forgetting one thing no longer also removes other facts from the same message, for example an allergy that you mentioned beside a phone number.
+- A reminder such as "one week before 1 March" comes on the right day more often, because Hachi tells the model how far apart the two dates are, and it refuses a time that is over.
+- In tables, Hachi sorts, compares, and adds up amounts such as `1,200.50 €`, `1.200,50`, and `(300)` by their value.
+- `hachi memory forget` names the facts from the same message that are still saved.
+- What you ask Hachi to forget no longer comes back in a later chat when no fact about it was saved, or when it was saved twice.
+- In tables, Hachi sorts, compares, and adds up amounts with a unit, such as `1,200 km` and `90 min`, and converts `500 g` and `2 kg` where they are in one column.
+- Forgetting a fact no longer takes back messages and facts that only have a similar word, such as "vacation" for "cat", or that say the opposite in the same words.
+- A reminder that you move no longer stays at its old time too.
+- In tables, Hachi sorts and compares dates such as `28.02.2026`, `2/28/2026`, and `28 Feb 2026` by the day, and asks which day `3/4/2026` is if the file doesn't tell.
+- After you make Hachi forget something, an earlier answer that said it in other words no longer brings it back, and Hachi checks past messages that may say it too.
+- A fact that you tell Hachi is saved once, no longer in two wordings.
+- A fact about someone whose name you didn't give goes to a file such as `people/sister.og`, no longer to `people/the.og`.
 - An answer that begins with words such as `[CANCELLED]` or `[INCOMPLETE]` is an answer like any other, not a stopped task.
 - The plain terminal chat (`hachi run --repl`) says why an answer stopped and what to do, instead of printing a marker such as `[INCOMPLETE]`.
 - Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.
