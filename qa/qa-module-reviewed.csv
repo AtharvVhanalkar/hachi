@@ -380,6 +380,7 @@ tests/unit/channels/test_failure_reporting.py,Messaging & Channels
 tests/unit/channels/test_polling.py,Messaging & Channels
 tests/unit/channels/test_answers_in_each_channel.py,Messaging & Channels
 tests/unit/channels/test_turns.py,Messaging & Channels
+tests/unit/core/test_community_pack_download.py,Agent Orchestration
 tests/unit/gateway/test_inbound_messages.py,Messaging & Channels
 tests/unit/integrations/messaging/test_chat_text.py,Messaging & Channels
 tests/unit/integrations/messaging/test_inbox.py,Messaging & Channels
