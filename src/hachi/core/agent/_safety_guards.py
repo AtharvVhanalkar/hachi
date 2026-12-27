@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import json
 import time
 from typing import TYPE_CHECKING, Any
 
+from hachi.core.llm import stoppable_by
 from hachi.core.security import (
     AskBeforePolicy,
     check_tool_ask_before,
     confirm_spend_over_threshold,
+    tool_approvals,
 )
 
 if TYPE_CHECKING:
@@ -18,14 +21,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import Protocol
 
+    from hachi.core.agent._turn_context import TurnContext
     from hachi.core.llm import ToolCall
-    from hachi.core.security import ActionApprover
+    from hachi.core.security import ActionApprover, TurnApprovals
 
     class _LoopGuardConfig(Protocol):
         max_tool_calls_per_turn: int
         per_tool_timeout_seconds: float
         _cancel_event: threading.Event
         _wall_deadline: float | None
+        _current_turn_context: TurnContext | None
 
 
 DEFAULT_MAX_TOOL_CALLS_PER_TURN = 50
@@ -53,13 +58,20 @@ class AskBeforeGuard:
         if self._policy is not None:
             self._turn_spend_approved = False
 
+    @property
+    def turn_spend_approved(self) -> bool:
+        """Whether the person already cleared this turn to go over its cost cap."""
+        return self._turn_spend_approved
+
     def check_tool(self, tool_call: ToolCall) -> str | None:
         """Return a denial message if *tool_call* is blocked by ``ask_before``, else ``None``."""
         return check_tool_ask_before(self._policy, self._approver, tool_call.name, tool_call.input)
 
     def confirm_turn_budget(self, turn_budget_reason: str) -> str | None:
         """Return a stop reason if the loop must stop, or ``None`` if cleared to continue."""
-        is_cost_limit = "per-turn cost limit" in turn_budget_reason
+        is_cost_limit = (
+            "per-turn cost limit" in turn_budget_reason or "turn cost cap" in turn_budget_reason
+        )
         if is_cost_limit and self._turn_spend_approved:
             return None
         approved, reason = confirm_spend_over_threshold(
@@ -84,6 +96,20 @@ def _call_signature(tool_call: ToolCall) -> tuple[str, str]:
     return (tool_call.name, json.dumps(tool_call.input, sort_keys=True, default=str))
 
 
+def _run_in_turn(
+    approvals: TurnApprovals | None,
+    stop: threading.Event | None,
+    run: Callable[..., ToolOutcome],
+    *args: object,
+) -> ToolOutcome:
+    """Run a tool on a worker thread, where it can ask for approval if the turn can.
+
+    A Stop of the turn also ends the tool's own model calls, such as a sub-agent's.
+    """
+    with tool_approvals(approvals), stoppable_by(stop):
+        return run(*args)
+
+
 class TurnToolGuard:
     """Track per-turn tool-call volume and consecutive identical-call loops."""
 
@@ -104,16 +130,20 @@ class TurnToolGuard:
         self._calls_in_turn = 0
         self._last_signature: tuple[str, str] | None = None
         self._repeat_count = 0
+        self._approvals: TurnApprovals | None = None
 
     @classmethod
     def for_loop(cls, loop: _LoopGuardConfig) -> TurnToolGuard:
         """Build a turn guard from an ``ExecutionLoop`` instance's current settings."""
-        return cls(
+        guard = cls(
             max_tool_calls=loop.max_tool_calls_per_turn,
             cancel_event=loop._cancel_event,
             wall_deadline=loop._wall_deadline,
             per_tool_timeout=loop.per_tool_timeout_seconds,
         )
+        if loop._current_turn_context is not None:
+            guard._approvals = loop._current_turn_context.approvals
+        return guard
 
     def await_result(self, future: concurrent.futures.Future[ToolOutcome]) -> ToolOutcome:
         """Wait for *future* using this turn's cancel event and timeout settings."""
@@ -122,6 +152,7 @@ class TurnToolGuard:
             cancel_event=self._cancel_event,
             wall_deadline=self._wall_deadline,
             per_tool_timeout=self._per_tool_timeout,
+            approvals=self._approvals,
         )
 
     def _rejection_reason(self, tool_call: ToolCall) -> str | None:
@@ -153,13 +184,14 @@ class TurnToolGuard:
         trace_ctx: object,
     ) -> dict[str, concurrent.futures.Future[ToolOutcome]]:
         """Submit allowed tool calls to *pool* and short-circuit guarded ones."""
+        run = functools.partial(_run_in_turn, self._approvals, self._cancel_event, executor)
         futures: dict[str, concurrent.futures.Future[ToolOutcome]] = {}
         for tool_call in tool_calls:
             reason = self._rejection_reason(tool_call)
             if reason is not None:
                 futures[tool_call.id] = _resolved_error_future(reason)
             else:
-                futures[tool_call.id] = pool.submit(executor, tool_call, otel_ctx, trace_ctx)
+                futures[tool_call.id] = pool.submit(run, tool_call, otel_ctx, trace_ctx)
         return futures
 
 
@@ -184,16 +216,27 @@ def await_tool_future(
     cancel_event: threading.Event | None,
     wall_deadline: float | None,
     per_tool_timeout: float = DEFAULT_PER_TOOL_TIMEOUT_SECONDS,
+    approvals: TurnApprovals | None = None,
 ) -> ToolOutcome:
-    """Wait for a submitted tool future with cancellation and timeout enforcement."""
+    """Wait for a submitted tool future with cancellation and timeout enforcement.
+
+    The time a person takes to answer an approval request doesn't count against
+    *per_tool_timeout*, only against *wall_deadline*.
+    """
     deadline, budget = _compute_deadline(wall_deadline, per_tool_timeout)
+    waited_before = approvals.waited_seconds() if approvals is not None else 0.0
     while True:
         if cancel_event is not None and cancel_event.is_set():
             future.cancel()
             return ("Error: Tool call cancelled.", True, None)
         slice_timeout = _WAIT_SLICE_SECONDS
         if deadline is not None:
-            remaining = deadline - time.monotonic()
+            extended = deadline
+            if approvals is not None:
+                extended += approvals.waited_seconds() - waited_before
+            if wall_deadline is not None:
+                extended = min(extended, wall_deadline)
+            remaining = extended - time.monotonic()
             if remaining <= 0:
                 future.cancel()
                 return (

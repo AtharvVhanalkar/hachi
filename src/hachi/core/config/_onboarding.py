@@ -13,6 +13,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from hachi.core import security
+from hachi.core.config._cost_caps import parse_cost_cap
+from hachi.core.config._first_start import has_chosen_provider
 from hachi.core.config._loader import (
     load_effective_config,
     read_env,
@@ -25,9 +27,9 @@ from hachi.core.config._paths import (
     ensure_directories,
     get_hachi_paths,
 )
+from hachi.core.config._permission_tier import save_permission_tier
 from hachi.core.config._provider_answers import apply_connection_answers
 from hachi.core.config._settings import PermissionTier, ProviderKind
-from hachi.core.security import generate_permissions_og
 from hachi.core.storage import atomic_write_json, quarantine_corrupt_file
 from hachi.gateway.workspace import install_optional_skill_pack
 
@@ -787,20 +789,16 @@ class OnboardingService:
         return self.apply_setup(plan_payload, project_dir=project_dir)
 
     def needs_setup(self, project_dir: Path | None = None) -> bool:
-        config = load_effective_config(project_dir=project_dir, paths=self.paths)
+        """Whether setup still has to pick a provider, which is never so once a user chose one."""
         state = self.resume_state()
+        if has_chosen_provider(self.paths, project_dir, setup_tier=state.selected_tier):
+            return False
+        is_marked_done = {"provider", "safety"}.issubset(state.completed_steps)
+        return not is_marked_done or self.needs_provider_key(project_dir)
 
-        provider_ready = bool(config.provider.kind and config.provider.model)
-        tier_ready = bool(config.permissions.tier)
-        completed = set(state.completed_steps)
-        is_marked_done = {"provider", "safety"}.issubset(completed)
-
-        if not (provider_ready and tier_ready and is_marked_done):
-            return True
-
-        # Even when setup is marked done, verify the provider key is actually
-        # resolvable so we route the user back to Setup instead of booting into
-        # a crash.  Keyless providers (Ollama) skip this check.
+    def needs_provider_key(self, project_dir: Path | None = None) -> bool:
+        """Whether the configured provider needs an API key that can't be found."""
+        config = load_effective_config(project_dir=project_dir, paths=self.paths)
         kind = str(config.provider.kind).strip().lower()
         if provider_requires_api_key(
             kind,
@@ -912,7 +910,6 @@ class OnboardingService:
                     config.provider.api_key_env = env_name
 
         safety_tier = plan.answers.get("permission_tier")
-        previous_tier = str(config.permissions.tier).strip()
         allowed_paths_raw = plan.answers.get("allowed_paths")
         custom_paths: list[str] | None = None
         if isinstance(allowed_paths_raw, list):
@@ -937,9 +934,10 @@ class OnboardingService:
                     if raw_val is None:
                         setattr(config.limits, limit_field, None)
                     elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-                        if float(raw_val) <= 0:
+                        cap = parse_cost_cap(raw_val, f"limits.{limit_field}")
+                        if cap <= 0:
                             raise ValueError(f"limits.{limit_field} must be positive")
-                        setattr(config.limits, limit_field, float(raw_val))
+                        setattr(config.limits, limit_field, cap)
                     else:
                         raise ValueError(f"limits.{limit_field} must be a positive number")
 
@@ -987,21 +985,11 @@ class OnboardingService:
 
         write_global_config(config, paths=self.paths)
 
-        # Ensure device-permissions.og stays in sync with settings.toml so the first
-        # `hachi run` never pops up a second redundant permissions wizard. Preserve any
-        # pre-existing hand-edited file when neither tier nor allowed_paths changed.
-        perm_file = self.paths.permissions_file
-        should_write_perms = (
-            not perm_file.exists()
-            or custom_paths is not None
-            or (safety_tier is not None and config.permissions.tier != previous_tier)
-        )
-        if should_write_perms:
-            perm_file.parent.mkdir(parents=True, exist_ok=True)
-            perm_file.write_text(
-                generate_permissions_og(config.permissions.tier, custom_paths),
-                encoding="utf-8",
-            )
+        # Setup leaves the permissions file alone unless the user chose something in it, but
+        # the first `hachi run` needs one, or it asks the user again.
+        has_permissions = self.paths.permissions_file.exists()
+        if safety_tier is not None or custom_paths is not None or not has_permissions:
+            save_permission_tier(config.permissions.tier, custom_paths, paths=self.paths)
 
         state = self.resume_state()
         state.selected_tier = plan.tier

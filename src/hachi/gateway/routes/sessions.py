@@ -11,7 +11,9 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, params
 from fastapi.responses import StreamingResponse
 
+from hachi.core.security import person_attached, truncate_guarded
 from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
+from hachi.gateway._startup import resolve_thread_limiter
 from hachi.gateway.control_plane import GatewayControlPlane
 from hachi.gateway.schemas.sessions import (
     AlwaysAllowRequest,
@@ -42,6 +44,7 @@ def _build_augmented_prompt(
         return prompt
     try:
         from hachi.core.config import get_hachi_paths
+        from hachi.core.sessions import ATTACHED_FILE
         from hachi.core.storage import FileMetaStore, LocalStorageProvider
 
         paths = get_hachi_paths()
@@ -67,8 +70,9 @@ def _build_augmented_prompt(
                 elif meta.extracted_text_ref:
                     try:
                         with storage.open(meta.extracted_text_ref) as f:
-                            text = f.read(4096).decode("utf-8", errors="replace")
-                        parts.append(f"[Attached file: {meta.name}]\n{text}")
+                            text = f.read().decode("utf-8", errors="replace")
+                        shown = truncate_guarded(text, 4096)
+                        parts.append(f"{ATTACHED_FILE}{meta.name}]\n{shown}")
                     except Exception:
                         parts.append(f"[Attached file: {meta.name} — extraction pending]")
                 else:
@@ -187,13 +191,25 @@ def _add_message_routes(
 ) -> None:
     """Add the route that sends a message, or answers a slash command, in a session."""
     inflight_gate = InFlightIdempotencyGate()
+    # A turn holds its thread while it waits for a person to answer an approval request.
+    # Turns get threads of their own, so the routes that deliver the answer keep theirs.
+    turn_threads = anyio.CapacityLimiter(resolve_thread_limiter())
 
     @sessions.post(
         "/{session_id}/messages",
         response_model=SessionMessageResponse,
         response_model_exclude_none=True,
     )
-    def post_message(session_id: str, payload: SessionMessageRequest, request: Request) -> Any:
+    async def post_message(
+        session_id: str, payload: SessionMessageRequest, request: Request
+    ) -> Any:
+        return await anyio.to_thread.run_sync(
+            _run_turn, session_id, payload, request, limiter=turn_threads
+        )
+
+    def _run_turn(
+        session_id: str, payload: SessionMessageRequest, request: Request
+    ) -> dict[str, Any]:
         caller_hash = _require_auth(request)
         _check_session_ownership(session_id, caller_hash)
         idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
@@ -209,7 +225,10 @@ def _add_message_routes(
                 caller_hash=caller_hash,
             )
             turn = TurnRequest(turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id)
-            result = control_plane.send_message(session_id=session_id, prompt=augmented, turn=turn)
+            with person_attached():
+                result = control_plane.send_message(
+                    session_id=session_id, prompt=augmented, turn=turn
+                )
             result["turn_id"] = turn.turn_id
             return result
 
@@ -235,17 +254,17 @@ def _add_control_routes(
         return await anyio.to_thread.run_sync(_close)
 
     # POST /sessions/{session_id}/interrupt
-    # Signals the live execution loop to stop at its next iteration boundary so that
+    # Stops the live execution loop within about a second, so that
     # a browser Stop button or SSE disconnect actually cancels the server-side turn
     # instead of only closing the coroutine while the worker thread keeps running.
     @sessions.post("/{session_id}/interrupt", response_model=SessionInterruptResponse)
     async def interrupt_session(session_id: str, request: Request) -> Any:
         """Cancel the in-progress turn for a live session.
 
-        Delivers a cancellation signal to the session's ``ExecutionLoop`` via
-        ``ExecutionLoop.cancel()`` (a thread-safe ``threading.Event``). The current
-        LLM chunk and any in-progress tool call finish first; the loop exits cleanly
-        at the top of the following iteration, preserving message-history integrity.
+        The turn ends within about a second, also while it waits for the model, and keeps
+        the text that had arrived. Its message request then returns with the outcome
+        ``cancelled``. A tool that is running isn't interrupted, but the turn no longer
+        waits for it.
 
         Returns ``{"interrupted": true}`` when the signal was delivered to a live
         session, and ``{"interrupted": false}`` when the session is not live or no
