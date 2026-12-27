@@ -2,7 +2,7 @@
 
 A gateway session has an id of its own, which its clients use. ``sessions.db`` keeps that
 id next to the conversation, so a gateway that restarts can carry on where a client left
-off (BB-353).
+off (BB-1439).
 """
 
 from __future__ import annotations
@@ -202,19 +202,22 @@ class SessionLinks:
         run, total_tokens, total_cost_usd, title, surface = row
         return ReopenedSession(run, total_tokens, total_cost_usd, bool(title), surface)
 
-    def is_carried_on(self, saved_id: str) -> bool:
+    def is_carried_on(self, saved_id: str, run: int | None = None) -> bool:
         """Return whether another agent has carried on a conversation of this store's agent.
 
-        The conversation hasn't ended then, although this store's agent has (BB-379).
+        The conversation hasn't ended then, although this store's agent has (BB-1441).
 
         Args:
             saved_id: The conversation.
+            run: The agent's run. Without it, this is about the newest agent of this store.
+                Agents that share a store have to name theirs.
         """
         with self._lock:
             row = self._conn.execute(
                 "SELECT runs FROM sessions WHERE id = ?", (saved_id,)
             ).fetchone()
-            return row is not None and row[0] > self._runs.get(saved_id, row[0])
+            own = self._runs.get(saved_id) if run is None else run
+            return row is not None and own is not None and row[0] > own
 
     def close(self, saved_id: str) -> bool:
         """Mark a conversation as closed by its client, and return whether it was open.

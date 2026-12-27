@@ -74,7 +74,7 @@ def _make_older(index: MemoryIndex) -> None:
 def test_names_in_any_script_keep_their_facts_apart(
     writer: MemoryWriter, index: MemoryIndex
 ) -> None:
-    """BB-396: a name without Latin letters became "node", and facts overwrote each other."""
+    """BB-1445: a name without Latin letters became "node", and facts overwrote each other."""
     _learn(writer, {"name": "मूंगफली-एलर्जी", "dense": "उपयोगकर्ता को मूंगफली से एलर्जी है।"})
     _learn(writer, {"name": "चाय", "dense": "उपयोगकर्ता को चाय पसंद है।"})
     _learn(writer, {"name": "住所", "dense": "ユーザーは大阪に住んでいます。"})
@@ -90,7 +90,7 @@ def test_names_in_any_script_keep_their_facts_apart(
 def test_a_short_sentence_in_another_script_is_read_and_saved(
     writer: MemoryWriter, index: MemoryIndex
 ) -> None:
-    """BB-396: the least length was counted in characters, as if each were a letter."""
+    """BB-1445: the least length was counted in characters, as if each were a letter."""
     _learn(writer, {"name": "猫", "dense": "猫が二匹いる。"}, typed="猫が二匹いる")
 
     assert [row["content"] for row in index.read_file_nodes("profile", 10)] == ["猫が二匹いる。"]
@@ -105,7 +105,7 @@ def test_a_fact_without_a_project_is_not_filed_under_one(
 
 
 def test_a_fact_in_an_odd_reply_is_saved(writer: MemoryWriter, index: MemoryIndex) -> None:
-    """BB-399: a node of another shape ended the job, and every other fact was lost."""
+    """BB-1447: a node of another shape ended the job, and every other fact was lost."""
     odd: Any = "The user likes tea."
     fact = {"name": 7, "dense": "The user lives in Osaka.", "keywords": "home, city", "edges": None}
 
@@ -168,7 +168,7 @@ def test_the_model_is_told_which_day_the_user_said_it(writer: MemoryWriter) -> N
 def test_who_the_user_is_stays_in_the_prompt_behind_newer_facts(
     writer: MemoryWriter, index: MemoryIndex
 ) -> None:
-    """BB-397: 25 newer facts pushed the user's home out of every prompt."""
+    """BB-1446: 25 newer facts pushed the user's home out of every prompt."""
     _learn(writer, {"name": "home", "dense": "The user lives in Osaka.", "always": True})
     _learn(
         writer,
