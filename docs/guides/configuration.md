@@ -311,7 +311,7 @@ Sub-agents count toward the session, turn, and daily caps of the session that st
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
-| `provider` | str\|null | `null` | Search provider (`"tavily"` to enable web search) |
+| `provider` | str\|null | `null` | Search provider (`"tavily"` for Tavily, or `"webrouter"` for keyless search with the `hachi-og[webrouter]` extra) |
 | `max_calls_per_turn` | int | `10` | Max search/extract calls per turn |
 | `cache_ttl_seconds` | float | `300.0` | In-session cache TTL in seconds |
 | `window_max_calls` | int | `60` | Sliding-window rate limit call count |
@@ -324,7 +324,7 @@ Sub-agents count toward the session, turn, and daily caps of the session that st
 | `max_size_bytes` | int | `52428800` | Upload ceiling in bytes (50 MB) |
 | `allowed_types` | list[str] | `[]` | MIME type allowlist; empty = all allowed |
 | `storage_backend` | str | `"local"` | No effect: files are always stored on this computer |
-| `scan_hook` | str | `"noop"` | No effect: Hachi doesn't scan files for viruses |
+| `scan_hook` | str | `"noop"` | Malware scan policy: `"noop"` (marks uploads `unscanned`), `"clamav"` (local `clamscan`), or `"reject"` (quarantines all uploads). Unknown or unavailable hooks fail closed with HTTP 503 |
 
 You can attach up to 5 files to a message, or name a file by its path.
 Hachi reads any text file, whatever its name, and looks at PNG, JPEG, GIF, and WebP pictures.

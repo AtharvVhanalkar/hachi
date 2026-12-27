@@ -1,4 +1,4 @@
-"""BB-370: a sub-agent doesn't get the tools that only the main agent may use.
+"""BB-1437: a sub-agent doesn't get the tools that only the main agent may use.
 
 Each test takes the tools from a real session, so a renamed tool can't leave a name behind
 in the list of blocked tools.

@@ -1,15 +1,17 @@
-import React, { useEffect, useRef } from 'react';
 import { createRootRoute, Outlet } from '@tanstack/react-router';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { GatewayAuthGate, GlobalOverlays, ReconnectingBanner } from '../components/overlays';
+import { GovernanceBar } from '../components/shell/GovernanceBar';
 import { Sidebar } from '../components/shell/Sidebar';
 import { SkipLink } from '../components/shell/SkipLink';
-import { GovernanceBar } from '../components/shell/GovernanceBar';
-import { GlobalOverlays, ReconnectingBanner } from '../components/overlays';
-import { useStore } from '../lib/store/store';
+import { TopBarSlotProvider } from '../components/shell/TopBarSlotProvider';
 import { SignInGate } from '../features/sign-in/SignInGate';
 import { bootstrapLiveData } from '../lib/data/bootstrap';
+import { isAuthRequired, subscribeAuthRequired } from '../lib/data/client';
+import { useBodyScrollLock } from '../lib/hooks/useBodyScrollLock';
 import { useGatewayHeartbeat } from '../lib/hooks/useGatewayHeartbeat';
 import { useIsMobile } from '../lib/hooks/useMediaQuery';
-import { useBodyScrollLock } from '../lib/hooks/useBodyScrollLock';
+import { useStore } from '../lib/store/store';
 
 const loadAgain = () => void bootstrapLiveData();
 // Start over with the token, so nothing on the page is left from before.
@@ -18,14 +20,21 @@ const reloadPage = () => window.location.reload();
 function RootLayout() {
   const theme = useStore((s) => s.theme);
   const dataMode = useStore((s) => s.dataMode);
+  const authRequired = useSyncExternalStore(subscribeAuthRequired, isAuthRequired);
   const isMobile = useIsMobile();
 
-  // C5: any page-level overlay (CommandPalette / SetupWizard / KennelConsent) should
+  // C5: any page-level overlay (CommandPalette / SetupWizard / KennelConsent / the
+  // phone's activity sheet) should
   // lock body scroll and make the app behind it inert. Otherwise the page scrolls
   // behind the scrim, a mouse user can click background controls, and a screen-reader
   // virtual cursor walks straight into the page behind the "modal".
   const anyOverlayOpen = useStore(
-    (s) => s.palette.open || s.setup.open || s.kennelConsent !== null || s.kennelBrowseOpen,
+    (s) =>
+      s.palette.open ||
+      s.setup.open ||
+      s.kennelConsent !== null ||
+      s.kennelBrowseOpen ||
+      s.activitySheetOpen,
   );
   useBodyScrollLock(anyOverlayOpen);
   const appRef = useRef<HTMLDivElement>(null);
@@ -43,12 +52,14 @@ function RootLayout() {
     }
   }, [theme]);
 
-  // Hydrate eager domains (config, sessions, spend) from the gateway on mount.
+  // Hydrate eager domains (config, sessions, spend, status) from the gateway on mount.
   // Each loader degrades to seeded fixtures on failure, so this never blanks the UI.
   useEffect(() => {
-    if (dataMode === 'live') void bootstrapLiveData();
-  }, [dataMode]);
+    if (dataMode === 'live' && !authRequired) void bootstrapLiveData();
+  }, [dataMode, authRequired]);
   useGatewayHeartbeat(dataMode === 'live', loadAgain);
+
+  if (authRequired) return <GatewayAuthGate />;
 
   return (
     <div
@@ -77,6 +88,7 @@ function RootLayout() {
             flexDirection: isMobile ? 'column' : 'row',
             flex: 1,
             minWidth: 0,
+            // On mobile full height minus the top bar rendered inside Sidebar
             minHeight: 0,
             overflow: 'hidden',
           }}
@@ -113,5 +125,10 @@ function RootLayout() {
 }
 
 export const Route = createRootRoute({
-  component: RootLayout,
+  // The phone top bar's slot is shared by the shell and the page on screen.
+  component: () => (
+    <TopBarSlotProvider>
+      <RootLayout />
+    </TopBarSlotProvider>
+  ),
 });

@@ -175,7 +175,7 @@ describe('the conversation on screen', () => {
     fireEvent.click(dialog.getByRole('button', { name: 'Delete' }));
     await screen.findByText('Conversation deleted');
     expect(log().queryAllByText(SAID['saved-pune'])).toEqual([]);
-    expect(screen.getByTitle(/switch conversation/)).toHaveTextContent('New conversation');
+    expect(screen.getByTitle(/switch conversation/)).toHaveTextContent('New chat');
     sendMessage('Where do I live?');
     await waitFor(() =>
       expect(send.mock.lastCall?.[2]).toMatchObject({ prompt: 'Where do I live?' }),
