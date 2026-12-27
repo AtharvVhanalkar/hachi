@@ -9,6 +9,7 @@ model-agnostic, allowing swapping between Anthropic, OpenAI, or local execution
 import abc
 import logging
 from collections.abc import Generator, Mapping
+from functools import cached_property
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -23,11 +24,12 @@ from hachi.core.config import (
     sendable_key_variable,
 )
 from hachi.core.llm import _message_adapt as _msg_adapt
-from hachi.core.llm import _provider_reply
+from hachi.core.llm import _pictures, _provider_reply
 from hachi.core.llm import _tool_call_metadata as _tc_meta
 from hachi.core.llm._answer_end import OUT_OF_ROOM
 from hachi.core.llm._answer_wait import CONNECT_SECONDS, AnthropicHttpClient, ModelHttpClient
 from hachi.core.llm._anthropic_access import KeyNames, require_own_key, resolve_anthropic_access
+from hachi.core.llm._claude_prompt import claude_prompt
 from hachi.core.llm._provider_rules import choose_model, follow_provider_rules
 from hachi.core.llm._saved_key import read_saved_key
 from hachi.core.llm._tool_call_ids import new_tool_call_id, with_own_ids
@@ -209,6 +211,11 @@ class BaseLLMClient(abc.ABC):
             yield response.content
         return response
 
+    @cached_property
+    def pictures(self) -> _pictures.PictureMemory:
+        """How the model's provider takes pictures. The router keeps it from turn to turn."""
+        return _pictures.PictureMemory()
+
     def list_models(self) -> list[str]:
         """Return the model ids the provider currently exposes.
 
@@ -340,36 +347,6 @@ class AnthropicClient(BaseLLMClient):
         """Return True when this Claude model supports vision."""
         return _msg_adapt.model_supports_vision(self.model)
 
-    @staticmethod
-    def _cache_message_indices(count: int) -> list[int]:
-        """Trailing message indices to mark with an ephemeral cache breakpoint.
-
-        We cache the last up-to-two messages so the growing conversation prefix
-        (loaded .og skills + prior tool results) is a cache hit on subsequent
-        turns rather than being re-billed at full input price every turn.
-        """
-        if count <= 0:
-            return []
-        if count == 1:
-            return [0]
-        return [count - 2, count - 1]
-
-    @staticmethod
-    def _with_message_cache_control(
-        content: str | list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Copy an Anthropic message ``content`` with a cache breakpoint on its last block.
-
-        A bare string becomes a single text block. The original content is never
-        mutated.
-        """
-        if isinstance(content, str):
-            return [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
-        blocks = list(content)
-        if blocks and isinstance(blocks[-1], dict):
-            blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
-        return blocks
-
     def _build_kwargs(
         self,
         messages: list[Message],
@@ -378,39 +355,12 @@ class AnthropicClient(BaseLLMClient):
         dynamic_system: str | None,
     ) -> dict[str, Any]:
         """Build the kwargs dict shared by messages.create() and messages.stream()."""
-        anthropic_messages = [
-            {"role": m.role, "content": m.content} for m in messages if m.role != "system"
-        ]
-        # Cache the conversation prefix too. Without a breakpoint on
-        # the messages, the whole history (loaded .og skills + prior tool
-        # results) is re-billed at full input price every turn, inflating spend
-        # and losing the token savings .og skills provide. Anthropic allows up to 4
-        # cache breakpoints; we use system (1) + tools (1) + the last <=2 messages.
-        for _idx in self._cache_message_indices(len(anthropic_messages)):
-            _msg = dict(anthropic_messages[_idx])
-            _msg["content"] = self._with_message_cache_control(_msg["content"])
-            anthropic_messages[_idx] = _msg
-        kwargs: dict[str, Any] = {
+        return {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "messages": anthropic_messages,
             "extra_headers": {"anthropic-beta": "prompt-caching-2024-07-31"},
+            **claude_prompt(messages, system_prompt, tools, dynamic_system),
         }
-        if system_prompt:
-            system_blocks: list[dict[str, Any]] = [
-                {"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}
-            ]
-            if dynamic_system:
-                system_blocks.append({"type": "text", "text": dynamic_system})
-            kwargs["system"] = system_blocks
-        if tools:
-            tools_copy = list(tools)
-            if tools_copy:
-                last_tool = dict(tools_copy[-1])
-                last_tool["cache_control"] = {"type": "ephemeral"}
-                tools_copy[-1] = last_tool
-            kwargs["tools"] = tools_copy
-        return kwargs
 
     @staticmethod
     def _parse_message(msg: Any) -> LLMResponse:
@@ -460,9 +410,12 @@ class AnthropicClient(BaseLLMClient):
         dynamic_system: str | None = None,
     ) -> LLMResponse:
         """Generate a response from Anthropic Claude using prompt caching."""
-        kwargs = self._build_kwargs(messages, system_prompt, tools, dynamic_system)
-        response = self.client.messages.create(**kwargs)
-        return self._parse_message(response)
+
+        def _send(shown: list[Message]) -> LLMResponse:
+            kwargs = self._build_kwargs(shown, system_prompt, tools, dynamic_system)
+            return self._parse_message(self.client.messages.create(**kwargs))
+
+        return self.pictures.generate(messages, _send)
 
     def generate_stream(
         self,
@@ -477,12 +430,16 @@ class AnthropicClient(BaseLLMClient):
         connection is held open across ``yield`` points; the caller drives iteration
         with ``next()`` or by using ``drain_stream()``.
         """
-        kwargs = self._build_kwargs(messages, system_prompt, tools, dynamic_system)
-        final_msg: Any = None
-        with self.client.messages.stream(**kwargs) as stream:
-            yield from stream.text_stream
-            final_msg = _provider_reply.read_whole_message(stream, self.client.base_url)
-        return self._parse_message(final_msg)
+
+        def _send(shown: list[Message]) -> Generator[str, None, LLMResponse]:
+            kwargs = self._build_kwargs(shown, system_prompt, tools, dynamic_system)
+            reported = _provider_reply.give_errors_their_status()
+            with reported, self.client.messages.stream(**kwargs) as stream:
+                yield from stream.text_stream
+                final_msg = _provider_reply.read_whole_message(stream, self.client.base_url)
+            return self._parse_message(final_msg)
+
+        return (yield from self.pictures.stream(messages, _send))
 
     def list_models(self) -> list[str]:
         """List Claude models via the Anthropic models API (sorted; [] on error)."""
@@ -696,12 +653,21 @@ class OpenAICompatibleClient(BaseLLMClient):
         dynamic_system: str | None = None,
     ) -> LLMResponse:
         """Single-shot completion via the OpenAI-compatible /chat/completions endpoint."""
-        headers, payload = self._build_request(messages, system_prompt, tools, dynamic_system)
-        response = self._http.post(
-            f"{self.base_url}/chat/completions", headers=headers, json=payload
-        )
-        if blocked := _provider_reply.read_filter_reason(response):
-            return LLMResponse(stop_reason="content_filter", refusal=blocked)
+
+        def _send(shown: list[Message]) -> LLMResponse:
+            headers, payload = self._build_request(shown, system_prompt, tools, dynamic_system)
+            url = f"{self.base_url}/chat/completions"
+            return self._parse_reply(self._http.post(url, headers=headers, json=payload))
+
+        try:
+            return self.pictures.generate(messages, _send)
+        except httpx.HTTPStatusError as exc:
+            if blocked := _provider_reply.read_filter_reason(exc.response):
+                return LLMResponse(stop_reason="content_filter", refusal=blocked)
+            raise
+
+    def _parse_reply(self, response: httpx.Response) -> LLMResponse:
+        _provider_reply.raise_for_status(response)
         data = response.json()
 
         choices = data.get("choices", [])
@@ -734,14 +700,23 @@ class OpenAICompatibleClient(BaseLLMClient):
         span many SSE events. Usage metrics are included when the provider sends them
         in the final ``[DONE]`` chunk.
         """
-        headers, payload = self._build_request(messages, system_prompt, tools, dynamic_system)
-        payload["stream"] = True
-        # Request usage in the final SSE chunk so token accounting and the daily spend cap
-        # work correctly.  Omitted only when the operator explicitly sets stream_usage=False
-        # for a strict local server that rejects unknown fields.
-        if self._stream_usage:
-            payload["stream_options"] = {"include_usage": True}
 
+        def _send(shown: list[Message]) -> Generator[str, None, LLMResponse]:
+            return self._stream_reply(
+                *self._build_request(shown, system_prompt, tools, dynamic_system)
+            )
+
+        try:
+            return (yield from self.pictures.stream(messages, _send))
+        except httpx.HTTPStatusError as exc:
+            if blocked := _provider_reply.read_filter_reason(exc.response):
+                return LLMResponse(stop_reason="content_filter", refusal=blocked)
+            raise
+
+    def _stream_reply(
+        self, headers: dict[str, str], payload: dict[str, Any]
+    ) -> Generator[str, None, LLMResponse]:
+        """Send a request, yield its text as it arrives, and return the whole answer."""
         text_parts: list[str] = []
         # Accumulate streaming tool-call fragments: {index: {id, name, args_parts}}
         tc_acc: dict[int, dict[str, Any]] = {}
@@ -749,11 +724,14 @@ class OpenAICompatibleClient(BaseLLMClient):
         final_stop_reason: str | None = None
         reply = _provider_reply.StreamedReply(self.base_url)
 
-        with self._http.stream(
-            "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
-        ) as resp:
-            if blocked := _provider_reply.read_filter_reason(resp):
-                return LLMResponse(stop_reason="content_filter", refusal=blocked)
+        # Request usage in the final SSE chunk so token accounting and the daily spend cap
+        # work correctly.  Omitted only when the operator explicitly sets stream_usage=False
+        # for a strict local server that rejects unknown fields.
+        usage = {"stream_options": {"include_usage": True}} if self._stream_usage else {}
+        payload |= {"stream": True, **usage}
+        url = f"{self.base_url}/chat/completions"
+        with self._http.stream("POST", url, headers=headers, json=payload) as resp:
+            _provider_reply.raise_for_status(resp)
             for data in reply.read_parts(resp.iter_lines()):
                 # Token usage sometimes arrives in the final chunk
                 if "usage" in data and data["usage"]:

@@ -23,11 +23,12 @@ if TYPE_CHECKING:
     from hachi.core.config._cost_caps import InvalidCostCapError, parse_cost_cap
     from hachi.core.config._enforced_caps import resolve_enforced_caps
     from hachi.core.config._first_start import (
+        check_settings_text,
         load_saved_settings,
         load_usable_config,
         write_first_permissions,
     )
-    from hachi.core.config._installation import install_command
+    from hachi.core.config._installation import ONLY_THE_USER_INSTALLS, install_command
     from hachi.core.config._loader import (
         load_effective_config,
         read_env,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
         PermissionsInForce,
         permissions_in_force,
         save_permission_tier,
+        write_missing_permissions,
     )
     from hachi.core.config._provider_answers import (
         HIDDEN_VALUE,
@@ -118,9 +120,11 @@ _EXPORTS = {
     "parse_cost_cap": "_cost_caps",
     "SettingsFileError": "_settings_problems",
     "resolve_enforced_caps": "_enforced_caps",
+    "check_settings_text": "_first_start",
     "load_saved_settings": "_first_start",
     "load_usable_config": "_first_start",
     "write_first_permissions": "_first_start",
+    "ONLY_THE_USER_INSTALLS": "_installation",
     "install_command": "_installation",
     "load_effective_config": "_loader",
     "read_env": "_loader",
@@ -131,6 +135,7 @@ _EXPORTS = {
     "PermissionsInForce": "_permission_tier",
     "permissions_in_force": "_permission_tier",
     "save_permission_tier": "_permission_tier",
+    "write_missing_permissions": "_permission_tier",
     "HIDDEN_VALUE": "_provider_answers",
     "apply_connection_answers": "_provider_answers",
     "fill_hidden_headers": "_provider_answers",
@@ -193,6 +198,7 @@ __all__ = [
     "DEFAULT_MODEL",
     "DEFAULT_TIMEZONE",
     "HIDDEN_VALUE",
+    "ONLY_THE_USER_INSTALLS",
     "PROVIDER_KEY_URLS",
     "EvalReportSettings",
     "EventsSettings",
@@ -217,6 +223,7 @@ __all__ = [
     "SetupTier",
     "VoiceSettings",
     "apply_connection_answers",
+    "check_settings_text",
     "chips_for_context",
     "default_api_key_env_for",
     "default_config",
@@ -266,6 +273,7 @@ __all__ = [
     "validate_config",
     "write_first_permissions",
     "write_global_config",
+    "write_missing_permissions",
 ]
 
 if not TYPE_CHECKING:
