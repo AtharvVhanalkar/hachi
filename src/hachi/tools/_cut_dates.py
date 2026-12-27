@@ -199,8 +199,10 @@ def _find_meanings(place: int, dates: Sequence[_Date]) -> list[set[str]] | _Date
     for date in dates:
         cut = str(date.cuts[place] or "")
         parts = _read_parts(cut)
-        for part, names in zip(parts, meanings, strict=False):
-            names &= {name for name in _name_part(part) if date.fields.get(name) == part[1]}
+        for index, (part, names) in enumerate(zip(parts, meanings, strict=False)):
+            meanings[index] = names & {
+                name for name in _name_part(part) if date.fields.get(name) == part[1]
+            }
         if not cut or len(parts) != len(meanings) or not all(meanings):
             return date
     return meanings

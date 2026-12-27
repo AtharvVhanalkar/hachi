@@ -153,11 +153,12 @@ def _find_other_forms(sql: str, dates: DateReader, meanings: Meanings) -> dict[i
     found = {}
     written = {each.name: each for each in read_written_dates(sql) if each.name}
     in_files = {name for name, inside in meanings.items() if name in inside}
-    for each in read_quoted_texts(sql):
-        text = each.text
-        date = None if each.function else written.get(each.name)
-        if date and date.is_meant_at(each.found.start(), in_files):  # m in strftime(...) AS m
-            each = replace(each, function="strftime", form=date.form)
+    for quoted in read_quoted_texts(sql):
+        text = quoted.text
+        date = None if quoted.function else written.get(quoted.name)
+        each = quoted
+        if date and date.is_meant_at(quoted.found.start(), in_files):  # m in strftime(...) AS m
+            each = replace(quoted, function="strftime", form=date.form)
         orders = (None,) if dates.find_date(text) else (DAY_FIRST, MONTH_FIRST)
         is_month = each.function == "strftime" and each.form.lower() == "%y-%m"
         length = len("2026-02") if is_month else None
