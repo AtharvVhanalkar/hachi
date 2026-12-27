@@ -117,3 +117,64 @@ def test_a_folder_that_was_not_saved_is_a_failure(work: Path, option: str) -> No
 
     assert result.exit_code == 1
     assert "hachi permissions --reset" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("option", ["--allow", "--block"])
+def test_a_folder_with_a_comma_is_refused(tmp_path: Path, option: str) -> None:
+    """BB-648: the file reads it as two folders, so the folder itself wasn't blocked."""
+    save_permission_tier("guided")
+    before = get_hachi_paths().permissions_file.read_bytes()
+
+    result = _permissions(option, str(tmp_path / "Taxes, 2026"))
+
+    assert result.exit_code == 1
+    assert "comma" in result.output
+    assert get_hachi_paths().permissions_file.read_bytes() == before
+
+
+def test_a_folder_does_not_replace_access_to_all_of_them(work: Path, tmp_path: Path) -> None:
+    """BB-648: allowing one more folder closed all the others."""
+    save_permission_tier("unrestricted")
+
+    result = _permissions("--allow", str(work))
+
+    assert result.exit_code == 0, result.output
+    assert _reads(work)
+    assert _reads(tmp_path / "another")
+
+
+@pytest.mark.parametrize("option", ["--allow", "--block"])
+@pytest.mark.parametrize("name", ["trail ", "trail\t", "trail\u2028more", "trail\nmore"])
+def test_a_name_that_the_file_does_not_give_back_is_refused(
+    tmp_path: Path, option: str, name: str
+) -> None:
+    """BB-662: --block said that it worked, blocked the sibling, and left the folder open."""
+    save_permission_tier("guided")
+    before = get_hachi_paths().permissions_file.read_bytes()
+
+    result = _permissions(option, str(tmp_path / name))
+
+    assert result.exit_code == 1
+    assert "would read it as" in result.output
+    assert get_hachi_paths().permissions_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["my trail", "café", "a=b", "[red]", "::end", "#1"])
+def test_a_name_that_the_file_gives_back_is_blocked(tmp_path: Path, name: str) -> None:
+    save_permission_tier("unrestricted")
+
+    result = _permissions("--block", str(tmp_path / name))
+
+    assert result.exit_code == 0, result.output
+    assert not _reads(tmp_path / name)
+    assert _reads(tmp_path / "another")
+
+
+def test_a_refused_folder_leaves_the_tier_alone(tmp_path: Path) -> None:
+    """BB-662: the tier changed before the command failed."""
+    save_permission_tier("guided")
+
+    result = _permissions("--tier", "unrestricted", "--block", str(tmp_path / "trail "))
+
+    assert result.exit_code == 1
+    assert _gate().tier == "guided"

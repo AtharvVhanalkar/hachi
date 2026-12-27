@@ -32,7 +32,13 @@ from hachi.core.config import (
     permissions_in_force,
     save_permission_tier,
 )
-from hachi.core.security import CredentialVault
+from hachi.core.security import (
+    CredentialVault,
+    GrantError,
+    lock_permissions,
+    require_one_item,
+    write_permissions,
+)
 from hachi.gateway.workspace import (
     ensure_workspace,
     get_permissions_file,
@@ -232,6 +238,11 @@ def permissions(
             run_permissions_wizard(console, from_scratch=True)
         return
 
+    # A folder that can't be saved refuses the whole command, before the tier changes.
+    with _exit_if_not_saved():
+        for folder in filter(None, (allow, block)):
+            require_one_item(_resolve_folder(folder))
+
     # The tier comes first, because it can create the file and change its folders.
     if tier:
         _set_tier(permissions_file, tier)
@@ -256,12 +267,17 @@ def permissions(
 
 @contextmanager
 def _exit_if_not_saved() -> Iterator[None]:
-    """End the command with the reason when the settings file refuses a tier."""
+    """End the command with the reason when the settings or permissions file refuses a change."""
     try:
         yield
-    except SettingsFileError as exc:
-        console.print(f"[red]The tier wasn't saved:[/red] {escape(exc.detail)}")
+    except (GrantError, SettingsFileError) as exc:
+        console.print(f"[red]Not saved:[/red] {escape(exc.detail)}", soft_wrap=True)
         raise typer.Exit(1) from exc
+
+
+def _resolve_folder(folder: str) -> str:
+    """Return the full path that the permissions file gets for *folder*."""
+    return str(Path(folder).expanduser().resolve())
 
 
 def _set_tier(permissions_file: Path, tier: str) -> None:
@@ -312,18 +328,24 @@ def _modify_permissions_path(
         )
         raise typer.Exit(1)
 
-    # Read current file content
-    with open(permissions_file, encoding="utf-8") as f:
-        content = f.read()
+    resolved = _resolve_folder(path)
+    with _exit_if_not_saved():
+        require_one_item(resolved)
+        with lock_permissions(permissions_file):
+            _add_to_field(permissions_file, field, resolved, console)
 
-    # Find the filesystem node's field and append the path
-    resolved = str(Path(path).expanduser().resolve())
-    lines = content.splitlines()
+
+def _add_to_field(permissions_file: Path, field: str, resolved: str, console: Console) -> None:
+    """Append *resolved* to the line of *field*, inside ``lock_permissions``."""
+    lines = permissions_file.read_text(encoding="utf-8").splitlines()
     modified = False
 
     for i, line in enumerate(lines):
         if line.strip().startswith(f"{field}="):
             current_value = line.split("=", 1)[1].strip()
+            if current_value == "*":
+                console.print(f"[yellow]{field} already holds every folder.[/yellow]")
+                return
             # Compare exact comma-separated tokens, not a substring (otherwise
             # adding 'C:\\a' is wrongly rejected when 'C:\\abc' is already present).
             existing = [token.strip() for token in current_value.split(",") if token.strip()]
@@ -341,9 +363,7 @@ def _modify_permissions_path(
         )
         raise typer.Exit(1)
 
-    with open(permissions_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-
+    write_permissions(permissions_file, "\n".join(lines) + "\n")
     console.print(f"[bold green]Added[/] '{resolved}' to {field}.")
 
 
@@ -399,7 +419,8 @@ def setup(
         }
     if permission_tier is not None:
         answers["permission_tier"] = permission_tier
-    service.apply_setup(service.build_tier_plan(chosen_tier, answers))
+    with _exit_if_not_saved():
+        service.apply_setup(service.build_tier_plan(chosen_tier, answers))
     permissions = permissions_in_force()
     provider = load_effective_config().provider
 
@@ -415,7 +436,7 @@ def setup(
     console.print(
         Panel(
             "[bold green]Setup saved.[/bold green]\n\n"
-            f"Tier: [cyan]{tier}[/cyan]\n"
+            f"Tier: [cyan]{chosen_tier}[/cyan]\n"
             f"Provider: [cyan]{provider.kind}[/cyan]\n"
             f"Permission tier: [cyan]{permissions.tier}[/cyan]\n"
             f"{key_status}\n\n"

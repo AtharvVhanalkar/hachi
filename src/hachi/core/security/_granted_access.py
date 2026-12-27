@@ -6,13 +6,16 @@ would read as something else is refused, because it would allow what nobody chos
 
 from __future__ import annotations
 
-import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from hachi.core.errors import HachiError
 from hachi.core.security._permissions import _get_config, _resolve_path
-from hachi.core.security._permissions_file import save_user_rule
+from hachi.core.security._permissions_file import (
+    GrantError,
+    lock_permissions,
+    require_one_item,
+    save_user_rule,
+)
 from hachi.core.security._tier_rules import read_rules, split_items
 
 if TYPE_CHECKING:
@@ -27,15 +30,6 @@ _RULES: dict[GrantKind, tuple[str, str]] = {
     "command": ("terminal", "allowed_commands"),
 }
 _EVERYTHING = "*"
-# A change reads the file and writes it back, so two at once could lose one.
-_changing = threading.Lock()
-
-
-class GrantError(HachiError, ValueError):
-    """A folder or command can't be allowed or removed, and nothing was changed."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail, code="security.grant", http_status=400)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,17 +70,14 @@ def grant(path: Path, kind: GrantKind, item: str) -> bool:
         Whether the file changed. It doesn't when the item is already allowed.
 
     Raises:
-        GrantError: If the file can't hold the item, or can't be read.
+        GrantError: If the file can't hold the item, or can't be read or changed.
     """
     if item == _EVERYTHING:
         raise GrantError(f"Choose the Open safety level to allow every {kind}.")
-    if "," in item or len(item.splitlines()) != 1:
-        raise GrantError(
-            f"Hachi can't allow {item!r}: the permissions file separates its entries with "
-            "commas, so it would allow each part."
-        )
     wanted = str(_resolve_path(item)) if kind == "folder" else item
-    with _changing:
+    for name in (item, wanted):  # A link can lead to a folder with another kind of name.
+        require_one_item(name)
+    with lock_permissions(path):
         allowed = _read_items(path, kind)
         if allowed is None or _identify(kind, wanted) in {_identify(kind, a) for a in allowed}:
             return False
@@ -103,10 +94,10 @@ def revoke(path: Path, kind: GrantKind, item: str) -> bool:
         Whether the file changed. It doesn't when everything is allowed.
 
     Raises:
-        GrantError: If the file can't be read.
+        GrantError: If the file can't be read or changed.
     """
     unwanted = {_identify(kind, part) for part in split_items(item)}
-    with _changing:
+    with lock_permissions(path):
         allowed = _read_items(path, kind) or []
         left = [one for one in allowed if _identify(kind, one) not in unwanted]
         if len(left) == len(allowed):

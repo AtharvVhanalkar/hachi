@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 _DONT_RETRY = {"x-should-retry": "false"}
 
 #: The status and the code for each way a turn can end without a whole answer. The rest are
-#: answers: a finished turn, and one that the model's output limit cut off.
+#: answers: a finished turn, and one that a limit of the model cut off.
 UNANSWERED: dict[TurnOutcome, tuple[int, str]] = {
     TurnOutcome.SPENDING_LIMIT: (429, "insufficient_quota"),
     TurnOutcome.STEP_LIMIT: (500, "step_limit"),
@@ -33,6 +33,7 @@ UNANSWERED: dict[TurnOutcome, tuple[int, str]] = {
     TurnOutcome.CANCELLED: (503, "cancelled"),
     TurnOutcome.SUSPENDED: (500, "suspended"),
     TurnOutcome.EMPTY: (502, "empty_reply"),
+    TurnOutcome.DECLINED: (400, "content_filter"),
     TurnOutcome.BROKEN_OFF: (502, "broken_off"),
 }
 

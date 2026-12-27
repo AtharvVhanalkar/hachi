@@ -461,12 +461,13 @@ class ExecutionLoop:
         self.on_event = on_event or (lambda *a, **kw: None)
         self.skill_engine = skill_engine
         self.cost_tracker = cost_tracker
-        self._calls = ChatCalls(lambda: self.cost_tracker)
+        self._calls = ChatCalls(lambda: self.cost_tracker, self._refuse_next_call)
         # Optional ModelRouter. When None, the loop uses llm_client directly (back-compat).
         self.router = router
         # Optional hot-reload store; None disables snapshot polling.
         self.routing_store = routing_store
-        # Version of the last routing snapshot adopted; 0 = boot state.
+        # Version of the last routing snapshot adopted; 0 = none. The boot raises it to the
+        # version from before it read the settings, or an older routing would replace them.
         self._applied_routing_version: int = 0
         # Per-turn LLM client: resolved at run() start via router.select() when a router
         # is present; falls back to llm_client for back-compat when router is None.
@@ -788,7 +789,12 @@ class ExecutionLoop:
         return f"[CANCELLED] {partial}" if partial else "[CANCELLED]"
 
     def _stop_at_time_limit(self, task: str, unfinished: str = "") -> str:
-        """End the turn, and return what it has, with the text of an *unfinished* step."""
+        """End the turn, and return what it has, with the text of an *unfinished* step.
+
+        A cap without room for another try cuts a call short in the same way (BB-676).
+        """
+        if refusal := self._calls.take_refusal():
+            return self._stop_at_cap(refusal, task, unfinished)
         partial = self._keep_unfinished(unfinished, _turn_outcome.OUT_OF_TIME_HERE)
         self.on_event(
             SESSION_TIME_LIMIT,
@@ -807,16 +813,30 @@ class ExecutionLoop:
     def _stop_before_tools(self, response: LLMResponse, task: str) -> str | None:
         """End the turn if its budget or its time doesn't allow the tools that *response* asks for.
 
-        A finished answer is already paid for, so it is never held back (BB-348).
+        A finished answer is already paid for, so it is never held back (BB-1402). An answer that
+        the model declined to finish ends the turn too (BB-650).
         """
+        if declined := _turn_outcome.declined_reply(response):
+            return declined
         if not response.tool_calls:
             return None
-        reason = self._turn_budget_exceeded()
-        if reason:
+        if reason := self._turn_budget_exceeded():
             return self._stop_at_cap(_spend_guard.Refusal(reason), task, response.content or "")
         if self._time_is_up():
             return self._stop_at_time_limit(task, response.content or "")
         return None
+
+    def _finish_task(self, response: LLMResponse, task: str) -> str:
+        """Log the finished task, and return the answer, with a note if it isn't whole.
+
+        The history keeps the model's raw text (BB-114).
+        """
+        answer = response.content or ""
+        self.memory.complete_task(task, answer)
+        if note := unfinished_note(response):
+            logger.warning("Final answer isn't whole (stop_reason=%s)", response.stop_reason)
+            self.on_event("text_delta", {"text": note})  # BB-374
+        return _turn_outcome.quote_markers(answer) + note
 
     def _budget_exceeded(self) -> str | None:
         """Return a reason string if a per-session budget cap is hit, else None."""
@@ -834,8 +854,7 @@ class ExecutionLoop:
 
     def _refuse_every_call(self) -> _spend_guard.Refusal | None:
         """Return why no call may run at all, or None while the session has room for one."""
-        budget_reason = self._budget_exceeded()
-        if budget_reason:
+        if budget_reason := self._budget_exceeded():
             return _spend_guard.Refusal(budget_reason)
         ceiling_reason = self._safety_ceiling_exceeded()
         return _spend_guard.Refusal(ceiling_reason, "safety_ceiling") if ceiling_reason else None
@@ -1222,25 +1241,13 @@ class ExecutionLoop:
                     # cleanly (e.g. max_tokens reached mid-token). Treat it as a
                     # graceful finish rather than falling through to the misleading
                     # "exceeded maximum iterations" error.
-                    self.memory.complete_task(user_input_for_turn, "")
-                    return response.content or ""
+                    return self._finish_task(response, user_input_for_turn)
 
                 self.memory.add_message(Message(role="assistant", content=assistant_content))
 
                 # 2. If no tools were called, the agent has finished its task
                 if not response.tool_calls:
-                    # Sync facts and log the completed task via the memory seam.
-                    self.memory.complete_task(user_input_for_turn, response.content or "")
-                    # BB-114: flag an answer that isn't whole in the returned reply; the
-                    # loop's own history keeps the model's raw text.
-                    note = unfinished_note(response)
-                    if note:
-                        logger.warning(
-                            "Final answer isn't whole (stop_reason=%s)", response.stop_reason
-                        )
-                        self.on_event("text_delta", {"text": note})  # BB-374
-                        return (response.content or "") + note
-                    return response.content
+                    return self._finish_task(response, user_input_for_turn)
 
                 # 3. Execute requested tools and detect skill switches
                 # Pre-pass: apply control-flow side effects for all calls before

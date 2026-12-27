@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         atomic_write_chunks,
         atomic_write_json,
         atomic_write_text,
+        deleting,
         quarantine_corrupt_file,
     )
     from hachi.core.storage._checkpoints import CheckpointManager
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
         is_damaged_database,
         set_aside_database,
     )
-    from hachi.core.storage._file_lock import file_lock
+    from hachi.core.storage._file_lock import NotWritableError, file_lock, lock_to_replace
     from hachi.core.storage._file_scanner import (
         ClamAVCommandScanner,
         RejectAllScanner,
@@ -77,12 +78,15 @@ _EXPORTS = {
     "atomic_write_chunks": "_atomic_io",
     "atomic_write_json": "_atomic_io",
     "atomic_write_text": "_atomic_io",
+    "deleting": "_atomic_io",
     "quarantine_corrupt_file": "_atomic_io",
     "CheckpointManager": "_checkpoints",
     "is_damage": "_damaged_databases",
     "is_damaged_database": "_damaged_databases",
     "set_aside_database": "_damaged_databases",
+    "NotWritableError": "_file_lock",
     "file_lock": "_file_lock",
+    "lock_to_replace": "_file_lock",
     "ClamAVCommandScanner": "_file_scanner",
     "RejectAllScanner": "_file_scanner",
     "ScanStatus": "_file_scanner",
@@ -133,6 +137,7 @@ __all__ = [
     "FileTooLargeError",
     "LocalStorageProvider",
     "NoOpScanner",
+    "NotWritableError",
     "RejectAllScanner",
     "ScanResult",
     "ScanStatus",
@@ -147,6 +152,7 @@ __all__ = [
     "atomic_write_json",
     "atomic_write_text",
     "decode_text",
+    "deleting",
     "describe_readable_files",
     "extract_text",
     "file_lock",
@@ -157,6 +163,7 @@ __all__ = [
     "is_damaged_database",
     "is_document",
     "is_picture",
+    "lock_to_replace",
     "match_any_word",
     "quarantine_corrupt_file",
     "read_lines",

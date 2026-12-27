@@ -30,10 +30,13 @@ from hachi.core.agent import (
     ExecutionLoop,
     ToolRegistry,
     TurnContext,
+    TurnOutcome,
     build_stable_base,
     cap_session_client,
     cap_title_client,
     read_ending,
+    turn_outcome,
+    without_declined,
 )
 from hachi.core.config import (
     DEFAULT_MODEL,
@@ -81,6 +84,7 @@ from hachi.core.llm import (
     CostTracker,
     DailyBudget,
     Message,
+    SavedPrices,
     UnconfiguredLLMClient,
     clamp_nonnegative_cost_delta,
     create_llm_client,
@@ -89,6 +93,7 @@ from hachi.core.llm import (
     record_last_spend,
     record_session_spend,
     repair_text,
+    save_each_call,
     session_background_client,
     small_model,
     stoppable_by,
@@ -131,15 +136,16 @@ from hachi.core.storage import CheckpointManager
 from hachi.gateway._running_turns import report_failure, start_turn
 from hachi.gateway._session_conversation import open_conversation
 from hachi.gateway._turn_log import FinishedTurn, is_kept, log_turn
+from hachi.gateway._turn_totals import read_totals
 from hachi.gateway.job_registry import build_job_registry
-from hachi.gateway.mcp_boot import ServerStart, start_side_by_side
+from hachi.gateway.mcp_boot import ServerStart, reconcile_mcp_servers, start_side_by_side
 from hachi.gateway.schedule_runs import run_in_chat
 from hachi.gateway.shared_services import (
     ProcessSharedServices,
     open_run_state_store,
     shutdown_session_resources,
 )
-from hachi.gateway.skill_library import list_skills
+from hachi.gateway.skill_library import list_skills, reload_tool_servers
 from hachi.gateway.turn_endings import ending_fields
 from hachi.gateway.turn_rewind import TurnLog, TurnRewindMixin
 from hachi.gateway.turns import TurnRequest, new_turn_id
@@ -611,7 +617,7 @@ class AgentSession(TurnRewindMixin):
             transcript.append((role, content))
 
         self._resumed_transcript = transcript
-        return self.memory.seed_history(separate_questions(seeded))
+        return self.memory.seed_history(separate_questions(without_declined(seeded)))
 
     # ==========================================
     # TUI Read-Model Snapshots
@@ -1364,7 +1370,7 @@ class AgentSession(TurnRewindMixin):
                 session_id=self._session_id or "unknown",
                 surface=surface,
             ),
-            report_failure(self._emit_event, turn_id),
+            report_failure(self._emit_event, turn_id, lambda: read_totals(self.loop)),
         ):
             try:
                 return self._chat_impl_inner(user_input, turn_id=turn_id, surface=surface)
@@ -1503,6 +1509,7 @@ class AgentSession(TurnRewindMixin):
                 "request_id": start_turn(turn_id),
                 "user_input": user_input,
                 "prompt_preview": user_input[:140],
+                **read_totals(self.loop),
             },
         )
 
@@ -1576,6 +1583,8 @@ class AgentSession(TurnRewindMixin):
         with turn_approvals(self.action_approver) as approvals, watch_memory() as changes:
             turn_context = replace(turn_context, approvals=approvals)
             response: str = self.loop.run(turn_context=turn_context) or ""
+        if turn_outcome(response) is TurnOutcome.DECLINED:
+            self.memory.drop_turn()  # Claude declines each request that still holds it.
 
         # 5b. If the loop suspended this turn, persist a durable WAITING run + arm its wait
         #     condition. This gives the wake/recover/sweep subsystem and
@@ -1610,8 +1619,8 @@ class AgentSession(TurnRewindMixin):
                     "_chat_impl: failed to log turn %s to session store", turn_id, exc_info=True
                 )
 
-            # Persist cumulative cost/token totals for this session and update the
-            # rolling daily spend ledger with the per-turn delta.
+            # Save the session's totals once more, with what a tool or a sub-agent spent
+            # after the last call, and work out what this turn used.
             _turn_cost_usd = 0.0
             _turn_tokens = 0
             try:
@@ -1656,8 +1665,10 @@ class AgentSession(TurnRewindMixin):
             # Generate a session title once, from the opening exchange. Runs on the
             # job queue so it never blocks this turn (drained at the next turn /
             # shutdown); falls back to inline generation when no queue is wired.
-            # A turn stopped by a cap has no exchange to title, and the title costs a call.
-            if not (self._title_generated or response.startswith("[BUDGET LIMIT REACHED]")):
+            # A turn that a cap stopped or the model declined has no exchange to title, and
+            # the title costs a call.
+            untitled = (TurnOutcome.SPENDING_LIMIT, TurnOutcome.DECLINED)
+            if not (self._title_generated or turn_outcome(response) in untitled):
                 self._title_generated = True
                 if self._is_ending.is_set():  # Nobody waits for another call to the model.
                     self._session_store.set_session_title(
@@ -1670,16 +1681,6 @@ class AgentSession(TurnRewindMixin):
 
     def _complete_turn(self, turn_id: str, response: str) -> str:
         """Report the end of a turn, and return its *response*."""
-        # Populate the ``model`` field so the frontend
-        # can display the "last used model" badge without a separate API call.
-        _cost_snap = None
-        try:
-            _tracker = getattr(self.loop, "cost_tracker", None)
-            if _tracker is not None:
-                _cost_snap = _tracker.snapshot()
-        except Exception:
-            pass
-
         self._emit_event(
             SESSION_CHAT_COMPLETED,
             {
@@ -1687,15 +1688,10 @@ class AgentSession(TurnRewindMixin):
                 "session_id": self._session_id,
                 "response_preview": (response or "")[:180],
                 **ending_fields(read_ending(response)),
-                # C-MODEL: actual model id for the last turn (None before first turn).
+                # C-MODEL: actual model id for the last turn (None before first turn), so the
+                # frontend can show the last used model without a separate API call.
                 "model": self._answered_by or None,
-                # Token split for per-turn usage display.
-                "input_tokens": _cost_snap.input_tokens if _cost_snap else None,
-                "output_tokens": _cost_snap.output_tokens if _cost_snap else None,
-                "total_tokens": _cost_snap.total_tokens if _cost_snap else None,
-                "estimated_cost_usd": (
-                    round(_cost_snap.estimated_cost_usd, 6) if _cost_snap else None
-                ),
+                **read_totals(self.loop),
             },
         )
 
@@ -1813,6 +1809,7 @@ def _configure_mcp_servers(
     gate: PermissionGate,
     emit: Callable[[str, dict[str, Any]], None],
     config: dict[str, Any] | None = None,
+    definitions: dict[str, str] | None = None,
 ):
     """Start MCP servers with permissions-aware configuration.
 
@@ -1895,7 +1892,10 @@ def _configure_mcp_servers(
                 continue
 
         # Start the server (filesystem with dynamic paths, or other MCP servers unchanged)
-        starts.append(ServerStart(node.name, partial(mcp_manager.setup_from_node, node)))
+        definition = repr(sorted((node.config or {}).items()))
+        starts.append(
+            ServerStart(node.name, partial(mcp_manager.setup_from_node, node), definition)
+        )
         og_server_names.add(node.name)
 
     # Load TOML [mcp_servers] entries so servers registered via the API
@@ -1945,8 +1945,17 @@ def _configure_mcp_servers(
             mcp_manager.register_boot_failure(server_name, decision.reason)
             continue
 
-        starts.append(ServerStart(server_name, partial(mcp_manager.setup_from_config, cfg)))
+        starts.append(
+            ServerStart(server_name, partial(mcp_manager.setup_from_config, cfg), repr(cfg))
+        )
 
+    running: list[str] = []
+    if definitions is not None:
+        disabled = {name for name, enabled in _mcp_enabled_map.items() if not enabled}
+        starts, running = reconcile_mcp_servers(mcp_manager, starts, definitions, disabled)
+    for name in running:
+        tool_count = mcp_manager.get_server_tool_count(name)
+        emit(MCP_SERVER_READY, {"server": name, "tool_count": tool_count})
     for name, started in start_side_by_side(starts):
         if started:
             tool_count = mcp_manager.get_server_tool_count(name)
@@ -2542,7 +2551,10 @@ def boot_agent(
         },
     )
 
-    # 1. Load Local Configuration and Brain, then reconcile PermissionGate + ActionApprover
+    # 1. Load Local Configuration and Brain, then reconcile PermissionGate + ActionApprover.
+    # The routing version comes first, so the session also adopts a routing that is saved
+    # while it starts.
+    routing_version = ProcessSharedServices.routing_version()
     config = load_config()
     brain_prompt = load_brain()
 
@@ -2687,9 +2699,16 @@ def boot_agent(
     )
 
     # 4. Reuse the process-shared MCP Manager (configured once per process, BB-363).
+    # Pass the raw config dict so TOML [mcp_servers] entries are also started.
+    tool_servers = reload_tool_servers(skill_engine)
     mcp_manager = _shared.ensure_mcp_configured(
         lambda mgr: _configure_mcp_servers(
-            skill_engine, mgr, gate, emit_runtime_event, config=config
+            tool_servers,
+            mgr,
+            gate,
+            emit_runtime_event,
+            config=config,
+            definitions=_shared.mcp_definitions,
         )
     )
     mcp_tool_count = mcp_manager.total_tool_count
@@ -2771,14 +2790,12 @@ def boot_agent(
             max_tokens=max_tokens,  # BB-117
         )
 
-        # Ensure RoutingConfigStore exists on the shared singleton and holds
-        # the boot snapshot so sessions can adopt future hot-reload updates at turn
-        # boundaries without a restart.
-        if getattr(_shared, "routing_store", None) is None:
+        # Give the shared RoutingConfigStore the boot snapshot, which a rollback of the
+        # first saved routing restores.
+        _routing_store = getattr(_shared, "routing_store", None)
+        if _routing_store is not None and _routing_store.current_snapshot is None:
             from hachi.core.llm import RoutingSnapshot
-            from hachi.gateway.routing_store import RoutingConfigStore
 
-            _rcs = RoutingConfigStore()
             _boot_snap = RoutingSnapshot(
                 registry=_model_registry,
                 policy=_routing_policy,
@@ -2786,8 +2803,7 @@ def boot_agent(
                 version=0,
                 source="boot",
             )
-            _rcs.init(_boot_snap)
-            _shared.routing_store = _rcs
+            _routing_store.init(_boot_snap)
 
         logger.info(
             "Routing boot: %d models registered; default=%s; auto=%s",
@@ -2817,7 +2833,7 @@ def boot_agent(
         if _model_router is not None
         else None
     )
-    cost_tracker = CostTracker(registry=_registry_for_cost)
+    cost_tracker = CostTracker(registry=_registry_for_cost or SavedPrices())
 
     emit_runtime_event(
         BOOT_PROGRESS,
@@ -3060,6 +3076,8 @@ def boot_agent(
         action_approver,
     )
 
+    loop._applied_routing_version = routing_version
+
     # BB-32: if live MCP servers were present at boot, persist "mcp" as an
     # always-on group so MCP tools are visible to the LLM every turn without
     # requiring a use_tools call.
@@ -3082,6 +3100,8 @@ def boot_agent(
     session.action_approver = action_approver
     _shared.attach_session(session)
     open_conversation(session, session_store, gateway_id=session_id, saved_id=resume_session_id)
+    if session._session_id is not None:
+        save_each_call(cost_tracker, session_store, session._session_id)
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
         session._max_daily_cost_usd = max_daily_cost_usd
