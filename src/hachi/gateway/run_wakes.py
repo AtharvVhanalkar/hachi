@@ -13,6 +13,7 @@ from hachi.core.runtime import store, waits
 from hachi.core.runtime.resume import can_resume
 from hachi.core.runtime.state import RunState, RunStatus, WaitCondition, WaitKind
 from hachi.gateway._waiting_runs import run_so_far
+from hachi.gateway.shared_services import open_run_state_store
 from hachi.jobs import Job
 
 if TYPE_CHECKING:
@@ -39,7 +40,8 @@ def save_wait(session: AgentSession, turn_id: str, wait: SuspendWorkflow) -> str
     """
     try:
         run = _build_run(session, turn_id, wait)
-        store.RunStateStore().upsert(run)
+        with open_run_state_store() as runs:
+            runs.upsert(run)
     except Exception as exc:  # A boundary: the turn has ended, and its reply says what failed.
         logger.warning("Could not save the task that turn %s suspended", turn_id, exc_info=True)
         return (

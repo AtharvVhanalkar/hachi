@@ -69,6 +69,7 @@ class _Computer:
         text = generate_permissions_og(self.tier, custom_paths=[str(self.desk)])
         blocked = ", ".join(map(str, self.blocked))
         text = re.sub(r"(?m)^blocked_paths=.*$", f"blocked_paths={blocked}", text)
+        text = re.sub(r"(?m)^(allowed_commands=[^*\n]+)$", r"\1, npm, npx", text)
         if self.may_delete:
             text = text.replace("allow_delete=false", "allow_delete=true")
         rules = self.home / "device-permissions.og"

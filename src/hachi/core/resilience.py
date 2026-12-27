@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import threading
 import time
 from collections import deque
@@ -46,7 +47,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 # HTTP status codes / exception patterns that indicate a transient error worth retrying.
-_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529})
 
 # Exception type names that are transient (matched by class name substring).
 _TRANSIENT_EXCEPTION_NAMES: tuple[str, ...] = (
@@ -332,7 +333,8 @@ def resilient_call(
             recorder.record_failure(exc)
             if not _is_transient(exc) or attempt >= policy.max_attempts:
                 raise
-            wait = policy.backoff_base_s * (2 ** (attempt - 1))
+            base_wait = policy.backoff_base_s * (2 ** (attempt - 1))
+            wait = base_wait * random.uniform(0.5, 1.5) if base_wait > 0.0 else 0.0  # noqa: S311 - retry jitter, not crypto
             logger.debug(
                 "resilient_call: attempt %d/%d failed (%s); retrying in %.2fs",
                 attempt,
@@ -386,6 +388,7 @@ class ResilientClient(BaseLLMClient):
             limit_first_answer(client, policy.timeout_s)
         # Expose `model` attribute from inner for cost tracking / introspection.
         self.model: str = getattr(inner, "model", "unknown")
+        self._active_client: BaseLLMClient = inner
 
     def _call_with_chain(
         self,
@@ -430,8 +433,8 @@ class ResilientClient(BaseLLMClient):
             try:
                 with require_pictures(required=looks_first):
                     response = resilient_call(fn_builder(client), self._policy, recorder)
-                if client is not self._inner:
-                    response.model = str(getattr(client, "model", ""))
+                response.model = str(getattr(client, "model", ""))
+                self._note_answer_of(client)
                 return response
             except ModelCallStoppedError:
                 raise
@@ -462,6 +465,19 @@ class ResilientClient(BaseLLMClient):
         request = ModelRequest(messages, system_prompt, tools, dynamic_system)
         return self._call_with_chain(request.ask)
 
+    def _fallback_stream_generate(
+        self, request: ModelRequest, earlier: Exception
+    ) -> Generator[str, None, LLMResponse]:
+        """Run non-streaming generate across fallbacks and yield its text once.
+
+        The loop repeats this call, so no fallback waits by itself (BB-787).
+        """
+        with leave_waits_to_caller():
+            response = self._call_with_chain(request.ask, include_primary=False, earlier=earlier)
+        if response.content:
+            yield response.content
+        return response
+
     def generate_stream(
         self,
         messages: list[Message],
@@ -471,6 +487,8 @@ class ResilientClient(BaseLLMClient):
     ) -> Generator[str, None, LLMResponse]:
         """Stream text deltas via the primary client (fallback uses generate)."""
         request = ModelRequest(messages, system_prompt, tools, dynamic_system)
+        if not self._recorder.snapshot().is_usable():
+            return (yield from self._stream_past_breaker(request))
         others_look = not pictures_are_required() and self._fallbacks_take(messages)
         try:
             return (yield from self._stream(request, others_look=others_look))
@@ -479,10 +497,42 @@ class ResilientClient(BaseLLMClient):
                 raise
         return (yield from self._stream(request, others_look=False))
 
-    def _stream(
-        self, request: ModelRequest, *, others_look: bool
+    def _stream_past_breaker(
+        self, request: ModelRequest
     ) -> Generator[str, None, LLMResponse]:
-        """Stream one answer, or raise the refusal of a picture that *others_look* at too."""
+        """Stream one answer while the breaker keeps the primary from being asked first."""
+        limit = self._recorder.limit
+        error = limit or RuntimeError(
+            f"Provider {self._recorder._provider} circuit breaker is open"
+        )
+        if self._fallbacks:
+            logger.warning(
+                "ResilientClient.generate_stream: primary circuit breaker open; "
+                "failing over to fallback chain"
+            )
+            try:
+                return (yield from self._fallback_stream_generate(request, error))
+            except ModelCallStoppedError:
+                raise
+            except Exception as exc:
+                error = exc
+        if limit is None:
+            raise error
+        return (
+            yield from self._stream(request, others_look=False, others_error=error)
+        )
+
+    def _stream(
+        self,
+        request: ModelRequest,
+        *,
+        others_look: bool,
+        others_error: Exception | None = None,
+    ) -> Generator[str, None, LLMResponse]:
+        """Stream one answer, or raise the refusal of a picture that *others_look* at too.
+
+        *others_error* says why the other clients didn't answer, if they were asked before.
+        """
         # Streaming complicates the retry/fallback story; we use the primary directly
         # for streaming and fall back to generate() on failure.
         t0 = time.monotonic()
@@ -513,30 +563,28 @@ class ResilientClient(BaseLLMClient):
                     raise
             latency_ms = (time.monotonic() - t0) * 1000
             self._recorder.record_success(latency_ms)
+            self._note_answer_of(self._inner)
             return response
         except ModelCallStoppedError:
             raise
         except Exception as exc:
             self._recorder.record_failure(exc)
-            if emitted:
+            if emitted or not self._fallbacks:
                 # BB-118: mid-stream failure; never retry/fail over (matches
                 # ExecutionLoop._stream_generate).
                 raise
-            if self._fallbacks:
-                logger.warning(
-                    "ResilientClient.generate_stream: primary failed (%s); "
-                    "falling back to generate() via chain",
-                    type(exc).__name__,
-                )
-                # The loop repeats this call, so no fallback waits by itself (BB-787).
-                with leave_waits_to_caller():
-                    response = self._call_with_chain(
-                        request.ask, include_primary=False, earlier=exc
-                    )
-                if response.content:
-                    yield response.content
-                return response
-            raise
+            if others_error is not None:
+                raise worth_waiting_for([others_error, exc]) from exc
+            logger.warning(
+                "ResilientClient.generate_stream: primary failed (%s); "
+                "falling back to generate() via chain",
+                type(exc).__name__,
+            )
+            return (yield from self._fallback_stream_generate(request, exc))
+
+    def _note_answer_of(self, client: BaseLLMClient) -> None:
+        self._active_client = client
+        self.model = getattr(client, "model", self.model)
 
     def _fallbacks_take(self, messages: list[Message]) -> bool:
         """Return whether a fallback that can be asked may look at the pictures of a chat."""
@@ -561,12 +609,12 @@ class ResilientClient(BaseLLMClient):
 
     @property
     def supports_vision(self) -> bool:
-        """Return ``True`` when the primary inner client's model has the VISION capability.
+        """Return ``True`` when the active client's model has the VISION capability.
 
-        Delegates to the inner client's ``supports_vision`` property so callers
-        need not unwrap the resilience layer.
+        Delegates to the active client's ``supports_vision`` property so callers
+        need not unwrap the resilience layer and failover updates the answer.
         """
-        return bool(getattr(self._inner, "supports_vision", False))
+        return bool(getattr(self._active_client, "supports_vision", False))
 
     @property
     def max_tokens(self) -> int:

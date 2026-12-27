@@ -2,7 +2,7 @@
 
 A rule the user changed stays, and a rule that is still the old tier's default becomes the
 new tier's default. The file records which rules are the user's, because after a few changes
-a user's value can equal some tier's default (BB-371).
+a user's value can equal some tier's default (BB-1412).
 """
 
 from __future__ import annotations

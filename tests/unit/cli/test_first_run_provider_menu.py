@@ -255,7 +255,7 @@ def test_entering_a_key_for_the_current_provider_keeps_its_endpoint(
 def test_switching_the_provider_keeps_the_permission_tier(
     tier: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """BB-390: someone in the sandbox who switched providers was moved to guided."""
+    """BB-1432: someone in the sandbox who switched providers was moved to guided."""
     save_permission_tier(tier)
 
     ready, _ = _run_menu(monkeypatch, capsys, label=f"Switch to: {_LABELS['groq']}")

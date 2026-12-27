@@ -20,7 +20,7 @@ def _is_saved(text: str) -> bool:
 def test_a_fact_is_saved_once_the_provider_works_again(
     decoy: ModelServer, chosen: ModelServer, boot: Callable[[], AgentSession]
 ) -> None:
-    """BB-399: the job reported success after one failed call, and nothing tried again."""
+    """BB-1447: the job reported success after one failed call, and nothing tried again."""
     configure(chosen, "openai-compatible", "gpt-4o")
     chosen.fails_extraction = True
 

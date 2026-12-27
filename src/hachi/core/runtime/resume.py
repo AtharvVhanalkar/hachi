@@ -14,6 +14,7 @@ resume_run raises HonestResumeError so callers get a clear, explicit failure.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -75,42 +76,47 @@ def resume_run(run_id: str, result: dict[str, Any], retry_of: str = "") -> str:
     """
     from hachi.core.runtime.store import RunStateStore
 
-    store = RunStateStore()
-    run = store.get(run_id)
-    if run is None:
-        raise KeyError(f"No RunState found for run_id={run_id!r}")
+    store_cm = (
+        contextlib.closing(RunStateStore())
+        if isinstance(RunStateStore, type)
+        else contextlib.nullcontext(RunStateStore())
+    )
+    with store_cm as store:
+        run = store.get(run_id)
+        if run is None:
+            raise KeyError(f"No RunState found for run_id={run_id!r}")
 
-    no_op = f"no-op: status is {run.status.value}"
-    if cancel_in_closed_chat(store, run):
-        return "no-op: its chat was closed"
-    if run.status != RunStatus.WAITING or (run.detail and run.updated_at != retry_of):
-        logger.info("resume_run: run %r is %r; skipping", run_id, run.status.value)
-        store.put_back_lost_runs()  # A job comes back here when its process crashed.
-        return no_op
-
-    running = run.moved_to(RunStatus.RUNNING)
-    with store.carriers.hold(run_id):
-        if not store.replace(run, running):
+        no_op = f"no-op: status is {run.status.value}"
+        if cancel_in_closed_chat(store, run):
+            return "no-op: its chat was closed"
+        if run.status != RunStatus.WAITING or (run.detail and run.updated_at != retry_of):
+            logger.info("resume_run: run %r is %r; skipping", run_id, run.status.value)
+            store.put_back_lost_runs()  # A job comes back here when its process crashed.
             return no_op
-        try:
-            with stop_when_canceled(store, run_id):
-                reply = _do_resume(run.session_id, _wake_message(run, result), run.scheduled)
-        except HonestResumeError:
-            store.replace(running, run)
-            if cancel_in_closed_chat(store, run):
-                return "no-op: its chat was closed"
-            raise
-        except Exception as exc:  # A boundary: the turn can fail in any way.
-            logger.exception("resume_run: the turn of run %r failed", run_id)
-            detail = redact_secrets(str(exc) or type(exc).__name__)[0]
-            ended, reply = run.moved_to(RunStatus.WAITING, detail), f"failed: {detail}"
-        else:
-            ended = _state_after(run, reply)
-        store.replace(running, ended)
-        cancel_in_closed_chat(store, ended)
 
-    _try_emit(RUN_RESUMED, {"run_id": run_id, "session_id": run.session_id})
-    return reply
+        running = run.moved_to(RunStatus.RUNNING)
+        with store.carriers.hold(run_id):
+            if not store.replace(run, running):
+                return no_op
+            try:
+                with stop_when_canceled(store, run_id):
+                    reply = _do_resume(run.session_id, _wake_message(run, result), run.scheduled)
+            except HonestResumeError:
+                store.replace(running, run)
+                if cancel_in_closed_chat(store, run):
+                    return "no-op: its chat was closed"
+                raise
+            except Exception as exc:  # A boundary: the turn can fail in any way.
+                logger.exception("resume_run: the turn of run %r failed", run_id)
+                detail = redact_secrets(str(exc) or type(exc).__name__)[0]
+                ended, reply = run.moved_to(RunStatus.WAITING, detail), f"failed: {detail}"
+            else:
+                ended = _state_after(run, reply)
+            store.replace(running, ended)
+            cancel_in_closed_chat(store, ended)
+
+        _try_emit(RUN_RESUMED, {"run_id": run_id, "session_id": run.session_id})
+        return reply
 
 
 def can_resume(session_id: str | None) -> bool:
