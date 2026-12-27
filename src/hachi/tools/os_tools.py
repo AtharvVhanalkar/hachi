@@ -19,6 +19,7 @@ from typing import Any
 
 from hachi.core.agent import ToolRegistry
 from hachi.core.security import run_contained
+from hachi.tools import _terminal_path_guard as _tpg
 from hachi.tools._file_labels import label_terminal_output
 from hachi.tools._file_reading import READ_FILE_SCHEMA, read_labeled_file, read_text, take_part
 
@@ -283,7 +284,9 @@ def _raw_run_terminal_command(
                 return f"--- STDOUT ---\n{found}\n\nExit Code: 0"
             return f"--- STDERR ---\n{argv[1]}: not found\n\nExit Code: 1"
 
-        result = run_contained(argv, cwd=target_cwd, timeout=timeout, env=env)
+        result = run_contained(
+            argv, cwd=target_cwd, timeout=timeout, env=env or _tpg.build_terminal_env()
+        )
         if result.timed_out:
             return f"Error: Command timed out after {timeout} seconds."
 
@@ -333,7 +336,9 @@ def _raw_run_shell_script(script: str, cwd: str = ".", timeout: int = 120) -> st
             else:
                 argv = ["bash", str(script_path)]
 
-            result = run_contained(argv, cwd=target_cwd, timeout=timeout)
+            result = run_contained(
+                argv, cwd=target_cwd, timeout=timeout, env=_tpg.build_terminal_env()
+            )
             if result.timed_out:
                 return f"Error: Script timed out after {timeout} seconds."
 

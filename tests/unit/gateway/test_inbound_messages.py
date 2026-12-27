@@ -18,7 +18,7 @@ _MESSAGE = {"sender_id": "U1", "text": "pay the bill", "message_id": "Ev1"}
 
 
 def _client(turn: Callable[[], str]) -> TestClient:
-    app = create_gateway_app(GatewayControlPlane(on_chat=lambda _session, _prompt: turn()))
+    app = create_gateway_app(GatewayControlPlane(on_chat=lambda _session, _prompt, **_turn: turn()))
     return TestClient(app, raise_server_exceptions=False)
 
 

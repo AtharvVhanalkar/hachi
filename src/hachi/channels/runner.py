@@ -13,6 +13,7 @@ import threading
 from typing import TYPE_CHECKING
 
 from hachi.gateway.orchestrator import AgentSession, boot_agent
+from hachi.gateway.shared_services import ProcessSharedServices
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,7 +39,7 @@ class GatewaySessionRunner:
         if agent is None:
             # Outside the lock: a boot can wait for a slow MCP server.
             agent = self._boot()
-            agent.surface = "channel"  # Anyone may be writing, not only the user (BB-392).
+            agent.surface = "channel"  # Anyone may be writing, not only the user (BB-1430).
             with self._lock:
                 self._agents[session_key] = agent
         return agent
@@ -63,3 +64,4 @@ class GatewaySessionRunner:
             except Exception:
                 # One agent failing to shut down must not stop the others.
                 logger.exception("A channel agent session failed to shut down")
+        ProcessSharedServices.shutdown_all()

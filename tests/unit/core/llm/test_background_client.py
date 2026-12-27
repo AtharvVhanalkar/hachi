@@ -1,4 +1,4 @@
-"""How a queued job names the provider that its conversation used (BB-350)."""
+"""How a queued job names the provider that its conversation used (BB-1420)."""
 
 from __future__ import annotations
 

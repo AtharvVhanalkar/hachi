@@ -1,4 +1,4 @@
-"""Check and count the paid calls that tools and routes make outside the model loop (BB-384)."""
+"""Check and count the paid calls that tools and routes make outside the model loop (BB-1435)."""
 
 from __future__ import annotations
 

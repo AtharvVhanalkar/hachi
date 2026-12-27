@@ -438,6 +438,26 @@ def _tokens(command: str) -> list[str]:
     return [token.strip("\"'") for token in tokens] if is_windows else tokens
 
 
+_HOME_AT_START = re.compile(r"^(?:~|\$HOME|\$\{HOME\})(?=[/\\]|$)")
+
+
+def _expand_home(word: str) -> str:
+    """Return *word* with ``~`` or ``$HOME`` at its start replaced, which a shell would do."""
+    home = str(Path.home())
+    return _HOME_AT_START.sub(lambda _match: home, word)
+
+
+def command_words(command: str) -> list[str]:
+    """Split a command into the words that its program gets."""
+    is_windows = os.name == "nt"
+    try:
+        words = shlex.split(command.strip(), posix=not is_windows)
+    except ValueError:
+        return []
+    if is_windows:
+        words = [word.strip("\"'") for word in words]
+    return [*words[:1], *(_expand_home(word) for word in words[1:])]
+
 def split_command(command: str) -> tuple[str, list[str]]:
     """Return the name the allowlist matches, such as ``npm`` for ``NPM.cmd``, and the arguments."""
     tokens = _tokens(command)

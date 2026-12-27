@@ -1,4 +1,4 @@
-"""A provider's text and key go to the address in its settings, and to no other (BB-383)."""
+"""A provider's text and key go to the address in its settings, and to no other (BB-1434)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def environment(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
 def test_chat_goes_to_the_address_in_the_settings(
     decoy: ModelServer, environment: None, chosen: ModelServer, boot: Boot, path: str
 ) -> None:
-    """BB-383: chat for a company's own server went to Anthropic, with that server's key."""
+    """BB-1434: chat for a company's own server went to Anthropic, with that server's key."""
     _save(_provider("anthropic", chosen.url + path, 'api_key_env = "CHOSEN_KEY"'))
 
     boot().chat(SECRET)
@@ -94,7 +94,7 @@ def test_an_image_goes_to_the_address_of_the_second_provider(
 def test_the_vendors_key_stays_away_from_another_address(
     decoy: ModelServer, chosen: ModelServer, boot: Boot, keys: tuple[str, ...]
 ) -> None:
-    """BB-383: nothing is sent, and the message names the setting for the key."""
+    """BB-1434: nothing is sent, and the message names the setting for the key."""
     _save(_provider("anthropic", chosen.url, *keys))
 
     with pytest.raises(LLMNotConfiguredError, match="api_key_env"):
@@ -119,7 +119,7 @@ def test_a_key_that_is_gone_is_not_replaced_by_the_vendors_key(
 def test_a_named_key_wins_at_the_vendors_own_address(
     decoy: ModelServer, boot: Boot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BB-383: the key of a second Anthropic account was ignored."""
+    """BB-1434: the key of a second Anthropic account was ignored."""
     monkeypatch.setenv("WORK_KEY", "key-for-work")
     _save(_provider("anthropic", "", 'api_key_env = "WORK_KEY"'))
 
@@ -145,7 +145,7 @@ def test_a_sub_agent_with_its_own_model_stays_at_the_address(
 def test_setup_does_not_send_the_vendors_key_to_another_address(
     decoy: ModelServer, chosen: ModelServer, kind: str
 ) -> None:
-    """BB-383: the check of an address sent it the key that the vendor had issued."""
+    """BB-1434: the check of an address sent it the key that the vendor had issued."""
     assert probe_provider_connection(kind=kind, base_url=chosen.url).ok
     assert probe_provider_connection(kind=kind, base_url=chosen.url, api_key_env="CHOSEN_KEY").ok
 
@@ -155,7 +155,7 @@ def test_setup_does_not_send_the_vendors_key_to_another_address(
 def test_the_wizard_does_not_send_the_vendors_key_to_a_server_without_one(
     decoy: ModelServer, chosen: ModelServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BB-383: a local server received ``OPENAI_API_KEY`` when setup checked its address."""
+    """BB-1434: a local server received ``OPENAI_API_KEY`` when setup checked its address."""
     # The address, the model, no key, and the defaults after them.
     answers = iter([f"{chosen.url}/v1", "m", ""])
     monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *_args, **_kwargs: next(answers, ""))
@@ -185,7 +185,7 @@ def test_doctor_does_not_send_the_vendors_key_to_another_address(
 def test_the_web_test_sends_a_key_to_its_own_vendor(
     decoy: ModelServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BB-383: the Test button sent the key for Groq to OpenAI."""
+    """BB-1434: the Test button sent the key for Groq to OpenAI."""
     look_up = socket.getaddrinfo
 
     def answer(host: str, *args: Any, **options: Any) -> Any:
@@ -201,7 +201,7 @@ def test_the_web_test_sends_a_key_to_its_own_vendor(
 
 
 def test_the_web_test_calls_the_address_in_the_settings(decoy: ModelServer) -> None:
-    """BB-383: the Test button sent a key typed for another server to Anthropic."""
+    """BB-1434: the Test button sent a key typed for another server to Anthropic."""
     _save(_provider("anthropic", ELSEWHERE, 'api_key_env = "CHOSEN_KEY"'))
     typed = {"kind": "anthropic", "base_url": ELSEWHERE, "api_key": "typed-key"}
 

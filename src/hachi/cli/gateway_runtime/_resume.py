@@ -106,7 +106,7 @@ class _ResumeMixin(_RuntimeBase):
         """Boot an agent, which carries on its own conversation if it has one.
 
         It has one if both ids are the same, or if the agent replaces a live one, for example
-        after the provider changed (BB-379). The conversation is saved under another id.
+        after the provider changed (BB-1441). The conversation is saved under another id.
         """
         with self._agents_lock:
             is_replacement = resume_session_id is None and session_id in self._agents
