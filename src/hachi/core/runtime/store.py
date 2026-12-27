@@ -73,7 +73,7 @@ class RunStateStore:
             str(self._db_path), timeout=10, check_same_thread=False
         )
         self._conn.row_factory = sqlite3.Row
-        with file_lock(self._db_path):  # Another process may be creating it now (BB-394).
+        with file_lock(self._db_path):  # Another process may be creating it now (BB-1428).
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")

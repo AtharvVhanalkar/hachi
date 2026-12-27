@@ -55,7 +55,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
 def test_the_saved_key_stays_away_from_another_address(
     sent: list[httpx.Request], address: str
 ) -> None:
-    """BB-343 for Anthropic: its address counts since BB-383, so it has to be compared."""
+    """BB-343 for Anthropic: its address counts since BB-1434, so it has to be compared."""
     result = provider_admin.probe_provider(
         {"kind": "anthropic", "name": "__primary__", "base_url": address}
     )

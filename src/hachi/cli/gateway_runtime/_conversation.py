@@ -26,7 +26,7 @@ def carry_session(old: AgentSession, fresh: AgentSession) -> None:
     without its result.
 
     *fresh* gets the messages again before its first turn, because *old* can still be
-    answering now (BB-379).
+    answering now (BB-1441).
 
     Args:
         old: The agent that has the session.

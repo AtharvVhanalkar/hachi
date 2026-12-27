@@ -1,4 +1,4 @@
-"""Tests for what the cockpit says about the permission tier (BB-369, BB-372)."""
+"""Tests for what the cockpit says about the permission tier (BB-1427, BB-372)."""
 
 from __future__ import annotations
 
@@ -175,7 +175,7 @@ def test_the_rules_shown_are_those_of_the_tier(
 def test_the_rules_say_that_the_ask_before_settings_add_to_the_tier(
     connect: Callable[[_Gateway], CockpitData], tier: str, adds: bool
 ) -> None:
-    """BB-386: in the unrestricted tier, the cockpit said that Hachi asks about nothing."""
+    """BB-1438: in the unrestricted tier, the cockpit said that Hachi asks about nothing."""
     shown, _toasts = _show(connect(_Gateway(tier)))
 
     assert ("also asks before it sends data out or deletes files" in shown) is adds

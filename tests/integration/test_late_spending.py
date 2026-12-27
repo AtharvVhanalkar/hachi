@@ -1,4 +1,4 @@
-"""What a session spends after its last turn still counts (BB-385)."""
+"""What a session spends after its last turn still counts (BB-1436)."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ def _wait_until_spent(usd: float) -> None:
 def test_a_sub_agent_that_finishes_after_the_last_turn_counts_once(
     decoy: ModelServer, chosen: ModelServer, boot: Boot, let_it_answer: threading.Event
 ) -> None:
-    """BB-385: the ledger got a session's spend only when a turn ended."""
+    """BB-1436: the ledger got a session's spend only when a turn ended."""
     configure(chosen, *PRICED)
     session = boot()
     session.chat("hello")  # too short to be read for facts

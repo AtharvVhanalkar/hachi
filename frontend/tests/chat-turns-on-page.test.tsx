@@ -53,8 +53,8 @@ function transcript(): string[] {
 }
 
 const reads = (...lines: string[]) => waitFor(() => expect(transcript()).toEqual(lines));
-const isWorking = () => waitFor(() => expect(screen.getByText('Hachi is working')).toBeVisible());
-const isResting = () => waitFor(() => expect(screen.getByText('Hachi is on watch')).toBeVisible());
+const isWorking = () => screen.findByRole('button', { name: 'Stop generating' });
+const isResting = () => screen.findByRole('button', { name: 'Send message' });
 
 const ask = (id: string, target: string) => ({
   request_id: id,
@@ -66,6 +66,11 @@ const ask = (id: string, target: string) => ({
 
 beforeEach(() => {
   sessionStorage.clear();
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }));
   gateway = new ChatGateway();
 });
 afterEach(() => {
