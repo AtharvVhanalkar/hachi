@@ -10,8 +10,9 @@ from hachi.cli.commands._provider_key_names import (
     is_named_by_a_provider,
     print_other_keys,
 )
+from hachi.cli.commands._refused_saves import end_with_reason, explaining_refused_saves
 from hachi.core.config import read_env
-from hachi.core.security import CredentialVault
+from hachi.core.security import CredentialVault, KeyStoreError, check_secret_readable
 
 console = Console()
 
@@ -123,7 +124,8 @@ def cred_set(
     for key, value in given:
         if key not in KNOWN_CREDENTIAL_KEYS and not is_named_by_a_provider(key):
             console.print(f"[yellow]Warning:[/yellow] unknown key {key!r}. Storing it anyway.")
-        vault.set_token(key, value)
+        with explaining_refused_saves(console):
+            vault.set_token(key, value)
         table.add_row("[green]Saved:[/green]", f"[cyan]{key}[/cyan]")
         saved.append(key)
 
@@ -151,6 +153,10 @@ def cred_get(
         value = None
 
     if value is None:
+        try:
+            check_secret_readable(key)
+        except KeyStoreError as exc:
+            end_with_reason(console, f"Hachi can't read {key}.", exc)
         console.print(f"[yellow]{key}[/yellow]: [dim]\\[not set][/dim]")
     else:
         console.print(f"[cyan]{key}[/cyan]: {_mask_secret(value)}")
@@ -230,7 +236,7 @@ def cred_unset(
                 f"[yellow]Not found:[/yellow] {key!r}. `hachi list-keys` shows what is stored."
             )
     except Exception as exc:
-        console.print(f"[yellow]Warning:[/yellow] could not remove {key!r} from vault: {exc}")
+        end_with_reason(console, f"{key} wasn't deleted.", exc)
 
     if read_env(key) is not None:
         console.print(

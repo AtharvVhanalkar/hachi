@@ -584,7 +584,7 @@ This is the closest Windows equivalent of the `export VAR=...` pattern used in U
 |----------|---------|---------|
 | `ANTHROPIC_API_KEY` | unset | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | unset | API key for the `openai-compatible` provider. |
-| `HACHI_SERVER_<ADDRESS>_API_KEY` | unset | API key for a server of your own. Hachi saves the key that you type for it under this name, for example `HACHI_SERVER_LLM_EXAMPLE_COM_API_KEY` for `https://llm.example.com/v1`. |
+| `HACHI_SERVER_<ADDRESS>_<CHECKSUM>_API_KEY` | unset | API key for a server of your own. Hachi saves the key that you type for it under this name, for example `HACHI_SERVER_LLM_EXAMPLE_COM_EAEFBFB7_API_KEY` for `https://llm.example.com/v1`. The setup names it, and `hachi secrets --list` shows it. Another address has another name. |
 | `OPENROUTER_API_KEY` | unset | API key for the `openrouter` provider (200+ models). |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Server for the `anthropic` provider, for chats and for connection checks. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for `openai-compatible`, for chats and for connection checks. |
@@ -679,13 +679,14 @@ One resolver, `hachi.core.config.resolve_timezone_name`, feeds both, with this p
 
 1. `HACHI_TIMEZONE` environment variable
 2. `[locale] timezone` in `settings.toml`
-3. the `/etc/localtime` symlink target (Linux, macOS)
-4. the `/etc/timezone` file (Debian / Ubuntu)
-5. a zone whose current UTC offset matches the host's offset
-6. `UTC`, the last resort
+3. `TZ` environment variable, the usual way to set the zone of a container
+4. the `/etc/localtime` symlink target (Linux, macOS)
+5. the `/etc/timezone` file (Debian / Ubuntu)
+6. a zone whose current UTC offset matches the host's offset
+7. `UTC`, the last resort
 
 Every candidate is validated with `zoneinfo.ZoneInfo` and dropped on failure, so an invalid or unset value falls through to the next step instead of being sent to Google as a bogus `timeZone`.
-`"local"` and an empty value both mean "ask the host" (steps 3-6).
+`"local"` and an empty value both mean "ask the host" (steps 3-7).
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -693,6 +694,7 @@ Every candidate is validated with `zoneinfo.ZoneInfo` and dropped on failure, so
 
 Calendar tools accept naive datetimes (`2026-03-02T10:00:00`, no offset).
 They are interpreted in the resolved zone and sent with that offset attached, so a meeting is never quietly resolved in UTC and placed hours away from where the user meant.
+A schedule that you ask for in a chat follows the same zone, also when summer time starts or ends.
 
 ## Safety, budgets & rate limits
 

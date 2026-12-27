@@ -197,6 +197,33 @@ Until 1.0, a minor version can include breaking changes.
 - Erasing a message also erases why its task waits, and the task still goes on.
 - `hachi permissions --block` and `--allow` change the section that Hachi reads, also if another section has a line with the same name.
 - Removing an allowed folder also works with other capitalization, if the disk treats both names as one folder.
+- If a change of the permissions doesn't reach an open chat, the web UI says that instead of "Nothing was changed", and shows what is saved.
+- A task that waits for something the model names in an odd way, such as a number, no longer loses your message.
+- A stricter tier that you save in `settings.toml` in the web UI's editor applies to open chats too.
+- A canceled task can't begin to wait again.
+- The web UI's editor doesn't save a `settings.toml` that Hachi can't use, and names the mistake.
+- Hachi changes a part of a file with the new tool `edit_file`, without writing the rest of it again.
+  Small changes no longer lose other lines, and long files can be changed too.
+- A reminder that you ask for in a chat runs at that hour on your clock, and not in UTC.
+  Schedules that you made earlier keep their hour, and the lists of routines mark a time that is in UTC.
+- Models of every provider can look at a picture, and not only Claude.
+  With a model that can't read pictures, Hachi says so.
+- Hachi follows the `TZ` variable, so a container needs no extra setting for its time zone.
+- When a part of Hachi isn't installed, the answer names the command for your installation, and the model no longer tries to install it.
+- The agent finds its optional tools more often, for example to list your reminders or the MCP servers that are set up.
+- When your model provider allows only some requests per minute, Hachi waits for up to a minute and goes on, and Stop ends the wait.
+- A chat says which spending cap variable has a mistake, instead of "Internal server error".
+- On a computer without a keychain, `hachi set` and `hachi secrets --set` say how to save keys, instead of a traceback.
+- In the skill editor, Reject takes a change back if it reached the file before an error.
+- Hachi can count, sum, sort, and filter what is in a text, CSV, or Excel file with the new tool `query_file`.
+  Before, the model did that in its head, and the figures were often wrong.
+- A chat goes on after its model's provider refuses a picture, in whatever way the provider says so.
+  If the provider takes only one picture at a time, the model sees the newest one.
+- On Windows, and with a `TZ` that is a rule or a file, reminders and calendar events keep the right hour when summer time begins or ends.
+- A key that can't be saved now says why in the web form, in Telegram setup, and with a wrong `HACHI_SECRET_PASSPHRASE`.
+  Answers over HTTP no longer include the path of the `.env` file.
+- You can delete a key without a keychain, or without a passphrase on a computer with a keychain.
+  A delete that fails now says so and exits with status 1.
 - An answer that begins with words such as `[CANCELLED]` or `[INCOMPLETE]` is an answer like any other, not a stopped task.
 - The plain terminal chat (`hachi run --repl`) says why an answer stopped and what to do, instead of printing a marker such as `[INCOMPLETE]`.
 - Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.

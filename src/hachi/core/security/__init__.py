@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         grant,
         revoke,
     )
+    from hachi.core.security._key_store_errors import KeyStoreError
     from hachi.core.security._memory_guard import scan
     from hachi.core.security._net_guard import (
         ValidationResult,
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
     )
     from hachi.core.security._secret_store import (
         SecretStore,
+        check_secret_readable,
         create_default_secret_store,
         read_secret_store_backend,
     )
@@ -199,6 +201,8 @@ _EXPORTS = {
     "redact_structure": "_secret_scanner",
     "scan_tree": "_secret_scanner",
     "secret_fingerprint": "_secret_scanner",
+    "KeyStoreError": "_key_store_errors",
+    "check_secret_readable": "_secret_store",
     "SecretStore": "_secret_store",
     "create_default_secret_store": "_secret_store",
     "read_dotenv_value": "_dotenv_store",
@@ -232,6 +236,7 @@ __all__ = [
     "GrantedAccess",
     "HandlerApprover",
     "InteractivePermissionGate",
+    "KeyStoreError",
     "OutboundRateLimiter",
     "PermissionDecision",
     "PermissionGate",
@@ -254,6 +259,7 @@ __all__ = [
     "blocked_folder_in",
     "build_action_approver",
     "build_session_permissions",
+    "check_secret_readable",
     "check_tool_ask_before",
     "command_words",
     "commands_end_when",

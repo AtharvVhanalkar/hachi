@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from fastapi.responses import JSONResponse
 
-from hachi.core.config import SettingsFileError
+from hachi.core.config import InvalidCostCapError, SettingsFileError
 from hachi.core.errors import RewindError
 from hachi.core.llm import (
     LLMNotConfiguredError,
@@ -21,7 +21,7 @@ from hachi.core.llm import (
     explain_address_mistake,
     server_of,
 )
-from hachi.core.security import redact_secrets
+from hachi.core.security import KeyStoreError, redact_secrets
 from hachi.gateway.schemas.errors import ErrorResponse
 
 if TYPE_CHECKING:
@@ -87,6 +87,21 @@ async def settings_error_handler(_request: Request, exc: SettingsFileError) -> J
     return error_response(status_code=exc.http_status, code="invalid_settings", message=message)
 
 
+async def cap_error_handler(_request: Request, exc: InvalidCostCapError) -> JSONResponse:
+    """Name the variable that isn't a cap, instead of a chat without the cap (BB-373)."""
+    logger.error("Hachi can't use a spending cap: %s", exc.detail)
+    message = f"{exc.detail}. No conversation can start until you correct it and restart Hachi."
+    return error_response(status_code=500, code="invalid_settings", message=message)
+
+
+async def key_store_error_handler(request: Request, exc: KeyStoreError) -> JSONResponse:
+    """Say why a key wasn't saved or deleted. The answer leaves out the path (BB-784)."""
+    outcome = "deleted" if request.method == "DELETE" else "saved"
+    logger.error("A key wasn't %s: %s", outcome, exc.detail)
+    message = f"The key wasn't {outcome}. {exc.detail}"
+    return error_response(status_code=exc.http_status, code=exc.code, message=message)
+
+
 async def storage_error_handler(
     _request: Request, exc: OSError | sqlite3.OperationalError
 ) -> JSONResponse:
@@ -116,6 +131,8 @@ def _storage_reason(exc: OSError | sqlite3.OperationalError) -> str:
 def register_local_error_handlers(app: FastAPI) -> None:
     """Register the handlers for Hachi's own settings, files, and databases."""
     app.exception_handler(SettingsFileError)(settings_error_handler)
+    app.exception_handler(InvalidCostCapError)(cap_error_handler)
+    app.exception_handler(KeyStoreError)(key_store_error_handler)
     app.exception_handler(OSError)(storage_error_handler)
     app.exception_handler(sqlite3.OperationalError)(storage_error_handler)
 

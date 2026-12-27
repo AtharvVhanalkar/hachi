@@ -8132,10 +8132,11 @@ The agent pays far more attention to a comment beside the function than to a doc
   If the server rejected the key, "Try again" in the wizard deleted the one for OpenAI.
   With two servers of your own, the second one could get or delete the key of the first.
 - Root cause: A typed key was saved under the variable of the provider's kind, whatever the address was.
-- Fix: `key_variable_for` gives the key of each other server a name with its address, such as `HACHI_SERVER_LLM_EXAMPLE_COM_API_KEY`.
+- Fix: `key_variable_for` gives the key of each other address a name of its own, such as `HACHI_SERVER_LLM_EXAMPLE_COM_EAEFBFB7_API_KEY`.
+  The checksum in it keeps two addresses apart whose readable part is the same, such as two paths of one server.
   The settings refer to that name even if you skip the key, so that one you set later is used.
 - Avoid: Before you save or delete a secret under a name, check who else uses that name.
-- Locked by: `test_a_key_for_another_server_does_not_replace_the_vendors_key`, `test_the_wizard_keeps_the_vendors_key_when_another_server_rejects_one`, `test_a_server_never_gets_the_key_of_another_one`, `test_a_rejected_key_deletes_no_key_of_another_server`, and `test_a_key_that_you_set_as_the_wizard_says_is_used`.
+- Locked by: `test_a_key_for_another_server_does_not_replace_the_vendors_key`, `test_the_wizard_keeps_the_vendors_key_when_another_server_rejects_one`, `test_a_server_never_gets_the_key_of_another_one`, `test_a_rejected_key_deletes_no_key_of_another_server`, `test_each_address_has_a_key_name_of_its_own`, and `test_a_key_that_you_set_as_the_wizard_says_is_used`.
 
 ### BB-756: Tool calls of some servers never ran
 
@@ -8144,10 +8145,10 @@ The agent pays far more attention to a comment beside the function than to a doc
   An empty `delta` or `null` as the arguments ended the turn with an internal error.
 - Root cause: The code expected exactly what OpenAI sends.
 - Fix: `read_arguments` takes missing arguments for none if the server says that the model had finished.
-  `_find_call` begins a new call when a name comes with another id, or after complete arguments.
+  `_find_call` begins a new call when another name comes, or when another id or more arguments come after complete ones.
 - Avoid: Compatible servers leave fields out or set them to `null`.
   Test what Hachi does without each one.
-- Locked by: `test_a_tool_that_takes_no_arguments_runs_without_them`, `test_a_tool_call_that_was_cut_off_before_its_arguments_is_marked`, `test_two_tool_calls_without_a_number_of_their_own_stay_two`, and `test_two_tool_calls_without_an_id_stay_two`.
+- Locked by: `test_a_tool_that_takes_no_arguments_runs_without_them`, `test_a_tool_call_that_was_cut_off_before_its_arguments_is_marked`, `test_two_tool_calls_without_a_number_of_their_own_stay_two`, `test_two_tool_calls_without_an_id_stay_two`, `test_one_tool_call_in_odd_pieces_stays_one`, `test_a_broken_tool_call_does_not_spoil_the_next_one`, and `test_a_tool_without_arguments_does_not_get_those_of_another_one`.
 
 ### BB-757: A broken connection was called an empty reply
 
@@ -8158,6 +8159,16 @@ The agent pays far more attention to a comment beside the function than to a doc
   Only one without a single line is an empty reply.
 - Avoid: Don't leave the emptiest case out of a check.
 - Locked by: `test_a_stream_that_ends_after_its_comments_was_broken_off`.
+
+### BB-758: The web UI said that a saved change of the permissions wasn't saved
+
+- Symptom: You chose a stricter tier, removed a folder or a command, or changed an "Ask before" switch while an open chat couldn't restart.
+  The page said "Permissions not saved" or "Nothing was changed", and showed the old state.
+  The change was saved, and that one chat could still do what was allowed before.
+- Root cause: BB-738 made the gateway answer with an error that explains this, but the page replaced each error with a sentence of its own.
+- Fix: The page shows what the gateway says, and reads again what is saved.
+- Avoid: Don't turn the error of a change into "nothing changed", because only the side that made the change knows that.
+- Locked by: `config.test.ts`.
 
 ### BB-760: A timed task whose wake was lost waited forever
 
@@ -8192,9 +8203,10 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The gateway adds to the answer when Hachi goes on by itself, and the notice then doesn't ask for a reply.
   A process without the gateway, such as `hachi run --once`, names `hachi serve`.
   The wake message tells the model not to repeat what the conversation shows as done.
+  The reason that the model gives goes on one line, so it can't look like a note of the gateway.
   A message in the chat still doesn't end the task, because it can be about something else.
 - Avoid: When Hachi begins to do something by itself, look for each text that asks the user to do it.
-- Locked by: `test_a_timed_task_says_that_it_goes_on_by_itself`, `test_a_reply_to_a_timed_task_is_known_when_its_time_comes`, and `test_a_task_that_waits_says_who_carries_it_on`.
+- Locked by: `test_a_timed_task_says_that_it_goes_on_by_itself`, `test_a_reply_to_a_timed_task_is_known_when_its_time_comes`, `test_the_reason_of_a_wait_is_not_taken_for_a_note_of_hachi`, and `test_a_task_that_waits_says_who_carries_it_on`.
 
 ### BB-763: The web UI's editor undid a change that was made meanwhile
 
@@ -8205,9 +8217,10 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The editor sends the text that it loaded.
   If the file has another text by then, nothing is saved and the answer is 409.
   Applying a generated change and undoing it compare the file in the same way.
+  The texts are compared as a file gives them back, because a model can end lines in another way.
 - Avoid: A lock protects only what happens under it.
   When a person edits a copy, compare the original with the file before you write.
-- Locked by: `test_the_editor_does_not_undo_what_changed_since_it_was_opened`, `test_undoing_a_proposal_does_not_undo_a_later_change`, `authoring.test.ts`, and `Authoring.test.tsx`.
+- Locked by: `test_the_editor_does_not_undo_what_changed_since_it_was_opened`, `test_undoing_a_proposal_does_not_undo_a_later_change`, `test_a_proposal_with_other_line_ends_can_be_undone`, `authoring.test.ts`, and `Authoring.test.tsx`.
 
 ### BB-764: A folder that was blocked in the editor stayed open in open chats
 
@@ -8217,7 +8230,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: Saving, applying, or undoing a change of `device-permissions.og` in the editor reloads the agents of the open chats too.
   If one can't restart, the answer says so, and saving again tries it again.
 - Avoid: When a file decides what Hachi may do, let each way to save it take the same last step.
-- Locked by: `test_a_change_in_the_editor_counts_in_a_chat_that_is_already_open` and `test_saving_in_the_editor_again_reaches_the_chat_that_could_not_restart`.
+- Locked by: `test_a_change_in_the_editor_counts_in_a_chat_that_is_already_open`, `test_saving_in_the_editor_again_reaches_the_chat_that_could_not_restart`, `test_a_generated_change_can_be_applied_again_and_undone_after_a_chat_could_not_restart`, and `test_undoing_a_change_that_was_in_the_file_already_keeps_the_file`.
 
 ### BB-765: Erasing a message left what a sub-agent was asked and answered
 
@@ -8229,15 +8242,18 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: An entry names the turn that asked for it.
   Erasing a message deletes the entries of its turn, and the facts that were made of their answers.
   An entry from an older version is found by its time: after the turn before, and until the end of this one.
+  In 0.4.0 it didn't name its conversation either, so it counts as one of the next turn that ended in any conversation within an hour.
+  A fact stays if another sub-agent found the same, or if nobody knows which conversation taught it.
 - Avoid: When a store keeps text that comes from a message, keep with it which turn it is from.
-- Locked by: `test_an_erased_message_takes_the_tasks_of_its_sub_agents_with_it`, `test_erasing_finds_a_sub_agents_task_of_an_older_version_by_its_time`, and `test_the_records_of_an_older_version_stay_readable`.
+  When you have to guess, don't delete what a person may still want.
+- Locked by: `test_an_erased_message_takes_the_tasks_of_its_sub_agents_with_it`, `test_erasing_finds_a_sub_agents_task_of_an_older_version_by_its_time`, `test_erasing_finds_a_sub_agents_task_of_0_4_0`, `test_erasing_leaves_the_sub_agents_tasks_of_deleted_conversations`, `test_a_fact_that_another_sub_agent_found_too_stays`, and `test_the_records_of_an_older_version_stay_readable`.
 
 ### BB-766: Erasing a message left the reason of a task that waits
 
 - Symptom: You erased a message whose task waited for something.
   `runs.db` still had the sentence that the model had written about it, such as "Clara confirms the word ...".
 - Root cause: BB-683 removed that text only when the whole conversation was deleted.
-- Fix: Erasing a message clears the reason of the task that its turn began.
+- Fix: Erasing a message clears the reason of the task that its turn began, and what it waits for if that is a person.
   The task itself stays and goes on, because nothing reads the saved reason, and to erase a text isn't to stop a task.
 - Avoid: When you find one more place that keeps a text, look at each way to remove it: the conversation, the fact, and the message.
 - Locked by: `test_an_erased_message_takes_the_reason_of_its_waiting_task_with_it` and `test_erasing_finds_a_waiting_task_of_an_older_version_by_its_time`.
@@ -8262,6 +8278,228 @@ The agent pays far more attention to a comment beside the function than to a doc
   If nothing matches, the answer has `modified: false`, and the web UI says that the folder wasn't on the list.
 - Avoid: Ask the file system whether two paths are the same, and tell the person when a change found nothing to change.
 - Locked by: `test_a_folder_is_removed_by_each_name_that_means_it`, `test_another_folder_that_looks_alike_stays`, and `config.test.ts`.
+
+### BB-769: A task that waited for something odd lost the whole message
+
+- Symptom: A model wanted to wait for order 42, and sent the number instead of a text.
+  The answer was an internal error, and your message was gone from the conversation, although its tools had run.
+- Root cause: BB-761 made the saving of a waiting task speak up, but moved the step that builds the record out of the part that may fail.
+  Nothing checks what a model sends against the tool's schema.
+- Fix: The tool turns each value into text.
+  Building the record is inside the part that may fail.
+- Avoid: Treat what a model sends as input from outside, whatever the schema says.
+- Locked by: `test_a_wait_with_an_odd_value_does_not_lose_the_turn`.
+
+### BB-770: A tier that was saved in the settings file didn't count in open chats
+
+- Symptom: You opened `settings.toml` in the web UI's editor and chose a stricter tier.
+  A new chat obeyed, but an open one still wrote files.
+- Root cause: BB-764 covered `device-permissions.og` only, and both files hold the tier.
+- Fix: If the `permissions` section of the settings changes in the editor, the open chats restart with it too.
+  Settings that Hachi can't use aren't saved, and the answer names the mistake.
+- Avoid: When two files decide the same thing, handle both in the same place.
+- Locked by: `test_a_tier_that_is_saved_in_the_settings_file_counts_in_an_open_chat` and `test_the_editor_does_not_save_settings_that_hachi_cannot_use`.
+
+### BB-771: A canceled task could begin to wait again
+
+- Symptom: You canceled a task just as its turn began to wait for another time.
+  The task was shown as canceled, and went on at that time all the same.
+- Root cause: A turn that waits again saves a new run, and nothing asked whether the run that it carries on was canceled.
+- Fix: The turn of a woken task looks at its own run right before it saves the next one, and ends as a canceled turn.
+- Avoid: When a piece of work can start its successor, check the stop signal at that point too.
+- Locked by: `test_a_canceled_task_does_not_begin_to_wait_again`.
+
+### BB-772: A small change to a file lost some of its lines
+
+- Symptom: You asked Hachi to change a port, a typo, or a name in a file.
+  The answer said that everything else was unchanged, but blank lines were gone, and once a line of code.
+  In a file of 20 KB, the change didn't work at all.
+- Root cause: The model could only write a whole file.
+  So it had to repeat every line that it didn't want to change, and a long file didn't fit in one answer.
+- Fix: The tool `edit_file` replaces one passage and leaves every other byte as it is.
+  It has the same permission checks and the same undo as `write_file`.
+  If the passage isn't in the file, or is there more than once, nothing changes.
+- Avoid: Don't make a model repeat text that should stay the same.
+  Compare the whole file after a live task, not only the part that should change.
+- Locked by: `test_an_edit_leaves_the_rest_of_the_file_as_it_is`, `test_a_file_longer_than_one_reading_can_be_edited`, `test_line_ends_stay_the_way_they_are`, `test_an_edit_that_does_not_fit_changes_nothing`, and `test_a_chat_edits_a_file_without_asking_and_can_undo_it`.
+
+### BB-773: "Every weekday at 8" ran at another hour
+
+- Symptom: In India, a reminder that a person asked for in a chat at 8 in the morning was set for 8:00 UTC, which is 13:30 there.
+  In another run with the same words, the model converted the time and the reminder was right.
+  The lists of routines showed both as if their times were on the user's clock.
+  On a server with `HACHI_TIMEZONE` set, the model also read the server's time as the local one.
+- Root cause: `create_schedule` said "Times are UTC" and left the conversion to the model, although the scheduler can evaluate a cron expression in the user's time zone.
+  A converted time would also have moved by an hour with summer time, and could have landed on the wrong day of the week.
+- Fix: The tool reads a cron expression, and a single time without an offset, on the user's clock, and answers with the day and the time there.
+  `_build_time_header` uses `resolve_tzinfo`, as the scheduler and the calendar do.
+  The lists of routines mark a time that is in UTC, as `hachi schedule add --cron` still makes them.
+- Avoid: Don't let the model convert times.
+  Take them as the user says them, and convert them in code.
+- Locked by: `test_a_cron_time_is_on_the_clock_of_the_user`, `test_a_single_time_without_an_offset_is_on_the_clock_of_the_user`, `test_the_list_shows_when_each_schedule_runs_on_the_clock_of_the_user`, `test_the_time_header_uses_the_time_zone_of_the_settings`, `test_the_label_says_when_a_time_is_in_utc`, and `the label of a routine (BB-773)` in `work.test.ts`.
+
+### BB-774: Only Claude could see a picture
+
+- Symptom: With OpenAI, OpenRouter, Gemini, or any other OpenAI-compatible provider, a model that looked at a picture read "Loaded image", and got no picture.
+  It then guessed, or tried other tools until the turn reached a limit.
+  A separate model for pictures under `[routing.capabilities].vision` got none either, unless it was a Claude model.
+- Root cause: `OpenAICompatibleClient._adapt_messages` kept only the text of a message and of a tool result.
+  The tests of `view_image` checked what the tool returns, and not what the provider gets.
+  A chat that began with another provider and went on with Claude sent it a picture in a format that it refuses.
+- Fix: `to_openai_messages` in `core/llm/_pictures.py` puts the pictures in a user message after the tool results, because a tool message can hold only text there.
+  `to_claude_content` converts the other way.
+  When a provider refuses a request with a new picture, the client asks again without it, and the model reads that it can't see the picture.
+- Avoid: When a client leaves out something that it can't send, tell the model.
+  Test what arrives at the provider.
+- Locked by: `tests/integration/test_pictures_for_models.py`.
+
+### BB-775: Hachi ignored the time zone of its container
+
+- Symptom: With `TZ=Asia/Tokyo` and no other setting, Google Calendar and the reminders of a chat used the zone of `/etc/localtime`, which is UTC in most containers.
+- Root cause: `resolve_timezone_name` knew Hachi's own variable and the files of the computer, and not the variable that every other program follows.
+- Fix: It reads `TZ` after Hachi's own settings and before the files.
+  For a rule such as `JST-9`, it finds a zone with the same offset.
+- Avoid: Before you add a way to find a fact about the computer, check what `date` does in a container.
+- Locked by: `test_resolver_follows_the_zone_of_the_process` and `test_resolver_follows_a_zone_that_has_no_name`.
+
+### BB-776: The model tried to install what a tool needs
+
+- Symptom: Without the part that makes presentations, the model answered a request for one with up to 30 calls to `uv`, `pip`, and `python`, until the turn reached its limit.
+  The same happened with a spreadsheet, and with a web page when no browser was installed.
+  `read_file` said that Hachi reads PNG pictures, when it couldn't read one.
+- Root cause: The tools told the model to run a command that it may not run.
+  Two of the commands were also wrong for some installations: `uv sync --extra` removes the other parts, and `pip install` doesn't reach an installation by `uv tool`.
+- Fix: The tools name the command from `install_command`, and add that only the user can run it.
+  `read_file` names the tool that looks at pictures.
+- Avoid: The answer of a tool is an instruction to the model, so say who can do what it names.
+- Locked by: `tests/unit/tools/test_missing_parts.py`.
+
+### BB-777: The model didn't find tools that it had
+
+- Symptom: Asked "Which reminders have I set up?", sarvam-105b said that it found none, without a look at the schedules, in 6 of 6 runs.
+  Asked for the MCP servers, it searched files and the environment with up to 18 calls, and never used `list_mcp_servers`.
+- Root cause: The system prompt gives only the names of the optional groups, and tells the model to begin with `search_skills`, which knew nothing about tools.
+  Nine tools had no entry in `_GROUP_BY_TOOL_NAME`, so they were in `integrations`, a name that tells nothing about them.
+- Fix: `search_skills` also names the optional groups whose tools fit the query, and how to get them.
+  Each of the nine tools has a group that tells its purpose.
+- Avoid: When you add a tool that isn't always sent, give it a group, and try whether a model finds it by a question that doesn't name it.
+- Locked by: `tests/integration/test_finding_tools.py`.
+
+### BB-778: A rate limit ended the answer after three seconds
+
+- Symptom: When a provider allowed only some requests per minute, a chat that used many tools failed with status 429, and its whole answer was lost.
+  With Claude, a Stop had no effect while the limit lasted, for up to a minute.
+- Root cause: The loop tried three times within 3 seconds after any passing failure, and didn't read `Retry-After`.
+  Anthropic's SDK did wait for as long as the server asked, but in a sleep that nothing can end.
+- Fix: `plan_retry` in `core/agent/_retry_wait.py` waits as long as the provider asks, or 5, 15, and 40 seconds.
+  It gives up at once if the provider asks for more than a minute.
+  `AnthropicHttpClient` leaves that wait to the loop, where a Stop and the time limit end it.
+- Avoid: Choose a wait by what failed: an overloaded server is back in seconds, and a limit per minute isn't.
+  When an SDK repeats calls on its own, check that its waits obey a Stop.
+- Locked by: `tests/integration/test_rate_limits.py`.
+
+### BB-779: A cap variable with a mistake gave a chat no reason
+
+- Symptom: With `HACHI_MAX_DAILY_COST_USD=five`, a new chat said "Internal server error", and only the Spend page named the variable.
+- Root cause: `InvalidCostCapError` had no handler in the gateway, so it counted as an unexpected error.
+- Fix: `cap_error_handler` answers with the code `invalid_settings` and names the variable.
+- Avoid: When a new error can end a request, add its handler and a test that reads the answer.
+- Locked by: `test_a_variable_that_cannot_be_a_cap_is_named_and_the_settings_still_load`.
+
+### BB-780: Saving a key without a keychain ended in a traceback
+
+- Symptom: On a computer without a keychain, such as a server, `hachi set` and `hachi secrets --set` printed a traceback that ended with "Encrypted fallback requires HACHI_SECRET_PASSPHRASE".
+- Root cause: The commands didn't catch the error that the store raises on purpose, and its text named an internal part.
+- Fix: Both commands print one sentence, which names `HACHI_SECRET_STORE=dotenv`, the file that it belongs in, and the encrypted alternative.
+- Avoid: Try each command that saves something with `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`.
+- Locked by: `test_without_a_keychain_the_error_names_the_way_out`.
+
+### BB-781: The skill editor denied a change that it had written
+
+- Symptom: If a generated change to the permissions was applied while an open chat couldn't restart, the page kept the patch and showed the gateway's error.
+  Reject then said that nothing was written, although the file had the change.
+- Root cause: The page took any failed apply for one that wrote nothing.
+  The gateway writes the file first, and then restarts the open chats (BB-764).
+- Fix: After a failed apply, `rejectAuthoring` reads the file, and takes the change back if it's there.
+  Taking it back can restore the file and still fail in the same way, so it reads the file once more.
+- Avoid: Before a page says what is in a file after an error, read the file.
+- Locked by: `rejectAuthoring` in `authoring.test.ts`, and `usePatchDraft.test.ts`.
+
+### BB-782: A tool call with a wrong argument was answered with Hachi's own code names
+
+- Symptom: A model called `run_shell_script` with `command` instead of `script`.
+  The answer was `_make_guarded_run_shell_script.<locals>.guarded_run_shell_script() got an unexpected keyword argument 'command'`, which doesn't say what the tool takes.
+- Root cause: The tool registry passed Python's own error on to the model.
+- Fix: `check_arguments` compares the call with the tool's function first, and its message lists the arguments from the tool's definition.
+- Avoid: An error that a model reads names what it can do next.
+- Locked by: `tests/unit/core/agent/test_tool_arguments.py`
+
+### BB-783: A figure from a file was wrong or never came
+
+- Symptom: "Who spent the most in sales.csv?" had no right answer in 12 tries over files with 120 to 1,200 lines.
+  The model added up in its head, and ran into its output limit or named a wrong sum.
+- Root cause: No tool could calculate over a file.
+  Hachi's default tier doesn't allow `python3`, `awk`, or a pipe, so every way that the model knew was refused.
+- Fix: `query_file` answers one `SELECT` about the lines or the table of a file.
+  It works on a copy in memory, can only read, and ends after 20 seconds.
+  The refusals of commands name it.
+  A line break in a cell of a workbook no longer looks like the next row.
+- Avoid: When a rule refuses the usual way to do a common task, offer a safe way, and name it in the refusal.
+- Locked by: `tests/unit/tools/test_file_query.py`
+
+### BB-789: A picture that the provider refused could end every later message of a chat
+
+- Symptom: After `view_image`, each message failed, even "What is 2+2?".
+  It happened when the server answered with the status 413, 500, or 403, or with an error in the stream.
+  A picture that Claude couldn't read did the same.
+  A photo of a normal size never reached a model in Ollama, and `view_image` said that no vision model is configured.
+- Root cause: A picture stays in the history of its chat, and only four statuses counted as a refusal (BB-774).
+  What a provider refused was remembered for one turn, because a client lives for one turn.
+  The Ollama client counted the encoded picture as text.
+- Fix: `PictureMemory` belongs to the chat, and all clients use it.
+  After a refusal, it tries the newest picture alone, then the others without it, and then none, and keeps what worked.
+  A status 500 counts only when it comes twice, because any failure can have it.
+  Ollama's check counts 1,600 tokens for a picture, and `view_image` says why the vision model failed.
+- Avoid: What stays in the history of a chat must not be able to end the chat.
+- Locked by: `test_refused_pictures.py`, `test_ollama_context.py`, and `test_vision_routing_gate.py`
+
+### BB-790: The zone that Hachi guessed had no summer time
+
+- Symptom: On a computer in Berlin with `TZ=:/etc/localtime`, a reminder for 9:00 in July was set to 10:00.
+  The same could happen on Windows, which has no file that names the zone.
+- Root cause: `_offset_matched_timezone` compared only today's offset, so in winter it took Africa/Algiers for Berlin.
+  Since BB-775, a value of `TZ` that leads to a zone file went there too.
+- Fix: The guess takes a zone whose offset is the one of the computer's clock on each day of the next year.
+  `TZ` can name a link to a zone file, and a plain copy at `/etc/localtime` leaves the name to `/etc/timezone`.
+- Avoid: Two zones are the same only if they agree all year.
+- Locked by: `tests/unit/core/config/test_time_zones.py`
+
+### BB-784: Without a keychain, several ways of saving a key still hid why they failed
+
+- Symptom: The web form for another provider answered "An unexpected error occurred", and `hachi channel telegram --setup` ended in a traceback.
+  With a wrong `HACHI_SECRET_PASSPHRASE`, saving ended in a traceback or a 500, and `hachi get` said "[not set]".
+  `POST /runtime/secrets` sent the full path of the `.env` file to the client.
+- Root cause: BB-780 explained the refusal in two commands, not where the stores raise it.
+  A wrong passphrase raised `InvalidToken`, which has no text, and `get` took it for a missing key.
+- Fix: The stores raise `KeyStoreError`, which holds the reason without the path.
+  One gateway handler answers every route, `explaining_refused_saves` covers Telegram setup, and `hachi get` asks `check_secret_readable` why a saved key reads as missing.
+- Avoid: When you explain an error, raise the explanation at its source and search for every caller.
+  An HTTP answer leaves out paths.
+- Locked by: `test_keys_without_a_keychain.py`.
+
+### BB-785: A key couldn't be deleted without a keychain or without a passphrase
+
+- Symptom: `hachi unset` warned, exited 0, and left the key, `hachi secrets --delete` ended in a traceback, and `DELETE /runtime/secrets/X` answered 500.
+  With a keychain and no passphrase, the key was deleted and the command still reported a failure.
+  A keychain that refused the delete was reported as done.
+- Root cause: The delete ran through the keychain and then the encrypted file, and either one raised when it wasn't in use.
+  `KeyringSecretStore` also ignored every error from the delete.
+- Fix: `delete_from_stores` counts a closed store as a failure only if the key was last saved there, and tries that store first.
+  A locked keychain is a closed store, so it doesn't fail the delete of a key in the encrypted file.
+  A key in the `.env` file is refused without `HACHI_SECRET_STORE=dotenv`.
+  The keychain store reads the entry back after it deletes it.
+- Avoid: Test a delete with each store absent, and check afterwards that the key is gone.
+- Locked by: `test_keys_without_a_keychain.py`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

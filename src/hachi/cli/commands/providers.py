@@ -11,6 +11,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from hachi.cli.commands._provider_key_names import print_other_keys
+from hachi.cli.commands._refused_saves import explaining_refused_deletes, explaining_refused_saves
 from hachi.core.config import load_effective_config, read_env
 from hachi.core.security import create_default_secret_store
 
@@ -206,7 +207,8 @@ def _delete_secret(store: SecretStore, name: str) -> None:
     if not is_recorded and store.get(name) is None:
         console.print(f"[yellow]Not found:[/yellow] {name!r}")
         raise typer.Exit(1)
-    store.delete(name)
+    with explaining_refused_deletes(console, name):
+        store.delete(name)
     console.print(f"Deleted secret metadata and value for: [cyan]{name}[/cyan]")
 
 
@@ -268,7 +270,8 @@ def secrets(
             if not value:
                 console.print("[red]No value provided. The secret was not saved.[/red]")
                 raise typer.Exit(1)
-        store.set(name, value, metadata={"name": name, "labels": {"source": "cli"}})
+        with explaining_refused_saves(console):
+            store.set(name, value, metadata={"name": name, "labels": {"source": "cli"}})
         console.print(f"[green]Saved[/green] secret: [cyan]{name}[/cyan]")
         print_other_keys(console, name)
         return

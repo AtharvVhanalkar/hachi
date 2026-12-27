@@ -194,6 +194,104 @@ def test_saving_in_the_editor_again_reaches_the_chat_that_could_not_restart(
     assert "Permission Denied" in chosen.requests[-1]["body"]
 
 
+def test_a_generated_change_can_be_applied_again_and_undone_after_a_chat_could_not_restart(
+    chosen: ModelServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second try said "No pending proposal", although the first one asked for it."""
+    configure(chosen, "openai-compatible", "mine")
+    set_tier("guided", tmp_path)
+
+    def _fail(*_args: object) -> None:
+        raise OSError("Too many open files")
+
+    with run_gateway() as gateway:
+        gateway.open_session()
+        file = get_hachi_paths().permissions_file
+        before = file.read_text(encoding="utf-8")
+        blocked = before.replace("blocked_paths=", f"blocked_paths={tmp_path}, ")
+        with monkeypatch.context() as patch:
+            patch.setattr(gateway.runtime, "_boot_session_agent", _fail)
+            assert _generate_and_apply(gateway, chosen, blocked).status_code == 503
+
+        gateway.http.post(f"{_EDITOR}/apply", json={}).raise_for_status()
+        assert file.read_text(encoding="utf-8").strip() == blocked.strip()
+        gateway.http.post(f"{_EDITOR}/revert", json={}).raise_for_status()
+
+    assert file.read_text(encoding="utf-8") == before
+
+
+def test_a_tier_that_is_saved_in_the_settings_file_counts_in_an_open_chat(
+    chosen: ModelServer, tmp_path: Path
+) -> None:
+    """BB-770: only a new chat got the stricter tier that the editor had saved."""
+    configure(chosen, "openai-compatible", "mine")
+    set_tier("guided", tmp_path)
+    url = f"/authoring/targets/{get_hachi_paths().global_config_toml.name}"
+    write = {"path": str(tmp_path / "new.txt"), "content": "text"}
+
+    with run_gateway() as gateway:
+        chat = gateway.open_session()
+        boots = len(gateway.runtime.boots)
+        loaded = gateway.http.get(url).json()["source"]
+        body = {"content": f"{loaded}\n# A comment.\n", "original": loaded}
+        gateway.http.post(f"{url}/source", json=body).raise_for_status()
+        assert len(gateway.runtime.boots) == boots  # It changes nothing for a chat.
+
+        loaded = body["content"]
+        body = {"content": f'{loaded}\n[permissions]\ntier = "sandbox"\n', "original": loaded}
+        gateway.http.post(f"{url}/source", json=body).raise_for_status()
+
+        chosen.calls = [{"name": "write_file", "input": write}]
+        gateway.say(chat, "Go on.")
+
+    assert not (tmp_path / "new.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("mistake", "named"),
+    [("[permissions\n", "line"), ('[permissions]\ntier = "strict"\n', "permissions.tier")],
+    ids=["not TOML", "unknown tier"],
+)
+def test_the_editor_does_not_save_settings_that_hachi_cannot_use(
+    chosen: ModelServer, tmp_path: Path, mistake: str, named: str
+) -> None:
+    """They were saved, no new chat could start, and the message didn't name the mistake."""
+    configure(chosen, "openai-compatible", "mine")
+    set_tier("guided", tmp_path)
+    file = get_hachi_paths().global_config_toml
+    before = file.read_text(encoding="utf-8")
+
+    with run_gateway() as gateway:
+        gateway.open_session()
+        body = {"content": f"{before}\n{mistake}", "original": before}
+        answer = gateway.http.post(f"/authoring/targets/{file.name}/source", json=body)
+
+    assert answer.status_code == 400
+    assert "nothing was saved" in answer.json()["message"]
+    assert named in answer.json()["message"]
+    assert file.read_text(encoding="utf-8") == before
+
+
+def test_undoing_a_change_that_was_in_the_file_already_keeps_the_file(
+    chosen: ModelServer, tmp_path: Path
+) -> None:
+    """It went back to the text from before an earlier change, without a later edit."""
+    configure(chosen, "openai-compatible", "mine")
+    set_tier("guided", tmp_path)
+    file = get_hachi_paths().permissions_file
+    first = file.read_text(encoding="utf-8")
+
+    with run_gateway() as gateway:
+        _generate_and_apply(gateway, chosen, f"{first}\n# One.\n").raise_for_status()
+        edited = f"{first}\n# Two, by hand."  # The way that Hachi saves a model's answer.
+        file.write_text(edited, encoding="utf-8")
+        _generate_and_apply(gateway, chosen, edited).raise_for_status()
+
+        gateway.http.post(f"{_EDITOR}/revert", json={}).raise_for_status()
+
+    assert file.read_text(encoding="utf-8") == edited
+
+
 def test_a_skill_saved_in_the_editor_leaves_the_open_chats_alone(chosen: ModelServer) -> None:
     configure(chosen, "openai-compatible", "mine")
     set_tier("guided")

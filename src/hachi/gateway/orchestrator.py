@@ -116,6 +116,7 @@ from hachi.core.memory import (
 from hachi.core.obs.trace import TraceContext
 from hachi.core.obs.trace import bind as _bind_trace_ctx
 from hachi.core.obs.tracing import configure_from_env, span
+from hachi.core.runtime.cancellation import is_task_canceled
 from hachi.core.runtime.forgetting import forget_conversations, open_stores
 from hachi.core.runtime.state import ScheduledRun
 from hachi.core.security import (
@@ -267,7 +268,9 @@ _CORE_TOOL_NAMES: frozenset[str] = frozenset(
         # filesystem / shell
         "read_file",
         "find_files",
+        "query_file",
         "write_file",
+        "edit_file",
         "run_terminal_command",
         "rollback_changes",
         # ObjectGraph skills (3-pass) + the lazy-loading meta-tool. The skill-routing
@@ -308,9 +311,18 @@ _GROUP_BY_TOOL_NAME: dict[str, str] = {
     # tool-schema footprint (~1.3K tokens). Discoverable via the system prompt's
     # "OPTIONAL TOOL GROUPS" list; the model unlocks them with use_tools(group=...).
     "delegate_task": "delegation",
+    "delegate_parallel_tasks": "delegation",
     "list_roles": "delegation",
     "save_skill": "authoring",
     "skill_changelog": "authoring",
+    "skill_traverse_hints": "authoring",
+    "core_save_user_profile_structured": "memory",
+    "list_mcp_servers": "mcp_servers",
+    "add_mcp_server": "mcp_servers",
+    "remove_mcp_server": "mcp_servers",
+    "get_agent_config": "settings",
+    "set_agent_config": "settings",
+    "run_shell_script": "shell",
     "browser_act": "browser",
     "browser_screenshot": "browser",
     "python_sandbox": "sandbox",
@@ -1433,20 +1445,22 @@ class AgentSession(TurnRewindMixin):
                 "_chat_impl: failed to write interaction_log for turn %s", turn_id, exc_info=True
             )
 
-    def _persist_suspended_run_if_any(self, *, turn_id: str) -> str:
+    def _persist_suspended_run_if_any(self, *, turn_id: str, reply: str = "") -> str:
         """Save a durable WAITING run when the turn ended by ``core_suspend_workflow``.
 
         Without it, the loop's ``[WORKFLOW SUSPENDED]`` string would be the only trace, and
         nothing could wake, recover, or list the task.
 
         Returns:
-            What to add to the reply if the task won't go on, or nothing (BB-761).
+            The reply of the turn, with what becomes of the task (BB-761).
         """
         note_turn(self, turn_id)
         suspend = getattr(self.loop, "last_suspend", None)
         if suspend is None or not self._session_id or not is_kept(self.surface):
-            return ""
-        return save_wait(self, turn_id, suspend)
+            return reply
+        if is_task_canceled():
+            return "[CANCELLED]"  # The task can't begin to wait again (BB-771).
+        return reply + save_wait(self, turn_id, suspend)
 
     def _daily_cap_exceeded(self) -> str | None:
         """Return a reason string if today's rolling spend cap is hit, else ``None``.
@@ -1568,7 +1582,7 @@ class AgentSession(TurnRewindMixin):
         # 5b. If the loop suspended this turn, persist a durable WAITING run + arm its wait
         #     condition. This gives the wake/recover/sweep subsystem and
         #     GET /runs their inputs. No-op on a normal turn.
-        response += self._persist_suspended_run_if_any(turn_id=turn_id)
+        response = self._persist_suspended_run_if_any(turn_id=turn_id, reply=response)
 
         # 6. Queue prefetch for the NEXT turn
         self._enqueue_prefetch_job(user_input, turn_id)

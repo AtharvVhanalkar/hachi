@@ -224,12 +224,16 @@ interface GatewaySaveSourceResponse {
  *   content: The edited text.
  *   original: The text that the editor opened with. The gateway saves nothing if the file
  *     has another text by now, and the page then loads that text (BB-763).
+ *
+ * Returns:
+ *   Whether all went well. `isSaved` says that the file has the text although an open chat
+ *   didn't take it over.
  */
 export async function saveAuthoringSource(
   name: string,
   content: string,
   original: string,
-): Promise<{ ok: boolean; message?: string }> {
+): Promise<{ ok: boolean; message?: string; isSaved?: boolean }> {
   if (USE_MOCKS) {
     // In mock mode, update the store so the viewer reflects the edit immediately.
     const lines = content.split('\n').map((line): DiffLine => ['', line]);
@@ -249,8 +253,12 @@ export async function saveAuthoringSource(
     await loadAuthoringSource(name);
     return { ok: true };
   } catch (err: unknown) {
-    if (err instanceof ApiError && err.status === 409) await loadAuthoringSource(name);
     const message = err instanceof Error ? err.message : 'Save failed. Try again.';
+    if (err instanceof ApiError && err.status === 409) await loadAuthoringSource(name);
+    if (err instanceof ApiError && err.status === 503) {
+      const { source } = await loadAuthoringSource(name);
+      return { ok: false, message, isSaved: source === content };
+    }
     return { ok: false, message };
   }
 }
@@ -280,4 +288,53 @@ export async function revertAuthoring(name: string): Promise<void> {
     useStore.getState().showToast(msg, 'blocked');
     // Network errors surface the reconnecting banner via client.ts callback.
   }
+}
+
+/**
+ * Reject a patch that couldn't be applied, and leave the file without it.
+ *
+ * The gateway can write a patch and still fail, when an open chat can't restart with it. The
+ * file then has the change, so this takes it back (BB-781).
+ *
+ * Args:
+ *   name: The target.
+ *   patch: The lines of the patch.
+ *
+ * Returns:
+ *   Whether the file is without the patch.
+ */
+export async function rejectAuthoring(name: string, patch: DiffLine[]): Promise<boolean> {
+  const { rejectPatch, showToast } = useStore.getState();
+  const patched = patch.filter(([kind]) => kind !== 'del').map(([, text]) => text);
+  const isIn = (source: string) => source.trimEnd() === patched.join('\n').trimEnd();
+  const before = await loadAuthoringSource(name);
+  if (before.fetchError) {
+    showToast(before.fetchError, 'blocked');
+    return false;
+  }
+  if (!isIn(before.source)) {
+    rejectPatch();
+    return true;
+  }
+  let error: unknown;
+  try {
+    await apiSend('POST', `/authoring/targets/${encodeURIComponent(name)}/revert`, {});
+  } catch (err: unknown) {
+    error = err;
+  }
+  // The gateway can restore the file and still fail, just like when it applied the patch.
+  const after = await loadAuthoringSource(name);
+  if (after.fetchError || isIn(after.source)) {
+    showToast(error instanceof Error ? error.message : 'Reject failed. Try again.', 'blocked');
+    return false;
+  }
+  if (error) {
+    showToast(
+      "Rejected, and the file is as before. An open chat couldn't restart, so restart Hachi",
+      'blocked',
+    );
+  } else {
+    showToast('Rejected. The change was already in the file, and Hachi took it back', 'success');
+  }
+  return true;
 }
