@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 
 from hachi.core.runtime.forgetting import forget_taught_facts, open_stores
 from hachi.core.security import person_attached
+from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
 from hachi.gateway._startup import resolve_thread_limiter
 from hachi.gateway.attached_files import add_attached_files
 from hachi.gateway.control_plane import DEFAULT_MAX_PROMPT_CHARS, GatewayControlPlane
@@ -32,15 +33,22 @@ from hachi.gateway.session_stream import StreamWindow, session_event_stream
 from hachi.gateway.session_view import SessionView
 from hachi.gateway.shared_services import resolve_session_store
 from hachi.gateway.slash_commands import handle_slash_command
+from hachi.gateway.turns import TurnRequest, new_turn_id
 
 _log = logging.getLogger(__name__)
 
 
 def _build_augmented_prompt(
-    prompt: str, attachment_ids: list[str], max_chars: int = DEFAULT_MAX_PROMPT_CHARS
+    prompt: str,
+    attachment_ids: list[str],
+    max_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    *,
+    caller_hash: str | None = None,
 ) -> str:
-    """Append the attached files to *prompt*, if there are any."""
-    return add_attached_files(prompt, attachment_ids, max_chars) if attachment_ids else prompt
+    """Append those attached files to *prompt* that the caller may use, if there are any."""
+    if not attachment_ids:
+        return prompt
+    return add_attached_files(prompt, attachment_ids, max_chars, caller_hash)
 
 
 def build_sessions_router(
@@ -147,6 +155,7 @@ def _add_message_routes(
     _check_session_ownership: Callable[[str, str | None], None],
 ) -> None:
     """Add the route that sends a message, or answers a slash command, in a session."""
+    inflight_gate = InFlightIdempotencyGate()
     # A turn holds its thread while it waits for a person to answer an approval request.
     # Turns get threads of their own, so the routes that deliver the answer keep theirs.
     turn_threads = anyio.CapacityLimiter(resolve_thread_limiter())
@@ -176,8 +185,7 @@ def _add_message_routes(
         # side effects). The header wins over the body field; an absent key disables it.
         # One that arrives while the first still runs waits for its response (BB-432).
         idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
-        with control_plane.running_turns.hold(target, idem_key):
-            return _answer_once(session_id, target, payload, idem_key, caller_hash)
+        return _answer_once(session_id, target, payload, idem_key, caller_hash)
 
     def _answer_once(
         session_id: str,
@@ -187,29 +195,39 @@ def _add_message_routes(
         caller_hash: str | None,
     ) -> dict[str, Any]:
         store = resolve_session_store() if idem_key else None
-        if store is not None:
-            prior: dict[str, Any] | None = store.get_idempotent_response(target, idem_key)
-            if prior is not None:
-                return prior
-        # Intercept slash commands before the LLM.
-        slash_result: dict[str, Any] | None = handle_slash_command(control_plane, payload.prompt)
-        if slash_result is not None:
-            return slash_result
-        if control_plane.saved_sessions is not None:
-            control_plane.saved_sessions.resume(target, caller_hash)
-        augmented = _build_augmented_prompt(
-            payload.prompt, payload.attachment_ids, control_plane.max_prompt_chars
-        )
-        answering = control_plane.running_turns.answer({target, session_id}, idem_key or None)
-        with person_attached(), answering as turn:
-            result = control_plane.send_message(session_id=target, prompt=augmented)
-        result.update(session_id=session_id, turn_id=turn.turn_id)
-        # Persist only on success (send_message raises on failure → left retryable), and
-        # not when the conversation was deleted while the turn ran (BB-471).
         sessions = control_plane.saved_sessions
-        if store is not None and (sessions is None or sessions.find(target, caller_hash)):
-            store.save_idempotent_response(target, idem_key, result)
-        return result
+
+        def _execute_turn() -> dict[str, Any]:
+            # Intercept slash commands before the LLM.
+            slash_result: dict[str, Any] | None = handle_slash_command(
+                control_plane, payload.prompt
+            )
+            if slash_result is not None:
+                return slash_result
+            if sessions is not None:
+                sessions.resume(target, caller_hash)
+            augmented = _build_augmented_prompt(
+                payload.prompt,
+                payload.attachment_ids,
+                control_plane.max_prompt_chars,
+                caller_hash=caller_hash,
+            )
+            request_turn = TurnRequest(
+                turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id
+            )
+            answering = control_plane.running_turns.answer({target, session_id}, idem_key or None)
+            with person_attached(), answering:
+                result = control_plane.send_message(
+                    session_id=target, prompt=augmented, turn=request_turn
+                )
+            result.update(session_id=session_id, turn_id=request_turn.turn_id)
+            return result
+
+        def _is_kept() -> bool:
+            # A conversation that was deleted while the turn ran leaves nothing (BB-471).
+            return sessions is None or sessions.find(target, caller_hash) is not None
+
+        return inflight_gate.run_once(target, idem_key, store, _execute_turn, _is_kept)
 
 
 def _add_forget_routes(

@@ -36,6 +36,7 @@ from hachi.core.config import read_env
 from hachi.core.llm import Message
 from hachi.core.memory import _checkpoint, _history_window
 from hachi.core.memory._fact_jobs import queue_fact_job
+from hachi.core.memory._rewind import HistoryRewindMixin
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -116,7 +117,7 @@ def build_episode_summary(interactions: list[dict[str, Any]], *, max_chars: int 
 # second line of defense against whatever short strings LLM extraction
 # occasionally emits despite the "do not extract transient status" instruction.
 # ---------------------------------------------------------------------------
-# In UTF-8 bytes, because one Chinese or Hindi character says more than a letter (BB-396).
+# In UTF-8 bytes, because one Chinese or Hindi character says more than a letter (BB-1445).
 _MIN_FACT_LENGTH: int = 12
 
 _TRIVIAL_FACT_PATTERNS: frozenset[str] = frozenset(
@@ -214,6 +215,11 @@ def extract_facts(
         ``"extracted_typed:2"`` or ``"skipped:no_writer"``.
     """
     from hachi.core.llm import Message as _LLMMessage
+    from hachi.core.llm import UnconfiguredLLMClient as _UnconfiguredLLMClient
+
+    if llm_client is None or isinstance(llm_client, _UnconfiguredLLMClient):
+        logger.debug("extract_facts: no configured llm_client; skipping")
+        return "skipped:no_api_key"
 
     if not text or len(text.strip().encode()) < 10:
         return "skipped:too_short"
@@ -318,7 +324,7 @@ class TaskRecord:
         return f"[{self.skill_name}] {self.user_query} → {self.summary}"
 
 
-class MemoryManager:
+class MemoryManager(HistoryRewindMixin):
     """Production-grade session memory for the Hachi agent.
 
     Responsibilities:
@@ -387,7 +393,7 @@ class MemoryManager:
         self.job_queue = job_queue
         self.strict_errors: bool = True
         self._memory_writer: Any = None  # MemoryWriter; set by orchestrator for M1 write path
-        # The provider this conversation uses, so its text goes to no other one (BB-350).
+        # The provider this conversation uses, so its text goes to no other one (BB-1420).
         self.provider_id: str = ""
         # An AgentSession turns this off and extracts facts itself, because it knows who
         # wrote each message.
@@ -427,7 +433,7 @@ class MemoryManager:
 
         Args:
             user_content: The user's message.
-            assistant_content: The answer, which is never read for facts (BB-391).
+            assistant_content: The answer, which is never read for facts (BB-1429).
         """
         self.queue_fact_extraction(user_content)
 
