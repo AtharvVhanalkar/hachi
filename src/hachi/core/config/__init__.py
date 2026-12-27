@@ -60,6 +60,7 @@ if TYPE_CHECKING:
         PermissionsInForce,
         permissions_in_force,
         save_permission_tier,
+        write_missing_permissions,
     )
     from hachi.core.config._provider_answers import (
         HIDDEN_VALUE,
@@ -134,6 +135,7 @@ _EXPORTS = {
     "PermissionsInForce": "_permission_tier",
     "permissions_in_force": "_permission_tier",
     "save_permission_tier": "_permission_tier",
+    "write_missing_permissions": "_permission_tier",
     "HIDDEN_VALUE": "_provider_answers",
     "apply_connection_answers": "_provider_answers",
     "fill_hidden_headers": "_provider_answers",
@@ -271,6 +273,7 @@ __all__ = [
     "validate_config",
     "write_first_permissions",
     "write_global_config",
+    "write_missing_permissions",
 ]
 
 if not TYPE_CHECKING:
