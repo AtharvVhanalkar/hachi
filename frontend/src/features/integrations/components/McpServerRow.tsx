@@ -51,9 +51,20 @@ export function McpServerRow({ server, isLast }: McpServerRowProps) {
       <span className={styles.status}>
         <StatusChip status={server.status} size="row" />
       </span>
-      <span className={styles.tools}>{server.tools === 0 ? EMPTY_VALUE : server.tools}</span>
-      <span className={styles.transport}>{server.transport}</span>
-      <span className={styles.uptime}>{server.uptime}</span>
+      <div className={styles.metadata}>
+        <span className={styles.tools}>
+          <span className={styles.field}>Tools</span>
+          {server.tools === 0 ? EMPTY_VALUE : server.tools}
+        </span>
+        <span className={styles.transport}>
+          <span className={styles.field}>Type</span>
+          {server.transport}
+        </span>
+        <span className={styles.uptime}>
+          <span className={styles.field}>Uptime</span>
+          {server.uptime}
+        </span>
+      </div>
       {/* Fixed column as wide as the switch and its header (BB-17). */}
       <span className={styles.enabled} title={toggleLabel}>
         <Switch

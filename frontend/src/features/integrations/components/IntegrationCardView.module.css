@@ -83,6 +83,10 @@
   gap: var(--space-2);
 }
 
+.actions > button {
+  min-height: calc(var(--space-7) - var(--space-1));
+}
+
 /* The resting colors live here, not inline, so the hover rule can change them (BB-340). */
 .primary {
   flex: 1;
@@ -114,7 +118,7 @@
 }
 
 .failed {
-  color: var(--hachi-danger);
+  color: var(--hachi-danger-fg);
   border-color: var(--hachi-danger);
 }
 

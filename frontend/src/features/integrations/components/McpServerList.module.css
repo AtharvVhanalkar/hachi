@@ -97,8 +97,16 @@
 .serverError {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--hachi-danger);
+  color: var(--hachi-danger-fg);
   margin-top: 2px;
+}
+
+.metadata {
+  display: contents;
+}
+
+.field {
+  display: none;
 }
 
 .empty {
@@ -112,11 +120,12 @@
 .delete {
   flex-shrink: 0;
   width: 32px;
+  min-width: calc(var(--space-7) - var(--space-1));
+  min-height: calc(var(--space-7) - var(--space-1));
   justify-content: center;
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  height: 26px;
   padding: 0 var(--space-1);
   border: none;
   border-radius: 7px;
@@ -145,7 +154,7 @@
   padding: 0 var(--space-2);
   background: var(--hachi-danger-tint);
   border: var(--border-width) solid var(--hachi-danger);
-  color: var(--hachi-danger);
+  color: var(--hachi-danger-fg);
 }
 
 .add {
@@ -189,6 +198,20 @@
   .uptime {
     width: auto;
     text-align: left;
+  }
+
+  .metadata {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+    color: var(--hachi-ink);
+  }
+
+  .field {
+    display: block;
+    font: var(--text-small);
+    color: var(--hachi-muted);
   }
 
   .enabled {
