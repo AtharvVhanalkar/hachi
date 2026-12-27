@@ -442,7 +442,7 @@ class ResidentWorkerThread:
         return steps
 
     def _checkpoint_wal_stores(self) -> None:
-        """Run a best-effort passive WAL checkpoint after periodic retention sweeps (BB-374)."""
+        """Truncate the WAL files of jobs.db and sessions.db after retention sweeps (BB-1457)."""
         queue_conn = getattr(self._worker.queue, "_db_conn", None)
         queue_lock = getattr(self._worker.queue, "_lock", None)
         if queue_conn is not None and queue_lock is not None:
