@@ -668,7 +668,7 @@ function handleSseMessage(eventType: string, payload: Record<string, unknown>): 
         const turnDelta = Math.max(0, cumCost - _costCumAtTurnStart);
         store.hydrate({
           taskSpent: Math.round(turnDelta * 1000) / 1000,
-          // Without the day's total, one turn's cost would pass for today's spend (BB-349).
+          // Without the day's total, one turn's cost would pass for today's spend (BB-1403).
           ...(_spentAtTurnStart === undefined
             ? {}
             : { spent: Math.round((_spentAtTurnStart + turnDelta) * 1000) / 1000 }),

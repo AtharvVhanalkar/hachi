@@ -779,6 +779,12 @@ class ExecutionLoop:
         if review.warning and scope.claim_warning(review.warning):
             logger.warning(review.warning)
             self.on_event(BUDGET_UNENFORCED, {"message": review.warning})
+        if (
+            review.refusal is not None
+            and "turn cost cap" in review.refusal.reason
+            and self._ask_before_guard.turn_spend_approved
+        ):
+            return None
         return review.refusal
 
     def _stop_at_cap(self, refusal: _spend_guard.Refusal, user_input: str) -> str:
@@ -863,7 +869,10 @@ class ExecutionLoop:
         the start of this ``run()`` call, so only the spend incurred by the current
         user message is counted, not earlier turns in the same session.
         """
-        return _spend_guard.reached_cap_reason(self._turn_caps())
+        reason = _spend_guard.reached_cap_reason(self._turn_caps())
+        if reason is None:
+            return None
+        return self._ask_before_guard.confirm_turn_budget(reason)
 
     @property
     def last_tool_calls(self) -> list[str]:
@@ -1061,7 +1070,7 @@ class ExecutionLoop:
                 if dynamic_system is not None:
                     gen_kwargs["dynamic_system"] = dynamic_system
 
-                # BB-348: refuse a call that could cross a cap while it is still free.
+                # BB-1402: refuse a call that could cross a cap while it is still free.
                 refusal = self._refuse_next_call(gen_kwargs)
                 if refusal:
                     return self._stop_at_cap(refusal, user_input_for_turn)
@@ -1155,7 +1164,7 @@ class ExecutionLoop:
                         pass
 
                 # Stop before running tools if a per-turn budget cap is now exceeded. A
-                # finished answer is already paid for, so return it (BB-348).
+                # finished answer is already paid for, so return it (BB-1402).
                 turn_budget_reason = self._turn_budget_exceeded()
                 if response.tool_calls and turn_budget_reason:
                     self.on_event(BUDGET_EXCEEDED, {"reason": turn_budget_reason})

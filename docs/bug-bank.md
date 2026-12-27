@@ -3814,7 +3814,7 @@ for (const logo of logos) {
 - Fix: read the child's post-`execve` `VmHWM` from `/proc/self/status` in `test_runaway_output_does_not_exhaust_parent_memory`, and run full-suite pytest in `.github/workflows/ci.yml` and `scripts/preflight.py` with `-n auto --maxprocesses=6`.
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
-### BB-347: Starting Hachi replaced a hand-written provider with a detected or default one
+### BB-1401: Starting Hachi replaced a hand-written provider with a detected or default one
 
 - Symptom: until the setup wizard had run, `hachi serve`, `hachi gateway`, and the terminal UI rewrote a valid `settings.toml`.
   A working custom endpoint became `anthropic`, or `ollama` when the `ollama` command was on `PATH`, and a `sandbox` tier became `guided`.
@@ -3826,7 +3826,7 @@ for (const logo of logos) {
   `settings.example.toml` used `null`, which TOML doesn't have, so a copy of it never loaded; those keys are commented out now.
 - Avoid: Never write over a setting because a separate state file doesn't mention it; read the file you are about to change.
 - Locked by: `tests/unit/cli/test_first_run_setup.py`.
-### BB-348: Spending caps were checked after the money was spent, and did nothing for unpriced models
+### BB-1402: Spending caps were checked after the money was spent, and did nothing for unpriced models
 
 - Symptom: With a $0.01 session or daily cap, a $0.105 call ran and its reply came back with no warning.
   With a $0.01 turn cap, the call was paid for and its finished answer was thrown away.
@@ -3849,7 +3849,7 @@ for (const logo of logos) {
   When a wrapper stands in for a client, expose every attribute that callers read from the client, because a missing one read with a default fails without a sign.
   When a limit can't be enforced, say so.
 - Locked by: `tests/unit/core/agent/test_spend_caps.py`, `tests/integration/test_session_spend_caps.py`, `tests/unit/gateway/test_spend_limits_update.py`, `tests/test_config_get_set.py`, `tests/test_setup_engine.py`, `tests/test_cli_wizard.py`.
-### BB-349: Both UIs showed a $5.00 daily budget when no cap was set
+### BB-1403: Both UIs showed a $5.00 daily budget when no cap was set
 
 - Symptom: With no spending limit saved, the terminal UI and the web UI showed today's spend "of $5.00", so you looked protected when nothing would stop the spending.
   Changing the per-task cap in the web settings also saved that $5.00 as your real daily cap, and there was no way to remove a cap there.

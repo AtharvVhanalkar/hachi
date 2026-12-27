@@ -3022,7 +3022,7 @@ def boot_agent(
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
         session._max_daily_cost_usd = max_daily_cost_usd
-        # The loop and its sub-agents check the cap again before each call (BB-348).
+        # The loop and its sub-agents check the cap again before each call (BB-1402).
         cost_tracker.spend_scope.daily_budget = DailyBudget(
             limit_usd=max_daily_cost_usd,
             read_ledger=lambda: session_store.get_daily_spend(today_utc_str()),

@@ -53,13 +53,20 @@ class AskBeforeGuard:
         if self._policy is not None:
             self._turn_spend_approved = False
 
+    @property
+    def turn_spend_approved(self) -> bool:
+        """Whether the person already cleared this turn to go over its cost cap."""
+        return self._turn_spend_approved
+
     def check_tool(self, tool_call: ToolCall) -> str | None:
         """Return a denial message if *tool_call* is blocked by ``ask_before``, else ``None``."""
         return check_tool_ask_before(self._policy, self._approver, tool_call.name, tool_call.input)
 
     def confirm_turn_budget(self, turn_budget_reason: str) -> str | None:
         """Return a stop reason if the loop must stop, or ``None`` if cleared to continue."""
-        is_cost_limit = "per-turn cost limit" in turn_budget_reason
+        is_cost_limit = (
+            "per-turn cost limit" in turn_budget_reason or "turn cost cap" in turn_budget_reason
+        )
         if is_cost_limit and self._turn_spend_approved:
             return None
         approved, reason = confirm_spend_over_threshold(
