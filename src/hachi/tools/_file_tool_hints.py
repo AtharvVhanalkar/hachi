@@ -9,14 +9,26 @@ _DOCUMENT_WORDS = re.compile(
     re.IGNORECASE,
 )
 _PROGRAMS_THAT_LIST = re.compile(r"\s*(?:ls|find|dir|tree|du|stat|locate|mdfind)\b")
+_PROGRAMS_FOR_FILES = re.compile(r"\s*(?:rm|mv|cp|open|git|mkdir|rmdir|chmod|trash)\b")
+# The program that a command starts with, also after another command, but not behind a pipe.
 _PROGRAMS_FOR_TEXT = re.compile(
-    r"\b(?:awk|sed|sort|uniq|wc|cut|tr|grep|egrep|cat|head|tail|jq|perl|ruby|node|python[0-9.]*|"
-    r"csvsql|sqlite3)\b"
+    r"(?:^|&&|\|\||[;(]|\bdo\b)\s*(?:\w+=\S*\s+)*(?:\S*/)?"
+    r"(?:awk|sed|sort|uniq|wc|cut|tr|grep|egrep|cat|head|tail|comm|diff|join|paste|jq|perl|ruby|"
+    r"python[0-9.]*|csvsql|sqlite3)\b",
+    re.MULTILINE,
+)
+# Such as sed -i and perl -pi, also behind find -exec or in a loop.
+_REPLACES = re.compile(r"\b(?:sed|perl)\b(?:\s+-\w+)*?\s+(?:-\w*i|--in-place)")
+_REPLACE = (
+    "edit_file replaces a text in a file and leaves everything else as it is, with replace_all "
+    "in every place. Call it once for each file."
 )
 _LIST = "find_files finds files by name, or by words in them."
 _CALCULATE = (
-    "query_file counts, sums, sorts, and filters what is in a file, and finds duplicates. "
-    "With save_as, it saves what it finds as a file."
+    "query_file counts, sums, sorts, filters, and compares what is in files, and finds "
+    'duplicates. One question can read several files of a folder: SELECT * FROM "a.csv" UNION '
+    'ALL SELECT * FROM "b.csv". With save_as, it saves what it finds as a file, so call it '
+    "once for each file that you need."
 )
 _WRITE_DOCUMENT = (
     "Don't look for other programs. For a new Word document or PDF, save a .html file with "
@@ -30,8 +42,12 @@ def suggest_file_tool(command: str) -> str:
 
     A model that isn't told gives up, or tries one program after the other (BB-791).
     """
+    if _REPLACES.search(command):
+        return _REPLACE
     if _PROGRAMS_THAT_LIST.match(command):
         return _LIST
+    if _PROGRAMS_FOR_FILES.match(command):
+        return ""
     if _DOCUMENT_WORDS.search(command):
         return _WRITE_DOCUMENT
     return _CALCULATE if _PROGRAMS_FOR_TEXT.search(command) else ""

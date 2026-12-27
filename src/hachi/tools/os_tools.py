@@ -28,7 +28,12 @@ from hachi.core.security import (
 )
 from hachi.core.storage import CheckpointManager
 from hachi.tools import _terminal_path_guard as _tpg
-from hachi.tools._file_editing import EDIT_FILE_SCHEMA, EditError, read_editable, replace_passage
+from hachi.tools._file_editing import (
+    EDIT_FILE_SCHEMA,
+    EditError,
+    RepeatedPassages,
+    describe_edit,
+)
 from hachi.tools._file_labels import label_terminal_output
 from hachi.tools._file_reading import (
     READ_FILE_SCHEMA,
@@ -346,6 +351,7 @@ def _make_edit_file(
 
     Its answers never quote the file, because they don't count as text from outside.
     """
+    repeated = RepeatedPassages()
 
     def edit_file(path: str, old_text: str, new_text: str, *, replace_all: object = False) -> str:
         try:
@@ -357,11 +363,8 @@ def _make_edit_file(
                 what = "is not a regular file" if target.exists() else "does not exist"
                 return f"Error: '{target}' {what}."
             everywhere = str(replace_all).lower() == "true"  # A model may send it as text.
-            text, places = replace_passage(
-                read_editable(target),
-                repair_text(old_text),
-                repair_text(new_text),
-                everywhere=everywhere,
+            text, places = repeated.replace(
+                target, repair_text(old_text), repair_text(new_text), everywhere=everywhere
             )
             data = text.encode("utf-8")
             if gate and len(data) > gate.max_file_size_bytes:
@@ -373,8 +376,7 @@ def _make_edit_file(
             return f"Error: {exc}"
         except OSError as exc:
             return f"Error editing file: {exc}"
-        noun = "passage" if places == 1 else "passages"
-        return failure or f"Replaced {places} {noun} in '{target}'."
+        return failure or f"{describe_edit(old_text, new_text, places)} in '{target}'."
 
     return edit_file
 

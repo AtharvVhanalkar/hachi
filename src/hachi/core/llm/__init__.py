@@ -10,6 +10,7 @@ and its sub-agents share to enforce spending caps, ``_cache_observability`` brea
 call's usage into cache and cost figures, ``_answer_wait`` limits how long a client waits
 for its server, ``_provider_rules`` changes a request to what single providers want,
 ``_provider_reply`` tells a model's reply from a web page, an error, or other text,
+``_model_request`` holds one request for all clients of a fallback chain,
 ``_broken_reply`` keeps the part of a reply that arrived before the connection
 broke, ``_provider_limits`` reads what a failed call says about waiting, ``_request_log``
 and ``_unfinished_answer`` tell what an unfinished call used, ``_stop_signal`` lets Stop
@@ -65,12 +66,21 @@ if TYPE_CHECKING:
         record_voice_usage,
         today_utc_str,
     )
+    from hachi.core.llm._model_request import ModelRequest
+    from hachi.core.llm._pictures import (
+        PictureRefusedError,
+        pictures_are_required,
+        require_pictures,
+    )
     from hachi.core.llm._provider_limits import (
         give_up,
         is_limited_for_a_time,
         is_rate_limit,
-        read_retry_after,
+        may_pass,
+        read_wait,
         was_given_up,
+        were_tries_left,
+        worth_waiting_for,
     )
     from hachi.core.llm._provider_reply import (
         ProviderReplyError,
@@ -116,11 +126,18 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "limit_first_answer": "_answer_wait",
     "leave_waits_to_caller": "_answer_wait",
+    "ModelRequest": "_model_request",
+    "PictureRefusedError": "_pictures",
+    "pictures_are_required": "_pictures",
+    "require_pictures": "_pictures",
     "give_up": "_provider_limits",
     "is_limited_for_a_time": "_provider_limits",
     "is_rate_limit": "_provider_limits",
-    "read_retry_after": "_provider_limits",
+    "may_pass": "_provider_limits",
+    "read_wait": "_provider_limits",
     "was_given_up": "_provider_limits",
+    "were_tries_left": "_provider_limits",
+    "worth_waiting_for": "_provider_limits",
     "BackgroundModelError": "_background",
     "ProviderAccess": "_background",
     "find_provider_access": "_background",
@@ -216,9 +233,11 @@ __all__ = [
     "ModelCallStoppedError",
     "ModelDescriptor",
     "ModelRegistry",
+    "ModelRequest",
     "ModelRouter",
     "NoRouteError",
     "OpenAICompatibleClient",
+    "PictureRefusedError",
     "ProviderAccess",
     "ProviderReplyError",
     "RouteConstraints",
@@ -254,10 +273,12 @@ __all__ = [
     "limit_first_answer",
     "load_background_client",
     "log_requests",
+    "may_pass",
     "pause",
+    "pictures_are_required",
     "prompt_tokens",
     "reached_token_limit",
-    "read_retry_after",
+    "read_wait",
     "record_background_usage",
     "record_last_spend",
     "record_late_spend",
@@ -265,6 +286,7 @@ __all__ = [
     "record_voice_usage",
     "repair_json",
     "repair_text",
+    "require_pictures",
     "resolve_available_models",
     "save_each_call",
     "seconds_left",
@@ -281,6 +303,8 @@ __all__ = [
     "validate_routing",
     "was_declined",
     "was_given_up",
+    "were_tries_left",
+    "worth_waiting_for",
 ]
 
 if not TYPE_CHECKING:

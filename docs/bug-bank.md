@@ -8630,7 +8630,8 @@ The agent pays far more attention to a comment beside the function than to a doc
 
 - Symptom: `ls *.pdf | wc -l` was refused with advice on how to write a PDF, and `npm test` with advice on how to calculate over a file.
 - Root cause: The advice from BB-791 depended on the word "pdf" alone, and every other command got the advice about `query_file`.
-- Fix: `suggest_file_tool` looks at the program: one that lists files gets `find_files`, one that works on text gets `query_file`, and others get no advice.
+- Fix: `suggest_file_tool` looks at the program that a command starts with: one that lists files gets `find_files`, one that works on text gets `query_file`, and others get no advice.
+  A program behind a pipe, such as in `docker ps | grep web`, doesn't count.
 - Avoid: Give advice only for the task that you recognize.
 - Locked by: `test_advice_fits_the_refused_command`.
 
@@ -8653,6 +8654,7 @@ The agent pays far more attention to a comment beside the function than to a doc
   If only the gateway's answer got lost, the page said that a chat couldn't restart.
   Reject while Apply still ran said "Nothing was written", although the file had the change.
   After a restart, a line with a form feed came back as two lines.
+  After Reject, the page still called the change applied, and its Revert button had nothing to revert.
 - Root cause: After BB-781, any text other than the patch's counted as the old one, and any error as a chat that couldn't restart.
   The page didn't wait for an apply that was still running.
   The gateway split lines at more characters than a line feed, and the patch didn't show which one it was.
@@ -8714,6 +8716,324 @@ The agent pays far more attention to a comment beside the function than to a doc
   A connector's other fields are still cleared, and a provider stays in the settings until its key is deleted.
 - Avoid: Let the code that fails say what it was doing, and don't log a failure in place of reporting it.
 - Locked by: `test_a_route_that_cant_delete_a_key_says_so`, `test_a_provider_stays_until_its_key_is_deleted`, `test_the_other_fields_of_a_connector_are_cleared`.
+
+### BB-816: A question about two files had to be answered by hand
+
+- Symptom: "Put January and February together" and "which names are missing in the new list" failed in 4 of 4 runs with a real model.
+  It copied 135 rows by hand with the column names in there twice, ran out of output, or compared the lists in its head and named the wrong people.
+  `FROM jan.csv` without quotes said "no such table", although that file was the one asked about.
+- Root cause: `query_file` read one file.
+  The advice after a refused `cat` or `python3` named that tool, although it couldn't do the job.
+- Fix: A name of a table that isn't known is looked up as a file beside the first one, or by its path, with the same permission check for each file.
+  Saved rows keep how each file writes them, also after a `UNION` or a `JOIN`.
+  A `UNION` of `*` over files with their columns in another order is refused, because it would put names below prices.
+- Avoid: When advice after a refusal names a tool, try that tool on the refused job.
+- Locked by: `test_questions_about_several_files.py`.
+
+### BB-817: Changing one value of a table rewrote the others
+
+- Symptom: `CASE WHEN id = 1 THEN 1.75 ELSE price END AS price`, saved over the file, also turned `2.00` into `2` and `n/a` into nothing, and cut long decimals.
+  `SELECT * FROM data AS t` did the same to a column called `t`.
+  Whole lines that were chosen with the help of `data` were saved with quotes around each line.
+  A CSV file with more than 500 columns was saved as a table of numbered lines.
+- Root cause: After BB-796, a column that a question calculates was written new in every row.
+  Regular expressions found the new names, and they took the name of a table or the word after a bracket for one.
+  A question that read a table too was never seen as one for lines.
+- Fix: `read_new_names` reads the things that a `SELECT` asks for, and tells a calculation from a choice such as `CASE` or `COALESCE`.
+  A row is looked up by all its values first, then by the unchanged ones, then value by value.
+  A file that can't be read as a table says so.
+- Avoid: Don't read SQL with one regular expression, and test names that are also words of the language.
+- Locked by: `test_a_changed_value_leaves_the_others_as_they_are`, `test_a_column_can_be_called_like_a_word_of_the_question`, `test_whole_lines_can_be_chosen_by_a_column`, `test_a_file_that_is_no_table_is_not_saved_as_one`.
+
+### BB-818: Regular commas, first rows of amounts, and app versions were still misread
+
+- Symptom: `1,5;2,5` was divided at the commas, and so was a tab-separated file with `1,200` in every row.
+  A table without names lost its first row if that had `1,200` or a time in it.
+  3.1 and 3.10 counted as one in a column called `app_version`.
+  `passed / total` answered 0 without a word about whole numbers, because the note looked for "total".
+  A filter on amounts such as `1,200` compared letters, and the answer about the saved file didn't say so.
+- Root cause: The checks of BB-797 and BB-799 compared the number of cells before the order of the separators, took any text above numbers for a name, and searched names and comments for words of the language.
+- Fix: The first separator that divides every row is right.
+  An amount in the first row means that it holds values.
+  A version is a word in the name, also after an underscore, if the values have decimals.
+  Names, texts, and comments are taken out before a question is checked, and a saved answer names the texts that it compared.
+- Avoid: Try a rule about files on files where the exception is in every row.
+- Locked by: `test_regular_commas_in_the_cells_do_not_divide_them`, `test_a_first_row_of_values_is_not_taken_for_names`, `test_versions_are_counted_apart`, `test_only_a_division_is_a_division`, `test_a_saved_comparison_with_a_text_is_mentioned`.
+
+### BB-805: Two short failures of the server cost a good picture for the rest of the chat
+
+- Symptom: A model had answered with a picture, and its server then failed twice and came back.
+  From then on, the picture was replaced with "The model's provider refused this picture", also after `view_image` loaded it again.
+  A status 500, an error in the stream without a status, and a stream that stopped early all did it.
+- Root cause: `PictureMemory` counted an unclear failure against a picture when it came twice (BB-789), and kept whatever form was answered next.
+  Nothing remembered that the provider had answered with the picture before.
+- Fix: The memory notes which pictures were answered together, and an unclear failure never counts against those.
+  For others, it leaves them out until the next message or until they are loaded again.
+  Only a client error for a picture alone, with an answer without it, counts for the rest of the chat, and the note then holds the provider's reason.
+- Avoid: Keep a conclusion only as long as its evidence lasts.
+  An error that any request can have is no evidence against one part of the request.
+- Locked by: `tests/integration/test_pictures_after_failures.py`.
+
+### BB-806: One unreadable picture limited the chat to one picture at a time
+
+- Symptom: The model opened a picture that the provider couldn't read and a good one in the same step.
+  From then on, each new picture hid the earlier ones, and the model read that the provider takes only one at a time.
+- Root cause: After a refusal, the newest picture alone was answered, and the memory took that for a limit of the provider.
+  The other picture could just as well be the reason.
+- Fix: There is no such mode any more.
+  The pictures that were refused together with others are set aside, and each comes back when it's loaded again.
+  The note about one picture at a time appears only when the provider had answered with each of them before.
+- Avoid: When two explanations fit, don't act on one of them for good.
+- Locked by: `test_an_unreadable_picture_does_not_limit_the_later_ones` and `test_two_pictures_that_do_not_fit_together_do_not_limit_the_later_ones`.
+
+### BB-807: A refused picture multiplied the calls to a busy or broken provider
+
+- Symptom: With two refused pictures and a busy server, each retry made 4 calls.
+  A server that was down got 27 calls from a chat with Claude, and 9 from one without pictures.
+- Root cause: A refusal was forgotten when the smaller form met a 429, 503, 529, or 500, so each retry began with all pictures again.
+  A status 500 also led to a try of each smaller form.
+- Fix: A retry goes on from the form that the provider was busy for.
+  After an unclear failure, there is one smaller form: the pictures that were answered before.
+  If that fails too, the pictures aren't the reason, and the next retry has them again.
+  For a server that is down, a message with an unanswered picture costs one more try.
+  That is one request for an OpenAI-compatible provider, and three for Claude, whose SDK repeats it twice.
+- Avoid: Count the calls of a retry inside a retry.
+- Locked by: `test_a_refused_picture_is_not_sent_again_to_a_busy_provider` and `test_a_server_that_is_down_gets_one_more_call_at_most_for_each_message`.
+
+### BB-808: A second model that reads pictures wasn't asked when the first one refused
+
+- Symptom: With a fallback model, or a second model in `[routing.capabilities].vision`, a picture that the first model refused was never shown to the second.
+  The first one answered without it, and `view_image` returned "I can't see any picture." as the analysis.
+  Why the provider refused the picture reached nobody.
+- Root cause: `PictureMemory` works inside each client, so `ResilientClient` saw an answer and no failure.
+- Fix: Inside `require_pictures`, a client raises `PictureRefusedError` with the provider's reason instead of leaving a picture out.
+  `ResilientClient` asks all its models that way first, and only then one that refused the picture answers without it.
+  A model that refused a picture isn't sent it again for the same message, and a refusal doesn't count against its provider.
+  `view_image` never takes an answer without the image.
+- Avoid: When a layer turns a failure into a poorer answer, let the layer above say whether it has something better.
+- Locked by: `tests/integration/test_pictures_and_fallbacks.py`.
+
+### BB-809: An error inside Claude's stream ended the turn at once
+
+- Symptom: When Claude's server opened its answer and then sent an `overloaded_error`, the turn failed after one call.
+  The same error with its status 529 gets 9 tries.
+  An `invalid_request_error` about a picture ended each turn too, instead of leaving the picture out.
+- Root cause: The Anthropic SDK raises an error event with the status of the stream, which is 200, and never repeats it.
+  Each rule about failures reads the status.
+- Fix: `give_errors_their_status` raises such an error with the status that Anthropic documents for its type.
+  The loop also makes the tries that the SDK makes for a real status.
+  Nothing is repeated once text has arrived.
+- Avoid: The status of a stream says only that it opened.
+  Read the type of an error that arrives inside it.
+- Locked by: `test_an_error_in_the_stream_of_claude_is_repeated_like_its_status`, `test_nothing_is_repeated_after_text_has_arrived`, and `test_an_error_in_the_stream_of_claude_can_refuse_a_picture`.
+
+### BB-810: Calls without a chance of an answer were repeated
+
+- Symptom: An account without credit was tried 9 times when the answer had `Retry-After`, and 3 times without it.
+  After Hachi had given up on a 503 or 529 without that header, an OpenAI client of `/v1/chat/completions` started all the tries again, twice.
+- Root cause: `plan_retry` took a 429 with `insufficient_quota` for an overloaded server as soon as it named a wait.
+  `give_up` marked only errors that named a wait, although Hachi waits for the others too.
+- Fix: `read_wait` ignores the header of an account without credit, unless it asks for more than a minute, which ends the tries.
+  `give_up` marks each error of a busy provider.
+- Avoid: A status that stands for two causes needs a check of the cause wherever it's read.
+- Locked by: `test_no_wait_helps_an_account_without_credit` and `test_a_client_does_not_repeat_by_itself_a_wait_that_hachi_gave_up`.
+
+### BB-811: A second model ended a wait that would have worked
+
+- Symptom: The first model was overloaded and asked for 120 seconds, the second was limited for 90, and the turn failed at once.
+  With one status 500, 502, or 504 from the first model and a bad key for the second, the turn ended with "401 Unauthorized".
+  Without the second model, both turns were answered.
+- Root cause: `ResilientClient` compared the raw headers, but the loop ignores a long wait that comes with another status than 429.
+  Without a limit, it raised the last error, whatever the first one was.
+- Fix: `read_wait` holds the rule about long waits for both.
+  `worth_waiting_for` prefers the error of a failure that may pass, by the rule of the loop, `may_pass`.
+- Avoid: When one part chooses what another part acts on, both have to use the same rule.
+- Locked by: `test_a_long_limit_of_the_second_model_does_not_end_the_wait_for_the_first` and `test_a_bad_key_of_the_second_model_does_not_hide_a_short_failure`.
+
+### BB-812: A date in the year 9999 replaced the provider's error
+
+- Symptom: With `Retry-After: Fri, 31 Dec 9999 23:59:59 -1200`, the turn ended with an `OverflowError` instead of the provider's error.
+- Root cause: In UTC, that date is in the year 10000, which Python can't hold, and `read_retry_after` caught only `ValueError`.
+- Fix: It takes such a date for a missing one.
+- Avoid: When you read a date from outside, turning it into UTC can fail too, not only reading it.
+- Locked by: `test_a_turn_gives_up_when_waiting_does_not_help`.
+
+### BB-813: view_image slept for up to 6 minutes when the vision model was limited
+
+- Symptom: With a limited Claude vision model, `view_image` waited 181 seconds when the provider asked for 30, and 361 when it asked for 60.
+  No Stop ended the wait, and the turn gives a tool only 120 seconds.
+- Root cause: The Anthropic SDK sleeps for as long as the header asks, twice in each of the 3 tries of `resilient_call`.
+  Only the loop's own calls kept it from that (BB-787).
+- Fix: `outlast_limit` repeats a call outside the loop with the waits of `plan_retry`, so they take about a minute at most.
+  An OpenAI vision model that is limited is now waited for in the same way.
+- Avoid: Look for every caller when you bound a wait, not only the one from the report.
+- Locked by: `test_view_image_waits_about_a_minute_for_a_limited_model` and `test_view_image_outlasts_a_short_limit`.
+
+### BB-814: A rule without dates in TZ gave a zone without summer time
+
+- Symptom: With `TZ=CET-1CEST` or `TZ=GMT0BST`, Hachi took the zone Africa/Algiers or Africa/Abidjan, which differs from the clock of the computer on 238 of 366 days.
+- Root cause: For such a rule, the C library uses the dates of the USA, and no zone in Europe has those.
+  Without a zone that fits all year, the first one with today's offset was taken (BB-790).
+- Fix: `_offset_matched_timezone` takes the zone that differs from the clock on the fewest days, which are 21 for both rules.
+  For `AEST-10AEDT`, it still finds no zone with summer time, because the dates of the USA are in the winter of Australia.
+- Avoid: When nothing fits exactly, take what is closest, and not the first that fits in one respect.
+- Locked by: `test_a_rule_without_dates_gets_a_zone_with_summer_time`.
+
+### BB-819: A second try at an edit deleted the lines around it
+
+- Symptom: "Also turn debug off there" left a settings file without its `[server]` lines, and Hachi said that all was done.
+  With sarvam-105b, this happened in 7 of 48 chats with such a follow-up question, and 3 files stayed that way.
+- Root cause: `debug = true` was in the file twice, so `edit_file` asked for more of the text around the place.
+  The model added the lines to `old_text` only, and the tool deleted them and answered "Replaced 1 passage".
+- Fix: `RepeatedPassages` remembers the edits that failed for this reason, and refuses the same `new_text` for a longer `old_text`.
+  An answer says how many lines shorter the file is now.
+  After that, 4 of 24 chats got the refusal, and all of them ended with the right file.
+- Avoid: Don't rely on better words in an error alone, because they changed almost nothing here.
+  Look for what a wrong next call looks like, and refuse that.
+- Locked by: `test_the_lines_added_to_find_the_place_are_not_deleted`, `test_an_edit_says_when_lines_are_gone`.
+
+### BB-827: A reminder ended as a note that reminds nobody
+
+- Symptom: "Remind me one week before her birthday" got "I've saved a reminder", and no reminder existed.
+  With sarvam-105b, this happened in 2 of 27 chats about dates.
+- Root cause: The model saved a fact with the category "reminder" in its memory, and `core_save_memory` answered that it was saved.
+- Fix: `save_facts` refuses a fact with that category, or one that begins with "Reminder:", and names the tools that remind.
+- Avoid: A tool that accepts a call it can't fulfill lets the model promise something to the user.
+- Locked by: `test_a_reminder_is_not_saved_as_a_fact`.
+
+### BB-828: Hachi asked before it cancelled a reminder, because that "sends data out"
+
+- Symptom: "Make that two weeks before" stopped at a question that said that canceling the old reminder sends data out.
+  Without an answer, the turn waited for 3 minutes.
+- Root cause: `cancel_schedule` is another name for `delete_schedule`, and only the second one was in the list of local tools.
+- Fix: Both are in the list.
+- Avoid: When a tool gets another name, look for every list with the first one.
+- Locked by: `test_reading_and_local_work_never_ask`.
+
+### BB-825: Names such as 65+, 7% or 01.2026 counted as values
+
+- Symptom: A table with the columns "Region, 0-17, 18-64, 65+" had the columns "column_1" to "column_4" and one row too many.
+  Sorting the file over itself moved the names between the rows.
+- Root cause: One cell that looked like an amount or a date made the whole first row a row of values, whatever was below it.
+  That rule came with BB-818.
+- Fix: `_is_value` compares each cell of the first row with its own column.
+  A date or an amount with a sign is a value only above cells that are written the same way, and a month or a year never tells.
+  Of 24,000 generated tables with names, 9 lose them now, and 7,599 did before.
+- Avoid: When you change how a file is read, read many generated files with the old and the new code, and look at each difference.
+- Locked by: `test_names_can_look_like_numbers_and_dates`, `test_a_first_row_of_values_is_not_taken_for_names`, and `test_a_single_row_is_a_value_if_it_looks_like_one`.
+
+### BB-826: A comparison of two lists found that everything was different
+
+- Symptom: "Which customers are missing in the new list?" gave every customer, after one of them got the id K-17.
+  Two files whose columns were in another order could also be mixed, if the question put a label before the star.
+- Root cause: One text makes a whole column text, and SQLite takes the number 101 and the text 101 for different values in `EXCEPT`, `INTERSECT`, `UNION`, and `DISTINCT`.
+  The check of the columns read the question with a pattern, which a label hid from it.
+- Fix: `find_compounds` divides the question into its `SELECT`s, and SQLite names the columns of each one.
+  A question that would compare numbers with texts, or put one column below another, is refused with advice.
+- Avoid: Refuse what is certainly wrong.
+  A model goes on with a wrong answer, also if there is a note beside it.
+- Locked by: `test_numbers_and_texts_are_not_compared_with_each_other`, `test_columns_are_not_mixed_behind_a_label`, `test_a_table_in_a_condition_can_have_other_columns`, and `test_only_a_column_that_matters_is_refused`.
+
+### BB-829: The total of a bank statement was wrong
+
+- Symptom: The total of "1,200.00" and "300.00" was saved as 301.
+  Hachi also found no server error in a log that had some, or took every line for one.
+- Root cause: SQLite reads a text such as "1,200.00" as 1 when it adds it up, and a text is never the same as the number 500.
+  The columns were described as text, but the model didn't always act on it.
+- Fix: `SUM`, `AVG`, `MIN`, and `MAX` of such a column are refused with the conversion to use, and so is `split_part` beside a number.
+  Amounts with Cr and Dr count as amounts.
+- Avoid: A description doesn't stop a wrong calculation.
+- Locked by: `test_amounts_for_people_are_not_added_up_as_they_are`, `test_a_part_of_a_line_is_not_compared_with_a_number`, and `test_other_questions_about_amounts_are_answered`.
+
+### BB-830: Rows from two joined files lost their marks for missing values
+
+- Symptom: In a file saved from two joined tables, "n/a" was an empty cell, and 80.50 could become 80.5.
+  The same happened with `UNION ALL` if a column had another name in each file.
+- Root cause: A saved row was looked up in one file as a whole, under the names of the first `SELECT`.
+  A row of several files is in none of them.
+- Fix: `Origins` looks up the cells of each table on their own, and reads the names of each `SELECT` by themselves.
+  If a mark still can't be kept, the answer says so.
+- Avoid: Test what is saved with random tables whose ids tell where each cell comes from.
+- Locked by: `test_joined_tables_keep_how_they_are_written`, `test_a_column_can_have_another_name_in_each_file`, `test_a_row_without_a_partner_has_no_mark`, and `test_a_mark_alone_in_its_row_stays`.
+
+### BB-831: A turn ended without an answer, because the model thought too long
+
+- Symptom: "Split this table into one file for each customer" ended with "the model reached its output-token limit before it wrote one", in 2 of 4 tries.
+- Root cause: The model wrote all rows of the table in its thoughts, until the output limit ended the call.
+  Hachi ended the turn there.
+- Fix: `AnswerRoom` asks once more in the same turn, and tells the model why.
+  The note is in the part of the system prompt that isn't cached, and not in the history.
+- Avoid: An empty answer has a cause.
+  Tell the model the cause before you tell the user.
+- Locked by: `test_thinking_that_left_no_room_gets_another_try`, `test_there_is_only_one_more_try`, and `test_the_last_step_names_the_output_limit`.
+
+### BB-832: Advice after a refusal named the wrong tool
+
+- Symptom: "Replace this name in all letters" took the empty lines out of six letters.
+  "What is the total of Dalia in both files?" gave the total of everybody.
+- Root cause: The refusal of `sed -i` named `query_file`, so the model wrote each letter again from its memory.
+  "No such column: Dalia" didn't say that Dalia is a value of the column `customer`.
+- Fix: `suggest_file_tool` names `edit_file` for a command that replaces text in files.
+  `find_value` looks up a missing column among the values, and shows the condition to use.
+- Avoid: Read what the model does after each refusal.
+  The next step follows the words of the message.
+- Locked by: `test_advice_fits_the_refused_command` and `test_a_value_that_is_taken_for_a_column_is_named`.
+
+### BB-833: A reminder "two weeks before" a date was on the wrong day
+
+- Symptom: For two weeks before 14 March 2027, sarvam-105b set 1 March or 28 March in 4 of 16 chats.
+- Root cause: `create_schedule` only took the final day, so the model had to calculate it across the end of a month.
+- Fix: `days_before` takes the number of days, and Hachi calculates.
+- Avoid: Don't leave arithmetic to the model when the tool can do it.
+- Locked by: `test_a_reminder_can_be_some_days_before_a_date`.
+
+### BB-820: A picture that was loaded again wasn't always sent again
+
+- Symptom: After one error about the credit of the account, `view_image` never asked the provider about that file again, also after the credit was back.
+  When the model loaded four pictures again in one step, it saw only the last one, and needed four steps for all.
+  After a sub-agent had used the same model, a refused picture was sent once more.
+- Root cause: `PictureMemory` counted the pictures of a chat to notice a new one, and gave only the last one another try.
+  Each call of `view_image` is a chat of its own with one picture, so the count never changed.
+- Fix: Each message that brings pictures counts as loading them, once.
+  All pictures of a message that the memory hasn't seen get another try.
+- Avoid: Don't derive an event from a count.
+  Two chats, or a shortened one, can have the same count.
+- Locked by: `test_all_pictures_that_are_loaded_again_in_one_step_are_sent_again`, `test_view_image_asks_the_provider_in_each_call`, and `test_a_sub_agent_does_not_bring_refused_pictures_back`.
+
+### BB-821: One error about the credit shut a model out of the chat
+
+- Symptom: The first model answered a message with a new picture with "Your credit balance is too low", "model not found, still pulling", or "Model is loading", and the second model answered.
+  From then on, the first model got no message of that chat, also when it was well again.
+  When the second model failed later, the first one answered without the picture, with a note that blamed the credit.
+- Root cause: Any client error can mean the picture, so `PictureMemory` tries the request without it, and an answer proves the reason.
+  Inside `require_pictures` that second try is missing, but the refusal was stored as if it were proven.
+- Fix: `PictureMemory` keeps such a refusal apart, and only until the next message of the person.
+  Before a model answers without a picture, it's asked with it once more, so the proof comes from two requests in a row.
+  A new message is recognized by its object, because a chat that was shortened can have as many messages as before.
+  A model that refuses a picture for a real reason gets one more request for each message, as long as another model answers.
+  If no model takes the picture, the first one still streams its answer.
+- Avoid: Don't store a guess in the same place as a proof, and give each guess an end.
+- Locked by: `test_a_model_is_back_with_the_next_message_after_another_error`, `test_a_model_that_is_back_sees_the_picture_when_the_other_one_fails`, and `test_a_message_that_replaces_another_one_is_a_new_message`.
+
+### BB-822: A limit per day hid a short failure of the other model
+
+- Symptom: One model had a limit with a wait of an hour, and the other one answered once with status 500, 502, or 504.
+  The turn ended with the limit after one call to each model, although the second one was back at once.
+- Root cause: `worth_waiting_for` took any limit before any other failure, also one that nobody waits for.
+- Fix: A limit that Hachi can wait for still comes first, then a failure that is often over soon, and only then a longer limit.
+- Avoid: When a rule picks an error by its kind, check what the caller does with it.
+  The caller gave up here, because the wait was too long.
+- Locked by: `test_a_long_limit_of_one_model_does_not_hide_a_short_failure_of_the_other`.
+
+### BB-823: A failure of the server was reported as a refused picture
+
+- Symptom: When the server of the vision model answered with status 500 again and again, `view_image` said that the provider had refused a picture.
+  With Claude, it said so in the first call, and otherwise from the second one on.
+- Root cause: Some servers answer a picture with a 500, so after two of them the picture counts as the likely reason.
+  A chain needs that to ask the next model, but the text of the error stated it as a fact.
+- Fix: After an unclear failure, `PictureRefusedError` says that the provider failed twice with a picture, and what it answered.
+- Avoid: When code acts on a guess, let its message say what happened, and not what was guessed.
+- Locked by: `test_view_image_does_not_call_a_failure_of_the_server_a_refusal`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

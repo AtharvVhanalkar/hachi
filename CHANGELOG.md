@@ -243,6 +243,25 @@ Until 1.0, a minor version can include breaking changes.
 - The note after `hachi unset` no longer blames the shell for a line in Hachi's own `.env`, and it names the `.env` file of the current folder.
 - Removing a provider or a connector's key in the web UI says so when Hachi can't delete the key, instead of reporting success.
   The provider stays until its key is deleted.
+- Hachi can compare, join, and put together several files of a folder in one step, such as the tables of two months, without writing the rows again.
+- A picture that the model has already seen stays in the chat when the provider's server fails for a while.
+  Before, two failures in a row could replace it with a note that the provider refused it.
+- One picture that the provider can't read no longer limits the chat to one picture at a time.
+- The note about a picture that the provider refused says why.
+- When a model refuses a picture, the next model of your list looks at it before one answers without it.
+  Before, a fallback model or a second `vision` model that reads pictures wasn't asked.
+- `view_image` says why the vision model refused an image, instead of returning an answer from a model that didn't see it.
+- When Claude's server reports an overload or a limit after it has opened its answer, Hachi tries again.
+  Before, the turn failed at once.
+- A second model with a bad key or a long limit no longer ends a turn that the first model can still answer after a short wait.
+- `view_image` waits about a minute at most for a limited vision model, and a Stop ends the wait.
+  Before, it could wait for 6 minutes.
+- With a time zone rule without dates, such as `TZ=CET-1CEST`, Hachi keeps the summer time.
+- When a passage occurs more than once, a second try at an edit no longer deletes the lines around it.
+- Hachi no longer promises a reminder that it only wrote into its memory.
+- Hachi cancels a reminder without a question about sending data.
+- If the model's thinking uses up its output limit, Hachi asks it once more instead of ending the turn without an answer.
+- With a list of models, a limit of one that lasts for hours no longer ends the turn when another one failed only for a moment.
 - An answer that begins with words such as `[CANCELLED]` or `[INCOMPLETE]` is an answer like any other, not a stopped task.
 - The plain terminal chat (`hachi run --repl`) says why an answer stopped and what to do, instead of printing a marker such as `[INCOMPLETE]`.
 - Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.

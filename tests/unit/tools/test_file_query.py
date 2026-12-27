@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 from hachi.core.agent import ToolRegistry
 from hachi.core.llm import ToolCall
 from hachi.core.security import PermissionGate, generate_permissions_og
-from hachi.tools import _file_table, file_query
+from hachi.tools import _table_questions, file_query
 from hachi.tools.file_query import register_file_query
 
 _SALES = "date,customer,amount\n2026-10-01,Ann,120\n2026-10-02,Bo,80.5\n2026-10-03,Ann,30\n"
@@ -279,7 +280,7 @@ def test_a_mistake_in_the_question_shows_the_columns(files: _Files) -> None:
 
 
 def test_an_endless_question_ends(files: _Files, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_file_table, "MOST_SECONDS", 0.3)
+    monkeypatch.setattr(_table_questions, "MOST_SECONDS", 0.3)
     endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT MAX(i) FROM n"
 
     assert "took longer" in files.ask("sales.csv", _SALES, endless)
@@ -391,3 +392,175 @@ def test_the_definition_says_when_to_use_it() -> None:
     schema: dict[str, Any] = file_query.QUERY_FILE_SCHEMA
 
     assert schema["input_schema"]["required"] == ["path", "sql"]
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "row"),
+    [
+        ("t.tsv", "Revenue, net\tRevenue, gross\n1,200\t1,300\n2,500\t9,000\n", "1,200 | 1,300"),
+        ("m.csv", "1,5;2,5\n3,5;4,5\n", "1,5 | 2,5"),
+        ("u.csv", "Umsatz, netto;Umsatz, brutto\n1,5;2,5\n3,5;4,5\n", "1,5 | 2,5"),
+        ("p.csv", "a|b, c\n1|2, 3\n", "1 | 2, 3"),
+        ("c.csv", "id,tags\n1,a;b\n2,c;d\n3,e\n", "1 | a;b"),
+        ("e.csv", "1,5;2,5\n\n3,5;4,5\n", "3,5 | 4,5"),
+    ],
+)
+def test_regular_commas_in_the_cells_do_not_divide_them(
+    files: _Files, name: str, content: str, row: str
+) -> None:
+    assert row in _rows(files.ask(name, content, "SELECT * FROM data"))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '"1,200",3\n950,4\n800,5\n',
+        "10:00,ERR,5\n10:01,20,6\n10:02,21,7\n",
+        "+3,3\n5,4\n-2,5\n",
+        "1.200,x\n5,y\n6,z\n",
+        "Ann,12 €\nBo,13 €\nCy,14 €\n",
+        "02.01.2026;Ann\n03.01.2026;Bo\n04.01.2026;Cy\n",
+    ],
+)
+def test_a_first_row_of_values_is_not_taken_for_names(files: _Files, content: str) -> None:
+    assert "data has 3 rows" in files.ask("a.csv", content, "SELECT COUNT(*) FROM data")
+
+
+@pytest.mark.parametrize(
+    ("names", "row"),
+    [
+        ("Region,0-17,18-64,65+", "West,10,20,5"),
+        ("Customer,0-30,31-90,90+", 'Ann,"1,200",20,5'),
+        ("Product,0%,7%,19%", "Tea,1,2,3"),
+        ("Item,01.2026,02.2026,03.2026", "Rent,850,850,850"),
+        ("Item,10.2026,11.2026,12.2026", "Rent,850,850,850"),
+        ("Item;2026-01;2026-02;2026-03", "Rent;850,00;850,00;900,50"),
+        ("Name,2026-01-05,2026-01-06", "Ann,ill,there"),
+        ("Slot,10:00,11:00", "Mon,3,4"),
+        ("Name,2026-01-05,2026-01-06", "Ann,,"),
+    ],
+)
+def test_names_can_look_like_numbers_and_dates(files: _Files, names: str, row: str) -> None:
+    """BB-825: after BB-818, a name such as 65+ counted as a value, and its row as data."""
+    answer = files.ask("a.csv", f"{names}\n{row}\n{row}\n", "SELECT * FROM data")
+
+    assert "data has 2 rows" in answer
+    assert _rows(answer)[0] == " | ".join(re.split("[;,]", names))
+
+
+@pytest.mark.parametrize("name", ["app_version", "python_version", "versions", "ver", "appVersion"])
+def test_versions_are_counted_apart(files: _Files, name: str) -> None:
+    content = f"id,{name}\n1,3.1\n2,3.10\n3,3.10\n"
+    sql = f"SELECT {name}, COUNT(*) AS n FROM data GROUP BY 1 ORDER BY 2"
+
+    assert _rows(files.ask("a.csv", content, sql))[1:] == ["3.1 | 1", "3.10 | 2"]
+
+
+def test_a_conversion_is_no_version(files: _Files) -> None:
+    sql = "SELECT COUNT(*) AS n FROM data WHERE conversion > 9"
+
+    assert _rows(files.ask("a.csv", "conversion\n10.5\n9.5\n8\n", sql))[1:] == ["2"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "is_mentioned"),
+    [
+        ("SELECT name, passed / total AS rate FROM data", True),
+        ("SELECT name, SUM(passed) / COUNT(*) AS avg FROM data GROUP BY name", True),
+        ("SELECT AVG(passed) / 2 AS half FROM data", False),
+        ('SELECT "km/h" FROM data', False),
+        ("SELECT name /* all */ FROM data -- a/b", False),
+    ],
+)
+def test_only_a_division_is_a_division(files: _Files, sql: str, is_mentioned: bool) -> None:
+    answer = files.ask("a.csv", "name,passed,total,km/h\nx,1,2,3\nx,0,4,5\n", sql)
+
+    assert ("drops the rest" in answer) == is_mentioned
+
+
+def test_equal_texts_in_a_column_are_not_called_different(files: _Files) -> None:
+    content = "id,text\n" + "".join(f"{number},same\n" for number in range(30))
+    sql = "SELECT text, COUNT(*) AS lines FROM data GROUP BY text"
+
+    assert "Almost" not in files.ask("a.csv", content, sql)
+
+
+@pytest.mark.parametrize(
+    ("row", "count"),
+    [("Name,Amount", 0), ("Name,2026", 0), ("Ann,12 €", 1), ("2026-01-05,Ann", 1), ("Ann,3", 1)],
+)
+def test_a_single_row_is_a_value_if_it_looks_like_one(files: _Files, row: str, count: int) -> None:
+    answer = files.ask("a.csv", f"{row}\n", "SELECT * FROM data")
+
+    assert f"data has {count} row" in answer
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SUM(Amount)",
+        "AVG(Amount)",
+        "MAX(data.Amount)",
+        'MIN("amount")',
+        "ROUND(SUM(Amount * 1.19), 2)",
+        "SUM(CASE WHEN Party = 'Ann' THEN Amount ELSE 0 END)",
+    ],
+)
+def test_amounts_for_people_are_not_added_up_as_they_are(files: _Files, sql: str) -> None:
+    """BB-829: SUM of "1,23,456.50" and "2,500.00" is 3 for SQLite, and it was saved as a total."""
+    content = 'Party,Amount\nAnn,"1,23,456.50"\nBo,80.00\nAnn,"2,500.00"\n'
+
+    answer = files.ask("bank.csv", content, f"SELECT Party, {sql} AS Total FROM data GROUP BY 1")
+
+    assert answer.startswith("Error")
+    assert "REPLACE" in answer
+
+    fixed = "SELECT SUM(CAST(REPLACE(Amount, ',', '') AS REAL)) AS Total FROM data"
+    assert _rows(files.ask("bank.csv", content, fixed))[1] == "126036.5"
+
+
+@pytest.mark.parametrize("test", ["= 500", ">= 500", "IN (500, 503)", "BETWEEN 500 AND 599"])
+def test_a_part_of_a_line_is_not_compared_with_a_number(files: _Files, test: str) -> None:
+    """BB-829: each part of a line is a text, so ">= 500" was true for every line."""
+    log = "".join(f"GET /{status} {status} ok\n" for status in (200, 404, 500, 503))
+    part = "split_part(text, ' ', 3)"
+
+    answer = files.ask("a.log", log, f"SELECT COUNT(*) FROM lines WHERE {part} {test}")
+
+    assert answer.startswith("Error")
+    assert "CAST(split_part" in answer
+
+    right = f"SELECT COUNT(*) FROM lines WHERE CAST({part} AS INTEGER) >= 500"
+    assert _rows(files.ask("a.log", log, right))[1] == "2"
+
+
+@pytest.mark.parametrize(
+    ("sql", "total"),
+    [
+        ("SELECT SUM(Amount LIKE '%Cr') FROM data", "2"),
+        ("SELECT COUNT(Amount) FROM data", "3"),
+        ("SELECT MAX(Note) FROM data", "zoo"),
+        ("SELECT SUM(Qty) FROM data", "6"),
+        (
+            "SELECT SUM(CASE WHEN Amount LIKE '%Dr' THEN -1 ELSE 1 END"
+            " * CAST(REPLACE(Amount, ',', '') AS REAL)) FROM data",
+            "1300",
+        ),
+    ],
+)
+def test_other_questions_about_amounts_are_answered(files: _Files, sql: str, total: str) -> None:
+    content = 'Amount,Note,Qty\n"1,200.00 Cr",5%,1\n200.00 Dr,zoo,2\n300.00 Cr,ape,3\n'
+
+    assert _rows(files.ask("bank.csv", content, sql))[1] == total
+
+
+@pytest.mark.parametrize("sql", ["SUM(Dalia)", 'SUM("dalia")', "SUM(data.Dalia)"])
+def test_a_value_that_is_taken_for_a_column_is_named(files: _Files, sql: str) -> None:
+    """BB-832: the model asked for the column Dalia, and then gave the total of everybody."""
+    content = "date,customer,amount\n2026-01-01,Ann,5\n2026-01-02,Dalia,7\n"
+
+    answer = files.ask("a.csv", content, f"SELECT {sql} FROM data")
+
+    assert answer.startswith("Error: no such column")
+    assert "WHERE customer = 'Dalia'" in answer
+    assert "WHERE" not in files.ask("a.csv", content, "SELECT SUM(Goran) FROM data")
