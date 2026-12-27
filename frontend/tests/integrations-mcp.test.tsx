@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadIntegrations } from '../src/lib/data/domains/integrations';
 import type { IntegrationExtended } from '../src/lib/data/domains/integrations';
 import { integrations, mcpServers } from '../src/lib/data/fixtures';
 import type { Integration } from '../src/lib/data/types';
@@ -102,7 +103,10 @@ describe('Integrations: GitHub gh CLI', () => {
 
     expect(await screen.findByText('Using the gh CLI login on this machine.')).toBeTruthy();
     expect(screen.queryByText(/Admin needs to set OAuth client credentials/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy();
+    const load = vi.mocked(loadIntegrations);
+    load.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole('button', { name: 'Disconnect integration' })).toBeNull();
   });
 
@@ -118,10 +122,14 @@ describe('Integrations: GitHub gh CLI', () => {
       },
     ]);
 
+    const load = vi.mocked(loadIntegrations);
+    load.mockClear();
+
     expect(
       await screen.findByText('Run gh auth login in your terminal, then check again.'),
     ).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
   });
 
   it('offers the gh CLI when it is not installed and OAuth is not configured', async () => {

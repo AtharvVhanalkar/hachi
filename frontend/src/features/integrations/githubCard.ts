@@ -3,7 +3,6 @@
 // ============================================================
 
 import type { IntegrationExtended } from '../../lib/data/domains/integrations';
-import type { Integration } from '../../lib/data/types';
 
 export interface GithubCardState {
   /** True for the GitHub connector. */
@@ -22,14 +21,15 @@ export interface GithubCardState {
   primaryTitle: string | undefined;
 }
 
-export function githubCardState(integration: Integration): GithubCardState {
-  const ext = integration as Partial<IntegrationExtended>;
+export function githubCardState(
+  integration: Partial<IntegrationExtended> & { id: string },
+): GithubCardState {
   const isGithub = integration.id === 'github';
-  const ghInstalled = ext.gh_cli?.installed ?? false;
-  const ghAuthenticated = ext.gh_cli?.authenticated ?? false;
-  const configured = ext.configured ?? true;
-  const isGh = isGithub && ext.source === 'gh';
-  const isUnconfigured = ext.auth_type === 'oauth2' && !configured && !ghAuthenticated;
+  const ghInstalled = integration.gh_cli?.installed ?? false;
+  const ghAuthenticated = integration.gh_cli?.authenticated ?? false;
+  const configured = integration.configured ?? true;
+  const isGh = isGithub && integration.source === 'gh';
+  const isUnconfigured = integration.auth_type === 'oauth2' && !configured && !ghAuthenticated;
   const canCheckGh = isGithub && ghInstalled && !ghAuthenticated;
   let primaryTitle: string | undefined;
   if (isUnconfigured) {
