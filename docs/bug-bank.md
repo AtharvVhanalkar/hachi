@@ -4746,6 +4746,17 @@ The agent pays far more attention to a comment beside the function than to a doc
   Check the shape of everything that a model returns, item by item.
 - Locked by: `tests/integration/test_failed_fact_jobs.py` and `tests/unit/core/test_memory_fact_extraction.py`.
 
+### BB-1451: Skill packs could not be installed from a GitHub repository
+
+- Symptom: `hachi skill pack install user/repo` failed with a 302 error, and so did a github.com link to an archive.
+  A tag such as `user/repo@v1.2.0` was also looked up as a branch.
+- Root cause: github.com answers an archive link with a redirect to `codeload.github.com`, and pack downloads follow no redirect, for safety.
+  The tests used a fake fetcher, so they never saw the redirect.
+- Fix: `install_pack` asks `codeload.github.com` directly, with the ref as the user wrote it.
+- Avoid: When a download follows no redirect, check what each address that Hachi builds really answers.
+  Keep one test that runs the default fetcher against a fake network.
+- Locked by: `tests/unit/core/test_community_pack_download.py`.
+
 ### BB-402: What you deleted stayed in other files
 
 - Symptom: After you deleted a conversation, its text was still in its digest, in finished jobs, in the write-ahead log of the job queue, and in the word index of the memory files.
