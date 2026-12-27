@@ -4290,13 +4290,6 @@ for (const logo of logos) {
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
 
-### BB-1436: Sessions, terminal runs, dead-letter jobs, files, and SQLite WAL files grew without retention pruning or compaction
-
-- Symptom: `sessions.db` (`sessions`/`messages`), `runs.db` (terminal runs), `jobs.db` (`dead_letter` jobs), `files.db`, and `blobs/` accumulated indefinitely, and no code ever ran `PRAGMA wal_checkpoint(TRUNCATE)` or `VACUUM` to reclaim WAL and freelist disk space.
-- Root cause: `ResidentWorkerThread` pruned only completed jobs, idempotency keys, interaction logs, daily spend, and checkpoints; there was no unified storage maintenance service or CLI command to prune expired sessions, terminal runs, dead-letter jobs, expired files/orphan blobs, or compact SQLite stores.
-- Fix: added `MaintenancePolicy` (with `orphan_blob_grace_seconds`), `MaintenanceReport`, `prune_old_sessions`, `prune_terminal_runs`, `prune_dead_letter_jobs`, `prune_files_and_orphan_blobs` (skipping sweeps when `files.db` is missing or unreadable and honoring the orphan age grace), `checkpoint_and_compact_sqlite`, and `run_storage_maintenance` in `src/hachi/core/storage/_retention.py` (exported through `src/hachi/core/storage/__init__.py`), added the `hachi maintain` CLI command (including `--dead-letter-days`) in `src/hachi/cli/commands/maintenance.py` (registered in `src/hachi/cli/main.py`), and added best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after periodic retention sweeps in `src/hachi/jobs/queue/_worker.py`.
-- Avoid: keep dead-letter job pruning separate from `cleanup_completed()`, never prune active `running` or `waiting` runs, never sweep orphan blobs when `files.db` cannot be read, always honor an orphan age grace so in-progress uploads are not deleted, validate blob paths stay inside `blobs_dir` before unlinking, and run `PRAGMA wal_checkpoint(TRUNCATE)` after retention sweeps so WAL files stay bounded.
-- Locked by: `tests/test_sqlite_retention_and_vacuum.py`.
 ### BB-1428: Two Hachi processes that started together could fail on a new installation
 
 - Symptom: When `hachi serve` and `hachi run` started at the same moment for the first time, one of them could stop with `database is locked`, `table mem_fts already exists`, or `duplicate column name`.
@@ -11464,6 +11457,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: It reads pages of 100 until it has `limit` issues, up to 1,000 entries, and says so when it stops there.
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
+
+### BB-1457: Sessions, terminal runs, dead-letter jobs, files, and SQLite WAL files grew without retention pruning or compaction
+
+- Symptom: `sessions.db` (`sessions`/`messages`), `runs.db` (terminal runs), `jobs.db` (`dead_letter` jobs), `files.db`, and `blobs/` accumulated indefinitely, and no code ever ran `PRAGMA wal_checkpoint(TRUNCATE)` or `VACUUM` to reclaim WAL and freelist disk space.
+- Root cause: `ResidentWorkerThread` pruned only completed jobs, idempotency keys, interaction logs, daily spend, and checkpoints; there was no unified storage maintenance service or CLI command to prune expired sessions, terminal runs, dead-letter jobs, expired files/orphan blobs, or compact SQLite stores.
+- Fix: added `MaintenancePolicy` (with `orphan_blob_grace_seconds`), `MaintenanceReport`, `prune_old_sessions` (which delegates to `forget_conversations_before` so paused or waiting runs and other leftovers of expired sessions are removed too), `prune_terminal_runs`, `prune_dead_letter_jobs`, `prune_files_and_orphan_blobs` (skipping sweeps when `files.db` is missing or unreadable, honoring the orphan age grace, and skipping both sweeps when retention days is zero), `checkpoint_and_compact_sqlite`, and `run_storage_maintenance` in `src/hachi/core/storage/_retention.py` (exported through `src/hachi/core/storage/__init__.py`), added the `hachi maintain` CLI command (including `--dead-letter-days`) in `src/hachi/cli/commands/maintenance.py` (registered in `src/hachi/cli/main.py`), and added best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after periodic retention sweeps in `src/hachi/jobs/queue/_worker.py`.
+- Avoid: keep dead-letter job pruning separate from `cleanup_completed()`, never prune active `running` or `waiting` runs unless their expired session is forgotten through `forget_conversations_before`, never sweep orphan blobs when `files.db` cannot be read, always honor an orphan age grace so in-progress uploads are not deleted, honor zero retention days by disabling file and orphan sweeps, validate blob paths stay inside `blobs_dir` before unlinking, and run `PRAGMA wal_checkpoint(TRUNCATE)` after retention sweeps so WAL files stay bounded.
+- Locked by: `tests/test_sqlite_retention_and_vacuum.py` and `tests/unit/jobs/test_retention_sweep_steps.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
