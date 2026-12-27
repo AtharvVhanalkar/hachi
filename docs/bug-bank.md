@@ -4537,6 +4537,192 @@ The agent pays far more attention to a comment beside the function than to a doc
   Check the shape of everything that a model returns, item by item.
 - Locked by: `tests/integration/test_failed_fact_jobs.py` and `tests/unit/core/test_memory_fact_extraction.py`.
 
+### BB-402: What you deleted stayed in other files
+
+- Symptom: After you deleted a conversation, its text was still in its digest, in finished jobs, in the write-ahead log of the job queue, and in the word index of the memory files.
+  Deleting a fact left its older versions in the memory file.
+- Root cause: Each delete removed the row or node it was asked about.
+  Nothing knew where else the text had been copied, and SQLite keeps deleted text in the file until something overwrites it.
+- Fix: `core/runtime/forgetting.py` deletes from every store, and the tools, the command line, and the API call it.
+  The databases overwrite what they delete, merge their word index, and empty their write-ahead log.
+- Avoid: When you store a copy of what a person said, add it to `forgetting.py`.
+  Test a delete by searching every file for the bytes, while Hachi runs and after it ends.
+- Locked by: `tests/integration/test_forgetting.py` and `tests/unit/core/runtime/test_forgetting.py`.
+
+### BB-403: A forgotten fact came back
+
+- Symptom: You asked Hachi to forget something, and it still knew it in the next conversation.
+- Root cause: Recall also searches past messages, and the message that taught the fact was still there.
+  So were later answers that repeated it.
+  The request itself ("forget that my locker word is...") was read for facts, so it taught the fact again.
+- Fix: Each fact names the messages that taught it, and forgetting it takes them out of every search.
+  Messages and answers that hold most of the fact's rare words in one passage are taken out too.
+  A turn in which a tool forgot something isn't recalled or read for facts.
+  A file about a person or a project goes with its last fact, and erasing a turn also deletes its jobs, whose results can name what it was about.
+- Avoid: Before you delete something derived, find what it was derived from, and whether anything derives it again.
+- Locked by: `tests/integration/test_forgetting.py`.
+
+### BB-404: A failed deletion was reported as an unknown session
+
+- Symptom: When `sessions.db` was locked or damaged, deleting a conversation that wasn't open answered `Unknown session_id`, and one that was open answered that it was closed.
+  In both cases the conversation was still there, and nothing was logged.
+- Root cause: `GatewayControlPlane.close_session` caught every exception of the delete and went on as if there were no such conversation.
+- Fix: It raises `GatewayUnavailableError`, which says that the conversation wasn't deleted.
+- Avoid: Never turn an error into "not found", above all for a delete that a person relies on.
+- Locked by: `tests/test_gateway_control_plane.py`.
+
+### BB-405: A fresh installation couldn't talk to Anthropic's models
+
+- Symptom: After `uv tool install`, every session with an Anthropic model failed with ``Invalid `http_client` argument``.
+  In a development checkout everything worked, and so did all tests.
+  No release has this bug.
+- Root cause: The fix for BB-356 gives the Anthropic SDK an HTTP client of Hachi's own, made from `httpx`.
+  From version 1.0 on, the SDK takes only clients of `httpx2`.
+  `pyproject.toml` allowed any newer version, and the tests use the older one in `uv.lock`.
+- Fix: `anthropic<1`.
+  `scripts/smoke_installed.py` holds a conversation with the installed wheel through both model protocols, before each release and in CI.
+- Avoid: Test what people install, which isn't what the lock file says.
+  Give a dependency an upper bound when you pass it objects of another library, or use its private parts.
+- Locked by: `scripts/smoke_installed.py`, in `ci.yml` and `release.yml`.
+### BB-401: Memory search found nothing in text without spaces between words
+
+- Symptom: Without the embedding model, a question in Chinese, Japanese, Thai, Lao, Khmer, or Burmese found no saved fact and no past message, even when it repeated a word of one.
+  In Korean, a word with an ending wasn't found without it, and "Google" wasn't found in "我在Google工作".
+  When a long message was found another way, its excerpt showed the start instead of the matching part.
+- Root cause: BB-365 made the search read every script, but FTS5 still splits text only at spaces and punctuation.
+  A whole sentence in these languages was one word, so only the same sentence matched.
+- Fix: `split_unspaced` in `src/hachi/core/storage/_full_text.py` stores such text as overlapping pieces of 2 or 3 characters, and `match_any_word` and `find_excerpt` look for the same pieces.
+  The memory index is built again once.
+  Past messages get a second table, `turn_pieces`, which is filled once from the messages already there.
+  On 900 questions about 488 passages of the Belebele dataset, the right passage was in the first 5 results for 75% to 93% of them, depending on the language, up from 5% to 30% (Korean: 92%, from 66%).
+  Searching for a part of a word also ignores case in every script now, not only for A to Z.
+- Avoid: Test text search with a language that has no spaces, and ask for a part of the sentence, not for the whole.
+- Locked by: `tests/unit/core/test_memory_index_languages.py`, `tests/unit/core/sessions/test_turn_search.py`, and `tests/unit/core/storage/test_full_text.py`.
+
+### BB-431: A chat could show the answer of the turn before
+
+- Symptom: In the terminal UI, every answer after the first was the previous one.
+  In the web UI this happened after a quick follow-up, after a reload while Hachi was answering, and with a second tab.
+  An approval request could stay invisible for the same reason.
+- Root cause: Most events didn't say which turn they belong to, so a client gave whatever followed its cursor to the message on the screen.
+  The stream looked for events once a second while nothing had happened, so the answer to the request often arrived first and left the turn's events for the next message.
+- Fix: Every event has a `turn_id`, also in saved history, and so has the answer to the request.
+  `session.chat.started` names the sender's `Idempotency-Key` in `request_id`, and has the whole message.
+  Every turn ends with one `session.chat.completed` or `session.chat.failed`, also when it fails or a cap refuses it.
+  The stream sends events within 50 ms while a message is being answered, and doesn't count that time as idle.
+- Avoid: Give each event the id of what it belongs to, and let clients route by it.
+  A cursor says what a client has seen, not what an event is about.
+- Locked by: `tests/integration/test_turn_events.py`.
+
+### BB-432: A repeated request ran the turn a second time
+
+- Symptom: A client that lost its connection sent its message again with the same `Idempotency-Key`, while Hachi was still working on it.
+  Hachi then did the whole task twice.
+- Root cause: The key was looked up in the saved responses only, and a response is saved when the turn ends.
+- Fix: A request waits for the one with the same key that runs now, and then gets its response.
+- Avoid: A check for something that is saved at the end misses everything that is still under way.
+- Locked by: `tests/integration/test_turn_events.py`.
+### BB-471: Deleting a conversation during a turn left that turn behind
+
+- Symptom: You deleted a conversation while Hachi was still answering in it.
+  The conversation left the list, but the last message stayed in `sessions.db`, in pending jobs, and in a new digest that recall reads, and the answer stayed among the saved replies.
+- Root cause: The deletion ran at once, and the turn it interrupted wrote its records afterwards, when it ended.
+  The log of past messages has no link to the conversation, so nothing refused the late write.
+- Fix: After the agent of a deleted conversation has stopped, `forget_late_writes` deletes what its last turn wrote.
+  The message route doesn't save a reply for a conversation that is gone.
+- Avoid: A delete isn't finished while something that writes the same data still runs.
+  Delete again after the writer has stopped.
+- Locked by: `tests/integration/test_forgetting.py`.
+
+### BB-472: The web UI kept writing to a deleted conversation
+
+- Symptom: You deleted the open conversation while the list had another one.
+  The next message failed with "Connection reset", and a deletion during a turn left the deleted transcript on screen under the other conversation's title.
+- Root cause: The list has saved ids, but a conversation that started in the tab goes by its gateway id.
+  `deleteSessionLive` compared the two, which never match, so it didn't notice that the open conversation was gone.
+- Fix: `deleteConversation` asks the gateway which saved id belongs to the open conversation, and starts a new one if that is the one deleted.
+- Avoid: Before you compare two ids, check that both are saved ids or both are gateway ids.
+- Locked by: `frontend/src/features/conversation/deletion.test.tsx`.
+
+### BB-473: A failed deletion made the open conversation unusable
+
+- Symptom: The disk was full or the database was locked when you deleted the open conversation.
+  It stayed in the list, but every message to it was refused, and a locked database gave a 500 without a reason.
+- Root cause: `SavedSessions.close` marks the conversation as closed before it deletes the history, and nothing undid that.
+  The mark itself was made outside the code that reports a storage error.
+- Fix: If the history can't be deleted, the mark is removed again, so the next message resumes the conversation.
+  Both steps now answer 503 with the reason.
+- Avoid: When the second step of a change can fail, decide what happens to the first one.
+- Locked by: `tests/integration/test_forgetting.py`.
+
+### BB-425: Long answers were cut on WhatsApp and Discord
+
+- Symptom: Of an answer with 9,000 characters, WhatsApp showed 4,096 and Discord 2,000.
+  Nothing said that the rest was missing.
+  Twilio refuses a text over 1,600 characters, so those answers didn't arrive at all.
+- Root cause: The WhatsApp and Discord senders cut a text to the limit of the service.
+  Only the Telegram adapter split it.
+- Fix: `split_text` in `src/hachi/integrations/messaging/chat_text.py` splits at a paragraph, a line, or a word, and every channel uses it with its own limit.
+- Avoid: A function that shortens what a person reads must say so, or not shorten it.
+  Look up the limit of each service, and count the way it counts.
+- Locked by: `tests/unit/channels/test_answers_in_each_channel.py` and `tests/unit/integrations/messaging/test_chat_text.py`.
+
+### BB-426: A message that was delivered twice was answered twice
+
+- Symptom: WhatsApp got its confirmation only after the turn, which can take minutes, so it delivered the message again, and Hachi ran it again.
+- Root cause: The webhook ran the turn before it answered the request.
+  Nothing kept the id of a message.
+- Fix: `ChannelTurns` (`src/hachi/channels/turns.py`) records the id in `MessageInbox` and hands the turn to its own threads, so the webhook answers at once.
+  The inbox is a database, so it also knows the id after a restart.
+  The generic webhook takes an optional `message_id` for the same purpose.
+- Avoid: Every service that calls a webhook repeats a delivery at some point.
+  Confirm first, and record the id before the work starts.
+- Locked by: `tests/integration/test_chat_channels.py`, `tests/unit/integrations/messaging/test_inbox.py`, and `tests/unit/gateway/test_inbound_messages.py`.
+
+### BB-427: One person's long turn held up everybody else
+
+- Symptom: On Telegram, a second person waited 12 seconds for a turn of 12 seconds that somebody else had started.
+- Root cause: `run_polling` ran each turn in the loop that fetches the messages.
+- Fix: `ChannelTurns` runs up to four turns at the same time, and those of one sender in order.
+  `GatewaySessionRunner` starts a new session outside its lock.
+- Avoid: Don't do slow work in a loop that receives.
+- Locked by: `tests/integration/test_chat_channels.py` and `tests/unit/channels/test_turns.py`.
+
+### BB-428: A restart repeated the last request
+
+- Symptom: When the Telegram bot was killed during a turn, it ran the same message again after the restart, with every action that the first run had already done.
+- Root cause: Telegram delivers a message until the next poll confirms it, and the next poll came after the turn.
+- Fix: A message is recorded before its turn starts, and is never run again.
+  At the next start, `ChannelTurns` tells the sender that the request was interrupted, and that part of it may be done.
+- Avoid: A turn can send, pay, or delete, so running it twice is worse than not finishing it.
+  Record that something starts before it starts.
+- Locked by: `tests/integration/test_chat_channels.py` and `tests/unit/channels/test_turns.py`.
+
+### BB-429: Chat answers were empty, or showed internal text
+
+- Symptom: An empty answer of the model was sent as an empty message, which the services refuse, so the sender saw nothing.
+  At a spending limit the sender read `[BUDGET LIMIT REACHED]`, and after a failed model call a Python dictionary.
+  Bold text and headings arrived with their Markdown symbols.
+- Root cause: `ChannelRouter` and the generic webhook sent the reply of the loop as it was.
+- Fix: They send `TurnEnding.as_one_text()`, and `failed_turn_message` picks the provider's own words from an error.
+  `parse_markdown` reads the answer, and each channel shows bold, italic, code, and links its own way.
+- Avoid: Every place that shows a reply reads it with `read_ending` first.
+- Locked by: `tests/integration/test_chat_channels.py`, `tests/unit/gateway/test_inbound_messages.py`, and `tests/unit/channels/test_answers_in_each_channel.py`.
+
+### BB-430: Some messages got no answer
+
+- Symptom: A photo, a voice message, or a sticker got no answer.
+  On Telegram, an edited message ran as a new request.
+  A message with `[/b]` in it got no answer either.
+  With `--allow "+14155551234"`, as the guide says, Hachi ignored every WhatsApp message from that number.
+- Root cause: The parsers skipped whatever has no text, and read an edit like a new message.
+  The commands printed the sender's text as console markup, which fails on an unknown closing tag.
+  Meta sends a number without the plus sign, and the allowlist compared the exact text.
+- Fix: The parsers return a notice for such a message, which `ChannelTurns` sends instead of starting a turn.
+  The commands escape what they print, and allow a number with and without the plus sign.
+- Avoid: When you skip something that a person sent, tell them.
+  Escape text from outside before it goes to a Rich console.
+- Locked by: `tests/integration/test_chat_channels.py`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

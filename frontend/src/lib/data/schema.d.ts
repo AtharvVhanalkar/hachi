@@ -332,7 +332,13 @@ export interface paths {
         get: operations["get_session_sessions__session_id__get"];
         put?: never;
         post?: never;
-        /** Delete Session */
+        /**
+         * Delete Session
+         * @description Close a session. Its saved id also deletes its history and what was made from it.
+         *
+         *     Facts that Hachi learned from it stay, unless ``with_facts`` is true. Those that
+         *     another conversation taught too always stay.
+         */
         delete: operations["delete_session_sessions__session_id__delete"];
         options?: never;
         head?: never;
@@ -371,6 +377,26 @@ export interface paths {
         put?: never;
         /** Post Message */
         post: operations["post_message_sessions__session_id__messages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/facts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Taught Facts
+         * @description Return the facts that only this conversation taught Hachi, by its saved id.
+         */
+        get: operations["get_taught_facts_sessions__session_id__facts_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -484,6 +510,11 @@ export interface paths {
         /**
          * Stream Session Events
          * @description Server-Sent Events stream of runtime events, used instead of client polling.
+         *
+         *     Each event names its turn. The first event of a turn, ``session.chat.started``, has
+         *     the whole message in ``user_input`` and the sender's ``Idempotency-Key`` in
+         *     ``request_id``. Every turn ends with one ``session.chat.completed`` or
+         *     ``session.chat.failed``. A turn goes on when its readers leave.
          *
          *     Pushes events as they arrive, then closes after ``max_idle_cycles`` idle
          *     polls. An EventSource reconnects on its own, so closing idle streams is cheap.
@@ -1447,11 +1478,67 @@ export interface paths {
         post?: never;
         /**
          * Delete Memory Fact
-         * @description Delete a fact from long-term memory by its id.
+         * @description Forget a fact, and stop using the messages that taught it.
          *
-         *     Returns: ``{"ok": true}``
+         *     Args:
+         *         fact_id: The fact's id.
+         *         request: The request, for the caller's token.
+         *         erase_messages: Also erase the text of those messages and of their answers. All
+         *             of them must be in conversations that the caller may use.
+         *
+         *     Returns: ``{"ok": true, "kept_messages": 1}``, where the second is how many of those
+         *     messages still have their text.
          */
         delete: operations["delete_memory_fact_memory_facts__fact_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/memory/facts/{fact_id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Fact Sources
+         * @description Return the messages that taught Hachi a fact, oldest first.
+         *
+         *     The list is empty when that isn't known, as for a fact that a person added here. The
+         *     text of a message in another caller's conversation is null.
+         */
+        get: operations["get_fact_sources_memory_facts__fact_id__sources_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/memory/forgotten": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Forgotten Messages
+         * @description Return the messages that Hachi no longer uses but whose text is still there.
+         */
+        get: operations["get_forgotten_messages_memory_forgotten_get"];
+        put?: never;
+        post?: never;
+        /**
+         * Erase Forgotten Messages
+         * @description Erase the text of those messages and of the answers to them, for good.
+         *
+         *     Messages in another caller's conversations stay.
+         */
+        delete: operations["erase_forgotten_messages_memory_forgotten_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2012,6 +2099,41 @@ export interface components {
              * @default
              */
             sender_name: string;
+            /**
+             * Message Id
+             * @description The service's own id for the message, such as Slack's event_id. Hachi runs a message with the same id only once.
+             * @default
+             */
+            message_id: string;
+        };
+        /**
+         * ChannelInboundResponse
+         * @description The answer to an inbound message.
+         */
+        ChannelInboundResponse: {
+            /** Channel */
+            channel: string;
+            /** Recipient Id */
+            recipient_id: string;
+            /**
+             * Reply
+             * @description What to send to the sender. Send nothing if it is empty.
+             */
+            reply: string;
+            /**
+             * Duplicate
+             * @description Whether Hachi had already accepted a message with this id.
+             * @default false
+             */
+            duplicate: boolean;
+        };
+        /**
+         * ErasedMessages
+         * @description Body of DELETE /memory/forgotten.
+         */
+        ErasedMessages: {
+            /** Erased */
+            erased: number;
         };
         /**
          * GatewayEventPayload
@@ -2028,6 +2150,8 @@ export interface components {
             };
             /** Time */
             time: string;
+            /** Turn Id */
+            turn_id?: string | null;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -2424,6 +2548,29 @@ export interface components {
             kennel_id: string;
         };
         /**
+         * SourceMessageItem
+         * @description A message that taught Hachi a fact, or that Hachi no longer uses.
+         */
+        SourceMessageItem: {
+            /** Session Id */
+            session_id: string;
+            /**
+             * Said At
+             * Format: date-time
+             */
+            said_at: string;
+            /** Text */
+            text: string | null;
+        };
+        /**
+         * SourceMessageList
+         * @description Body of GET /memory/facts/{fact_id}/sources and of GET /memory/forgotten.
+         */
+        SourceMessageList: {
+            /** Items */
+            items: components["schemas"]["SourceMessageItem"][];
+        };
+        /**
          * StatusResponse
          * @description Service descriptor returned by ``GET /status``.
          */
@@ -2438,6 +2585,24 @@ export interface components {
             readiness: string;
             /** Docs */
             docs: string;
+        };
+        /**
+         * TaughtFactItem
+         * @description A fact that only one conversation taught.
+         */
+        TaughtFactItem: {
+            /** Id */
+            id: string;
+            /** Text */
+            text: string;
+        };
+        /**
+         * TaughtFactList
+         * @description Body of GET /sessions/{session_id}/facts.
+         */
+        TaughtFactList: {
+            /** Items */
+            items: components["schemas"]["TaughtFactItem"][];
         };
         /**
          * TurnOutcome
@@ -3071,7 +3236,9 @@ export interface operations {
     };
     delete_session_sessions__session_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                with_facts?: boolean;
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -3169,6 +3336,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SessionMessageResponse"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_taught_facts_sessions__session_id__facts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaughtFactList"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -4957,7 +5162,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ChannelInboundResponse"];
                 };
             };
             /** @description Missing or invalid bearer token */
@@ -5249,7 +5454,9 @@ export interface operations {
     };
     delete_memory_fact_memory_facts__fact_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                erase_messages?: boolean;
+            };
             header?: never;
             path: {
                 fact_id: string;
@@ -5282,6 +5489,98 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    get_fact_sources_memory_facts__fact_id__sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceMessageList"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_forgotten_messages_memory_forgotten_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceMessageList"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    erase_forgotten_messages_memory_forgotten_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErasedMessages"];
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

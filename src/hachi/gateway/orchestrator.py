@@ -96,10 +96,12 @@ from hachi.core.memory import (
     recall_for_message,
     render_recall,
     save_session_episode,
+    watch_memory,
 )
 from hachi.core.obs.trace import TraceContext
 from hachi.core.obs.trace import bind as _bind_trace_ctx
 from hachi.core.obs.tracing import configure_from_env, span
+from hachi.core.runtime.forgetting import forget_conversations, open_stores
 from hachi.core.security import (
     APPROVAL_TIMEOUT_SECONDS,
     ActionApprover,
@@ -116,7 +118,9 @@ from hachi.core.security import (
 )
 from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
+from hachi.gateway._running_turns import report_failure, start_turn
 from hachi.gateway._session_conversation import open_conversation
+from hachi.gateway._turn_log import FinishedTurn, log_turn
 from hachi.gateway.shared_services import (
     ProcessSharedServices,
     open_run_state_store,
@@ -731,7 +735,8 @@ class AgentSession(TurnRewindMixin):
         """Permanently delete a persisted session + its messages. True if it existed."""
         if not self._session_store:
             return False
-        return self._session_store.delete_session(session_id)
+        with open_stores(self._memory_provider) as stores:
+            return bool(forget_conversations(stores, [session_id]))
 
     def set_session_owner(self, owner_token_hash: str) -> str | None:
         """Persist the bearer token hash owning this session and return its store ID."""
@@ -1332,6 +1337,7 @@ class AgentSession(TurnRewindMixin):
                 session_id=self._session_id or "unknown",
                 surface=surface,
             ),
+            report_failure(self._emit_event, turn_id),
         ):
             return self._chat_impl_inner(user_input, turn_id=turn_id, surface=surface)
 
@@ -1462,6 +1468,8 @@ class AgentSession(TurnRewindMixin):
             {
                 "turn_id": turn_id,
                 "session_id": self._session_id,
+                "request_id": start_turn(turn_id),
+                "user_input": user_input,
                 "prompt_preview": user_input[:140],
             },
         )
@@ -1473,7 +1481,7 @@ class AgentSession(TurnRewindMixin):
         daily_cap_reason = self._daily_cap_exceeded()
         if daily_cap_reason:
             self._emit_event(BUDGET_EXCEEDED, {"reason": daily_cap_reason})
-            return f"[BUDGET LIMIT REACHED] {daily_cap_reason}"
+            return self._complete_turn(turn_id, f"[BUDGET LIMIT REACHED] {daily_cap_reason}")
 
         self._memory_snapshot = self._build_frozen_snapshot()
 
@@ -1531,7 +1539,7 @@ class AgentSession(TurnRewindMixin):
         checkpoint = self.memory.capture_turn_checkpoint()
         user_message = self.loop.add_user_message(user_input)
         # loop.run() may return None (e.g. empty content path); normalize to str
-        with turn_approvals(self.action_approver) as approvals:
+        with turn_approvals(self.action_approver) as approvals, watch_memory() as changes:
             turn_context = replace(turn_context, approvals=approvals)
             response: str = self.loop.run(turn_context=turn_context) or ""
 
@@ -1546,13 +1554,12 @@ class AgentSession(TurnRewindMixin):
         # 7. Log messages to session store (non-critical, fire-and-forget)
         if self._session_store and self._session_id:
             try:
-                user_row_id = self._session_store.log_message(self._session_id, "user", user_input)
-                self._session_store.log_message(
-                    self._session_id, "assistant", response or "", model=self.model_name or None
-                )
                 used = getattr(self.loop, "last_tool_calls", None)
-                is_typed = self._session_store.turns.record_origin(
-                    self._session_id, surface=surface, tools=used
+                turn = FinishedTurn(
+                    turn_id, user_input, response or "", surface, self.model_name, used, changes
+                )
+                user_row_id = log_turn(
+                    turn, self._session_store, self._session_id, self.memory, self._memory_provider
                 )
                 self._record_turn(turn_id, user_message, user_row_id, checkpoint)
                 self._emit_event(
@@ -1563,8 +1570,6 @@ class AgentSession(TurnRewindMixin):
                         "messages_written": 2,
                     },
                 )
-                if is_typed:
-                    self.memory.queue_fact_extraction(user_input, session_id=self._session_id)
             except Exception:
                 # Log session log failures instead of swallowing them.
                 logger.warning(
@@ -1622,6 +1627,10 @@ class AgentSession(TurnRewindMixin):
                 self._title_generated = True
                 self._enqueue_title_job(self._session_id, user_input, response or "")
 
+        return self._complete_turn(turn_id, response)
+
+    def _complete_turn(self, turn_id: str, response: str) -> str:
+        """Report the end of a turn, and return its *response*."""
         # Populate the ``model`` field so the frontend
         # can display the "last used model" badge without a separate API call.
         _cost_snap = None
@@ -1651,7 +1660,7 @@ class AgentSession(TurnRewindMixin):
             },
         )
 
-        return response  # guaranteed str by the `or ""` normalization above
+        return response
 
     def _stop_schedule_runner(self) -> None:
         runner = getattr(self, "_schedule_runner", None)

@@ -7,7 +7,7 @@ reach the live session when there is one, and the saved history when there is no
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.events import EVENTS_PER_RUN
@@ -15,7 +15,7 @@ from hachi.gateway.saved_sessions import unknown_session
 
 if TYPE_CHECKING:
     from hachi.core.sessions import SavedSession
-    from hachi.gateway.control_plane import GatewayControlPlane, GatewayEvent
+    from hachi.gateway.control_plane import GatewayControlPlane
     from hachi.gateway.saved_sessions import SavedSessions
 
 # A cursor below the first run's numbers counts the events of the saved history. The
@@ -59,9 +59,15 @@ class SessionView:
             return target
         if not sessions.is_live(target):
             return None
+        return target if self._owns(target) else None
+
+    def may_read(self) -> bool:
+        """Return whether the caller may read the session's messages."""
+        return self._owns(self.target())
+
+    def _owns(self, target: str) -> bool:
         owner = self.plane.get_session_owner(target)
-        may_use = None in (owner, self.caller_hash) or owner == self.caller_hash
-        return target if may_use else None
+        return None in (owner, self.caller_hash) or owner == self.caller_hash
 
     def close(self) -> dict[str, Any]:
         """Close the session for good. Its saved id also deletes the history."""
@@ -129,18 +135,9 @@ class SessionView:
         events = history[after : after + limit]
         if len(events) < limit:
             running = sessions.unsaved_turn_events(saved.gateway_id)
-            events += [_as_dict(event) for event in running[: limit - len(events)]]
+            events += [asdict(event) for event in running[: limit - len(events)]]
         return {
             "session_id": self.session_id,
             "events": events,
             "next_sequence": events[-1]["sequence"] if events else after,
         }
-
-
-def _as_dict(event: GatewayEvent) -> dict[str, Any]:
-    return {
-        "sequence": event.sequence,
-        "event_type": event.event_type,
-        "payload": event.payload,
-        "time": event.time,
-    }

@@ -160,8 +160,14 @@ FastAPI control plane exposing:
   `outcome` says how the turn ended, and `notice` says why when there is no answer from the model.
   Show `notice` instead of `response` when it is there.
   The `session.chat.completed` event has both fields too.
+  Send an `Idempotency-Key` with each message: a repeated request then gets the first one's answer instead of a second turn.
 - `GET  /sessions/{id}/events`: JSON snapshot of past events (paginated via `after`/`limit`)
-- `GET  /sessions/{id}/stream`: SSE event stream (the real live-update channel; auto-reconnects)
+- `GET  /sessions/{id}/stream`: SSE event stream (the real live-update channel; auto-reconnects).
+  Each event has the `turn_id` of the turn that ran when it happened, and so do saved messages and the answer to `POST /messages`.
+  A turn starts with `session.chat.started`, whose `request_id` is the sender's `Idempotency-Key` and whose `user_input` is the message.
+  It ends with one `session.chat.completed` or `session.chat.failed`.
+  Give each event to the message of its turn, not to the message on the screen.
+  A turn goes on when its readers leave, so a client can come back to it.
 - `GET  /health`: liveness probe
 - `POST /v1/chat/completions`: OpenAI-compat facade
 
@@ -189,7 +195,7 @@ All user data goes through `get_hachi_paths()` (`src/hachi/core/config/_paths.py
 |-----------|---------|
 | `config_dir` | `settings.toml`, `device-permissions.og`, `brain.og` |
 | `data_dir`   | `skills/` (user skill library) |
-| `state_dir`  | `sessions.db`, `skill_usage.json`, `schedules.json`, `checkpoints/` |
+| `state_dir`  | `sessions.db`, `channels.db`, `skill_usage.json`, `schedules.json`, `checkpoints/` |
 | `cache_dir`  | Transient caches |
 
 ## Architecture decisions (ADRs)
@@ -212,6 +218,7 @@ These jobs run in `ci.yml` on every pull request and every push to `main`:
 | `skill-lint` | `python scripts/lint_skills.py`: 0 errors across shipped `.og` files |
 | `eval` | `hachi eval run`: replays the eval corpus through the real loop; blocks loop regressions |
 | `frontend-contract` | `npm audit` on the packages the web UI ships (blocking on PRs, a warning on `main`); re-export OpenAPI, `check:api` diff on `schema.d.ts`, frontend `typecheck`, Vitest, Biome formatting; on PRs, the frontend part of `scripts/check_standard.py` |
+| `installed-package` | Install the wheel with the newest dependencies it allows and hold a conversation (not in the gate) |
 | `docker-smoke` | `docker compose config` + build the backend & frontend images |
 | `quality-gate` | Stable aggregate check that fails unless every CI quality job succeeds |
 

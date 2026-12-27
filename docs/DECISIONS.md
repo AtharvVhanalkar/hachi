@@ -2704,6 +2704,68 @@ Why.
 A person who turns a switch on expects Hachi to ask, whatever the tier is called.
 With a list of sending tools, a new integration would send without asking until somebody noticed.
 With a list of local tools, it asks once too often until somebody adds it.
+
+## Forget a fact with its messages, and keep the facts of a deleted conversation (2026-12-23)
+
+Found.
+A forgotten fact came back, because recall also searches the message that taught it (BB-403).
+Deleted text stayed in digests, jobs, indexes, and write-ahead logs (BB-402).
+
+Decided.
+Forgetting a fact also takes the messages that taught it, and those that repeat it, out of every search, and leaves them readable in their conversation.
+Erasing their text is a step of its own, which only a person can take.
+A rule finds the messages that repeat a fact, and a rule can be wrong, so Hachi lists those before it erases them.
+Deleting a conversation removes what was made from it, but keeps the facts it taught unless the person asks for those too.
+A maintainer can still change that last default.
+Hachi keeps no list of what was forgotten, so telling it again teaches it again.
+
+Why.
+A person who asks Hachi to forget something expects it not to know it, but may still want to read the old conversation.
+The agent can misread a request, so it can hide a message, which loses nothing, but can't erase one.
+People delete conversations to tidy up, and would lose what Hachi knows about them without a warning.
+A list of forgotten things, even as hashes, would keep a trace of what they wanted gone.
+## Keep vectors first for facts, and keywords alone for past messages (2026-12-23)
+
+Found.
+Two changes to memory search were measured with a prototype, which isn't in the code, on the `dev` half of the [long-term memory benchmark](reference/long-term-memory-benchmark.md) and on the [memory recall benchmark](reference/memory-benchmark.md).
+Both add two scores with a weight: the cosine similarity, and BM25 divided by the score of a perfect match.
+The rules for adopting them were fixed before the results, and the weight for each half of the questions was chosen on the other half.
+
+| Search | Measure | Before | After | Difference | 95% interval |
+|:--|:--|--:|--:|--:|:--|
+| Facts | Memory recall benchmark, MRR, 45 queries | 0.932 | 0.905 | -0.027 | -0.068 to -0.001 |
+| Facts | Whole exchanges stored as facts, found in the first 5, 236 questions | 0.864 | 0.919 | +0.055 | +0.021 to +0.093 |
+| Facts | Extracted facts, found in the first 5, 48 questions | 0.812 | 0.833 | +0.021 | 0.000 to +0.062 |
+| Past messages | All evidence in the prompt, 236 questions | 0.890 | 0.911 | +0.021 | -0.004 to +0.051 |
+
+Decided.
+The `sqlite` backend keeps listing vector results before keyword results, as decided on 2026-12-05.
+Past messages are still searched by keywords alone.
+
+Why.
+For facts, the rule allowed no loss on the memory recall benchmark, and the chosen weights (0.4 and 0.6 for the vectors) ranked the right fact lower for 4 of its reworded questions.
+For past messages, the interval includes 0, and the benchmark finds a gain of this size less than four times out of five.
+Vectors for them would also need another table, background work, and code that deletes them with the message.
+
+Revisit both if a fixed weight wins on the `heldout` half, which wasn't scored.
+On `dev`, a vector weight of 0.6 for facts lost nothing in the first place of the memory recall benchmark and gained 0.047 on whole exchanges, and 0.3 for past messages gained 0.042.
+Those two weights were picked after seeing these same results, so the gains may be too high.
+
+## Run a chat message at most once, in threads that the channel owns (2026-12-23)
+
+Found.
+A message that a chat service delivered twice ran twice, and so did one that a restart interrupted (BB-426, BB-428).
+
+Decided.
+Hachi records a message before its turn starts, and never runs it again.
+A sender whose request was interrupted hears about it at the next start, and decides whether to send it again.
+`channels.db` keeps the id of a message, its state, and the sender while it is unfinished, but not the text.
+The turns run in `ChannelTurns`, which owns four threads and waits for them when the channel stops, and not on the job queue.
+
+Why.
+A turn can send, pay, or delete, and Hachi can't know how far it got.
+A stored text would be one more copy that deleting a conversation has to find (BB-402).
+The job queue runs one job at a time, runs a job again after a restart or an error, and keeps its payload, which is the opposite of what a chat message needs.
 ## Let a send rewind the conversation to just before an earlier turn (2026-12-23)
 
 Found.

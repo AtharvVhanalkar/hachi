@@ -378,6 +378,12 @@ tests/unit/cli/test_first_run_setup.py,Configuration & Onboarding
 tests/unit/channels/test_channel_registry.py,Messaging & Channels
 tests/unit/channels/test_failure_reporting.py,Messaging & Channels
 tests/unit/channels/test_polling.py,Messaging & Channels
+tests/unit/channels/test_answers_in_each_channel.py,Messaging & Channels
+tests/unit/channels/test_turns.py,Messaging & Channels
+tests/unit/gateway/test_inbound_messages.py,Messaging & Channels
+tests/unit/integrations/messaging/test_chat_text.py,Messaging & Channels
+tests/unit/integrations/messaging/test_inbox.py,Messaging & Channels
+tests/integration/test_chat_channels.py,Messaging & Channels
 tests/unit/cli/test_first_run_provider_menu.py,Configuration & Onboarding
 tests/unit/cli/test_waiting_notice.py,CLI & Terminal UI
 tests/unit/client/test_gateway_error_parsing.py,API & Gateway
@@ -400,6 +406,7 @@ tests/unit/core/security/test_process_containment.py,Security & Trust
 tests/unit/core/sessions/test_session_links.py,Persistence & Data Integrity
 tests/unit/core/sessions/test_turn_search.py,Memory & Context
 tests/unit/core/storage/test_document_extraction.py,Files & Workspace
+tests/unit/core/storage/test_full_text.py,Memory & Context
 tests/unit/core/test_atomic_io.py,Persistence & Data Integrity
 tests/unit/core/test_damaged_databases.py,Persistence & Data Integrity
 tests/unit/core/test_memory_delegations.py,Memory & Context

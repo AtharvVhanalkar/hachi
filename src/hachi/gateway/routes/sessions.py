@@ -11,10 +11,12 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, params
 from fastapi.responses import StreamingResponse
 
+from hachi.core.runtime.forgetting import forget_taught_facts, open_stores
 from hachi.core.security import person_attached, truncate_guarded
 from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
 from hachi.gateway._startup import resolve_thread_limiter
 from hachi.gateway.control_plane import GatewayControlPlane
+from hachi.gateway.schemas.memory import TaughtFactItem, TaughtFactList
 from hachi.gateway.schemas.sessions import (
     AlwaysAllowRequest,
     SessionCloseResponse,
@@ -100,6 +102,7 @@ def build_sessions_router(
     sessions = APIRouter(prefix="/sessions", tags=["sessions"], dependencies=protected_dependencies)
     _add_session_routes(sessions, control_plane, _require_auth, _check_session_ownership)
     _add_message_routes(sessions, control_plane, _require_auth, _check_session_ownership)
+    _add_forget_routes(sessions, control_plane, _require_auth, _check_session_ownership)
     _add_control_routes(sessions, control_plane, _require_auth, _check_session_ownership)
     _add_history_routes(sessions, control_plane, _require_auth, _check_session_ownership)
     return sessions
@@ -220,8 +223,19 @@ def _add_message_routes(
         # double-click) carrying the same key replays the prior turn's
         # response instead of re-running the whole turn (no double spend, no duplicate
         # side effects). The header wins over the body field; an absent key disables it.
+        # One that arrives while the first still runs waits for its response (BB-432).
         idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
+        return _answer_once(session_id, target, payload, idem_key, caller_hash)
+
+    def _answer_once(
+        session_id: str,
+        target: str,
+        payload: SessionMessageRequest,
+        idem_key: str,
+        caller_hash: str | None,
+    ) -> dict[str, Any]:
         store = resolve_session_store() if idem_key else None
+        sessions = control_plane.saved_sessions
 
         def _execute_turn() -> dict[str, Any]:
             # Intercept slash commands before the LLM.
@@ -237,16 +251,67 @@ def _add_message_routes(
                 payload.attachment_ids,
                 caller_hash=caller_hash,
             )
-            turn = TurnRequest(turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id)
-            with person_attached():
+            request_turn = TurnRequest(
+                turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id
+            )
+            answering = control_plane.running_turns.answer({target, session_id}, idem_key or None)
+            with person_attached(), answering:
                 result = control_plane.send_message(
-                    session_id=target, prompt=augmented, turn=turn
+                    session_id=target, prompt=augmented, turn=request_turn
                 )
-            result["session_id"] = session_id
-            result["turn_id"] = turn.turn_id
+            result.update(session_id=session_id, turn_id=request_turn.turn_id)
             return result
 
-        return inflight_gate.run_once(target, idem_key, store, _execute_turn)
+        def _is_kept() -> bool:
+            # A conversation that was deleted while the turn ran leaves nothing (BB-471).
+            return sessions is None or sessions.find(target, caller_hash) is not None
+
+        return inflight_gate.run_once(target, idem_key, store, _execute_turn, _is_kept)
+
+
+def _add_forget_routes(
+    sessions: APIRouter,
+    control_plane: GatewayControlPlane,
+    _require_auth: Callable[[Request], str | None],
+    _check_session_ownership: Callable[[str, str | None], None],
+) -> None:
+    """Add the routes that delete a session and list what it taught Hachi."""
+
+    @sessions.delete("/{session_id}", response_model=SessionCloseResponse)
+    async def delete_session(session_id: str, request: Request, *, with_facts: bool = False) -> Any:
+        """Close a session. Its saved id also deletes its history and what was made from it.
+
+        Facts that Hachi learned from it stay, unless ``with_facts`` is true. Those that
+        another conversation taught too always stay.
+        """
+        caller_hash = _require_auth(request)
+
+        def _close() -> dict[str, Any]:
+            view = SessionView(control_plane, session_id, caller_hash)
+            _check_session_ownership(view.target(), caller_hash)
+            closed = view.close()
+            if with_facts:
+                with open_stores() as stores:
+                    forget_taught_facts(stores, session_id)
+            return closed
+
+        return await anyio.to_thread.run_sync(_close)
+
+    @sessions.get("/{session_id}/facts")
+    async def get_taught_facts(session_id: str, request: Request) -> TaughtFactList:
+        """Return the facts that only this conversation taught Hachi, by its saved id."""
+        caller_hash = _require_auth(request)
+
+        def _read() -> TaughtFactList:
+            view = SessionView(control_plane, session_id, caller_hash)
+            _check_session_ownership(view.target(), caller_hash)
+            with open_stores() as stores:
+                taught = stores.memory.read_facts_of(session_id)
+            return TaughtFactList(
+                items=[TaughtFactItem(id=fact_id, text=text) for fact_id, text in taught.items()]
+            )
+
+        return await anyio.to_thread.run_sync(_read)
 
 
 def _add_control_routes(
@@ -255,18 +320,7 @@ def _add_control_routes(
     _require_auth: Callable[[Request], str | None],
     _check_session_ownership: Callable[[str, str | None], None],
 ) -> None:
-    """Add the routes that close, interrupt, and clean up sessions."""
-
-    @sessions.delete("/{session_id}", response_model=SessionCloseResponse)
-    async def delete_session(session_id: str, request: Request) -> Any:
-        caller_hash = _require_auth(request)
-
-        def _close() -> dict[str, Any]:
-            view = SessionView(control_plane, session_id, caller_hash)
-            _check_session_ownership(view.target(), caller_hash)
-            return view.close()
-
-        return await anyio.to_thread.run_sync(_close)
+    """Add the routes that interrupt and clean up sessions."""
 
     # POST /sessions/{session_id}/interrupt
     # Stops the live execution loop within about a second, so that
@@ -460,6 +514,11 @@ def _add_history_routes(
         max_idle_cycles: int = Query(default=30, ge=1, le=600),
     ) -> StreamingResponse:
         """Server-Sent Events stream of runtime events, used instead of client polling.
+
+        Each event names its turn. The first event of a turn, ``session.chat.started``, has
+        the whole message in ``user_input`` and the sender's ``Idempotency-Key`` in
+        ``request_id``. Every turn ends with one ``session.chat.completed`` or
+        ``session.chat.failed``. A turn goes on when its readers leave.
 
         Pushes events as they arrive, then closes after ``max_idle_cycles`` idle
         polls. An EventSource reconnects on its own, so closing idle streams is cheap.

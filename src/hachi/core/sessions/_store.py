@@ -708,6 +708,7 @@ class SessionStore(TranscriptRewindMixin):
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (session_id, role, content, tool_name, now, model),
             )
+            self.turns.add_message(cursor.lastrowid, role, content)
             self._uncommitted += 1
             self._schedule_flush()
             if self._uncommitted >= self._BATCH_SIZE:
@@ -905,13 +906,13 @@ class SessionStore(TranscriptRewindMixin):
                 chronological order). Bounds context bloat on very long sessions.
 
         Returns:
-            List of dicts with role, content, tool_name, timestamp, model; oldest first.
+            List of dicts with role, content, tool_name, timestamp, model, turn_id; oldest first.
         """
         self.flush_sync()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT role, content, tool_name, timestamp, model FROM messages "
-                "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                "SELECT role, content, tool_name, timestamp, model, turn_id FROM messages "
+                "LEFT JOIN message_turns USING (id) WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                 (session_id, limit),
             ).fetchall()
 
@@ -931,19 +932,24 @@ class SessionStore(TranscriptRewindMixin):
             True if a session with that ID existed and was deleted; False otherwise.
         """
         with self._lock:
-            cur = self._conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,))
-            if cur.fetchone() is None:
-                return False
+            # A turn that ends after its session was deleted is logged all the same (BB-471).
+            self._conn.execute("DELETE FROM interaction_log WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            deleted = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._conn.commit()
-        return True
+        return deleted.rowcount > 0
 
     def count_sessions_before(self, cutoff_iso: str) -> int:
         """Count all sessions eligible for cleanup, including empty sessions."""
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) " + _BEFORE_CUTOFF, (cutoff_iso,)).fetchone()
             return int(row[0])
+
+    def read_ids_before(self, cutoff_iso: str) -> list[str]:
+        """Return the ids of the sessions that :meth:`delete_sessions_before` would delete."""
+        with self._lock:
+            rows = self._conn.execute("SELECT id " + _BEFORE_CUTOFF, (cutoff_iso,)).fetchall()
+        return [str(row[0]) for row in rows]
 
     def delete_sessions_before(self, cutoff_iso: str) -> int:
         """Delete all sessions that started before *cutoff_iso* and their messages.

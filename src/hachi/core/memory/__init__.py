@@ -25,6 +25,7 @@ from hachi.core.memory._embeddings import (
     download_minilm,
 )
 from hachi.core.memory._episodes import add_episodes, save_session_episode
+from hachi.core.memory._fact_sources import FactHistory, FactSource
 from hachi.core.memory._file_providers import FTS5MemoryProvider, SqliteMemoryProvider
 from hachi.core.memory._gardener import (
     GardeningProposal,
@@ -50,6 +51,7 @@ from hachi.core.memory._profiles import (
     PROFILE_CATEGORIES,
     PROFILE_LIMIT,
     Profile,
+    profile_file,
 )
 from hachi.core.memory._provider import MemoryCounts, MemoryProvider, MemoryUnavailableError
 from hachi.core.memory._recall import (
@@ -69,6 +71,12 @@ from hachi.core.memory._records import (
 from hachi.core.memory._rewind import TurnCheckpoint
 from hachi.core.memory._session import MemoryManager, build_episode_summary, extract_facts
 from hachi.core.memory._snapshot import file_snapshot
+from hachi.core.memory._turn_changes import (
+    MemoryChanges,
+    current_changes,
+    note_forgotten_fact,
+    watch_memory,
+)
 from hachi.core.memory._vectors import VectorStore, vector_search_supported
 from hachi.core.memory._writer import MemoryNode, MemoryWriter
 
@@ -85,6 +93,8 @@ __all__ = [
     "EmbeddingError",
     "EmbeddingModelNotDownloadedError",
     "FTS5MemoryProvider",
+    "FactHistory",
+    "FactSource",
     "GardeningProposal",
     "GardeningResult",
     "GraphNode",
@@ -92,6 +102,7 @@ __all__ = [
     "InMemoryProvider",
     "IterationState",
     "LoggedDelegation",
+    "MemoryChanges",
     "MemoryCounts",
     "MemoryGardener",
     "MemoryIndex",
@@ -115,6 +126,7 @@ __all__ = [
     "build_episode_summary",
     "build_graph_recall_section",
     "compose_resume_pack",
+    "current_changes",
     "describe_backend",
     "download_minilm",
     "effective_backend",
@@ -125,9 +137,11 @@ __all__ = [
     "ingest",
     "is_own_text",
     "message_texts",
+    "note_forgotten_fact",
     "open_memory",
     "parse_file",
     "parse_memory_file",
+    "profile_file",
     "recall_for_message",
     "recall_turns",
     "render_recall",
@@ -136,4 +150,5 @@ __all__ = [
     "rrf_merge",
     "save_session_episode",
     "vector_search_supported",
+    "watch_memory",
 ]

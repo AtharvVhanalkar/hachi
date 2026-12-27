@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.agent import read_ending
+from hachi.gateway._running_turns import RunningTurns
 from hachi.gateway._session_lifecycle import SessionLifecycleState
 from hachi.gateway._session_ownership import OwnerAccess
 from hachi.gateway._startup import GatewayStartup, startup_timeout_seconds
@@ -66,6 +68,7 @@ class GatewayEvent:
     event_type: str
     payload: dict[str, Any]
     time: str
+    turn_id: str | None = None
 
 
 class GatewayProtocolError(ValueError):
@@ -149,7 +152,7 @@ class GatewayControlPlane:
         get_spend_daily: Callable[[], dict[str, Any]] | None = None,
         set_capability_enabled: Callable[[str, bool], dict[str, Any]] | None = None,
         add_memory_fact: Callable[[str, str], dict[str, Any]] | None = None,
-        delete_memory_fact: Callable[[str], dict[str, Any]] | None = None,
+        delete_memory_fact: Callable[..., dict[str, Any]] | None = None,
         # Limits, permissions, MCP, kennel, and skill handlers
         update_limits: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         add_allowed_folder: Callable[[str], dict[str, Any]] | None = None,
@@ -260,6 +263,7 @@ class GatewayControlPlane:
         self._owners: OwnerAccess = OwnerAccess()
         # Carries on the conversations of an earlier gateway process, once it is attached.
         self.saved_sessions: SavedSessions | None = None
+        self.running_turns = RunningTurns()
         self._connections: dict[str, dict[str, Any]] = {}
         self._api_sessions: dict[str, str] = {}  # session_key -> session_id (facade sessions)
         self._connections_lock = threading.Lock()
@@ -591,8 +595,8 @@ class GatewayControlPlane:
         if self._delete_session is not None:
             try:
                 deleted = bool(self._delete_session(normalized_session_id))
-            except Exception:
-                deleted = False
+            except (sqlite3.Error, OSError) as exc:
+                raise GatewayUnavailableError(f"The conversation wasn't deleted: {exc}") from exc
 
         if not was_live and not deleted:
             raise GatewayProtocolError("Unknown session_id")
@@ -620,15 +624,7 @@ class GatewayControlPlane:
                 next_sequence = batch[-1].sequence
             return {
                 "session_id": session_id,
-                "events": [
-                    {
-                        "sequence": event.sequence,
-                        "event_type": event.event_type,
-                        "payload": event.payload,
-                        "time": event.time,
-                    }
-                    for event in batch
-                ],
+                "events": [asdict(event) for event in batch],
                 "next_sequence": next_sequence,
             }
 
@@ -663,6 +659,7 @@ class GatewayControlPlane:
             role = msg.get("role")
             content = msg.get("content") or ""
             ts = msg.get("time") or msg.get("timestamp") or ""
+            turn_id = msg.get("turn_id")
             if role == "user":
                 seq += 1
                 events.append(
@@ -671,6 +668,7 @@ class GatewayControlPlane:
                         "event_type": "session.turn.started",
                         "payload": {"user_text": content},
                         "time": ts,
+                        "turn_id": turn_id,
                     }
                 )
             elif role == "assistant":
@@ -682,6 +680,7 @@ class GatewayControlPlane:
                         "event_type": "text.stream.delta",
                         "payload": {"text": ending.text},
                         "time": ts,
+                        "turn_id": turn_id,
                     }
                 )
                 seq += 1
@@ -691,6 +690,7 @@ class GatewayControlPlane:
                         "event_type": "session.chat.completed",
                         "payload": {"model": msg.get("model"), **ending_fields(ending)},
                         "time": ts,
+                        "turn_id": turn_id,
                     }
                 )
             elif role == "tool":
@@ -704,6 +704,7 @@ class GatewayControlPlane:
                             "result_preview": content,
                         },
                         "time": ts,
+                        "turn_id": turn_id,
                     }
                 )
         # Honor pagination: drop events at/below `after`, cap to `limit`.
@@ -1059,11 +1060,11 @@ class GatewayControlPlane:
             return {"id": "", "error": "memory not available"}
         return self._add_memory_fact(group, text)
 
-    def delete_memory_fact(self, fact_id: str) -> Any:
-        """Delete a fact from long-term memory (DELETE /memory/facts/{fact_id})."""
+    def delete_memory_fact(self, fact_id: str, *, erase_messages: bool = False) -> Any:
+        """Forget a fact, and erase its messages if asked (DELETE /memory/facts/{fact_id})."""
         if self._delete_memory_fact is None:
             return {"ok": False, "error": "memory not available"}
-        return self._delete_memory_fact(fact_id)
+        return self._delete_memory_fact(fact_id, erase_messages=erase_messages)
 
     # ==========================================
     # Limits, permissions, MCP, kennel, and skill handlers

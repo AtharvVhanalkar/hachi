@@ -10,12 +10,14 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from hachi.cli.gateway_runtime._conversation import carry_session
+from hachi.cli.gateway_runtime._deleted_session import forget_late_writes, forget_session
 from hachi.cli.gateway_runtime._ownership import run_with_session_store
 from hachi.core.config import get_hachi_paths
 from hachi.core.security import get_approval_registry
 from hachi.core.sessions import SessionStore
 from hachi.gateway.control_plane import ConnectRequest, GatewayEvent, GatewayProtocolError
 from hachi.gateway.orchestrator import AgentSession, boot_agent
+from hachi.gateway.shared_services import ProcessSharedServices
 from hachi.gateway.turns import TurnRequest
 from hachi.jobs import ScheduleStore
 
@@ -130,6 +132,7 @@ class _RuntimeBase:
         with self._agents_lock:
             pending = self._retiring_agents.pop(session_lock, [])
         self._shutdown_retired_agents(pending)
+        forget_late_writes((agent, session_id) for agent, session_id, _reason in pending)
 
     @staticmethod
     def _shutdown_retired_agents(
@@ -461,6 +464,7 @@ class _RuntimeBase:
                 event_type=snap.name,
                 payload=snap.payload,
                 time=snap.timestamp,
+                turn_id=snap.turn_id,
             )
             for snap in snapshots
         ]
@@ -504,10 +508,7 @@ class _RuntimeBase:
 
     def delete_session_record(self, session_id: str) -> bool:
         """Permanently delete a persisted session from the store. True if it existed."""
-        deleted = self._with_session_store(
-            lambda s: s.delete_session(session_id), create_if_missing=False
-        )
-        return bool(deleted)
+        return forget_session(session_id)
 
     def runtime_events(self, session_id: str | None, limit: int) -> list[dict[str, Any]]:
         if session_id:
@@ -598,3 +599,4 @@ class _RuntimeBase:
             self._agents.clear()
         for agent in agents:
             _shutdown_agent(agent, None, "runtime shutdown")
+        ProcessSharedServices.shutdown_all()  # The agents leave what they shared open.

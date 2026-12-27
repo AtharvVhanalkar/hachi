@@ -77,6 +77,8 @@ class GatewayEventPayload(BaseModel):
     event_type: str
     payload: dict[str, Any]
     time: str
+    # The turn that ran when it happened. None between turns, and in what older versions saved.
+    turn_id: str | None = None
 
 
 class SessionEventsResponse(BaseModel):
