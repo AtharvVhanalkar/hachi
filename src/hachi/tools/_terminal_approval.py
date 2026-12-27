@@ -23,8 +23,8 @@ class TerminalGate(WorkspaceGate, Protocol):
         """The user's switches for what needs approval in every tier."""
         ...
 
-    def check_command(self, command: str) -> PermissionResult:
-        """Check whether *command* may run."""
+    def check_command(self, command: str, cwd: str | None = None) -> PermissionResult:
+        """Check whether *command* may run in *cwd*."""
         ...
 
 
@@ -61,7 +61,7 @@ def _switch_result(gate: TerminalGate, command: str, cwd: str) -> PermissionResu
 
 def _denial_by_rules(gate: TerminalGate, command: str, cwd: str) -> str | None:
     """Return why the rules refuse *command*, without asking anyone."""
-    denied = _denial(gate.check_command(command)) or check_terminal_paths(gate, command, cwd)
+    denied = _denial(gate.check_command(command, cwd)) or check_terminal_paths(gate, command, cwd)
     return denied or _denial(check_workspace(gate, command, cwd))
 
 
@@ -127,7 +127,10 @@ def review_terminal_command(gate: TerminalGate, command: str, cwd: str) -> Termi
         return TerminalVerdict(denied)
     # Check again: during the wait, a path may have become a link to a blocked folder, or the
     # repository or a script may have gained a problem that the person didn't see.
-    denied = check_terminal_paths(_PathReview(gate), command, cwd)
+    second = _PathReview(gate)
+    denied = check_terminal_paths(second, command, cwd)
+    if denied is None and not set(second.concerns) <= set(review.concerns):
+        denied = "Permission Denied: a path changed while the request was waiting."
     current = check_workspace(_PathReview(gate), command, cwd, for_approval=True)
     if denied is None and (current.final or current.reason != workspace.reason):
         denied = _denial(current)

@@ -15,22 +15,27 @@ Security Invariants:
     5. The gate is immutable after construction; no runtime modification.
 """
 
-import os
-import shlex
 import sys
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Literal
 
 from hachi.core.config import get_hachi_paths
 from hachi.core.security._ask_before import AskBefore
 from hachi.core.security._blocked_folders import blocked_folder_exposure, is_inside, unwrapped
-from hachi.core.security._command_policy import refuse_command, refuse_repository_write
+from hachi.core.security._command_policy import (
+    command_words,
+    path_candidates,
+    refuse_command,
+    refuse_repository_write,
+)
 from hachi.core.security._read_only_tier import is_read_only, refuse_changes, refuse_operation
 from hachi.core.security._shown_path import shown_path
 from hachi.core.security._tier_rules import limit_rules, read_rules, tier_of
+from hachi.core.security._transfer_commands import SAME_COMMAND, other_name, transfer_exposure
 
 # ==========================================
 # Data Models (Immutable)
@@ -321,7 +326,6 @@ def _is_unc(raw: str) -> bool:
 
 def _resolve_path(raw: str) -> Path:
     """Resolve a raw path string to an absolute canonical path."""
-    raw = raw.strip()
     if raw.startswith("~"):
         return Path(raw).expanduser().resolve()
     return Path(raw).resolve()
@@ -459,7 +463,7 @@ class PermissionGate:
     ) -> PermissionResult | None:
         """Scan command argument tokens for filesystem paths that fall inside a blocked_path.
 
-        Tokens that start with ``-`` or ``--`` (flags) are skipped.  For each
+        Flags are skipped, unless they hold a path, as in ``--file=a/b``.  For each
         remaining token that can be resolved as a Path, the canonical form is
         checked against every entry in ``self._fs.blocked_paths``.
 
@@ -476,20 +480,7 @@ class PermissionGate:
             A denied ``PermissionResult`` if any argument resolves inside a
             blocked path, otherwise ``None`` (caller continues as normal).
         """
-        for token in arg_tokens:
-            token = token.strip("\"'")
-            if not token:
-                continue
-            if token.startswith("-"):
-                # `--flag=value` carries its path in the right-hand side.
-                # Skipping every token that starts with "-" would leave
-                # `code --file=~/.ssh/id_rsa` uninspected. Skip bare flags, but
-                # look at the value half when there is one.
-                if "=" not in token:
-                    continue
-                token = token.split("=", 1)[1].strip("\"'")
-                if not token:
-                    continue
+        for token in chain.from_iterable(path_candidates(word) for word in arg_tokens):
             # Tokens with a separator, ``~`` or ``.`` are paths outright.
             # A bare token is also checked when it exists relative to cwd;
             # skipping it would permit `cat id_rsa` whenever cwd is inside a
@@ -563,7 +554,7 @@ class PermissionGate:
             return PermissionResult(
                 False,
                 f"'{resolved}' is not in your allowed directories. "
-                f"Add it to allowed_paths in {permissions_hint()}.",
+                "To allow its folder: hachi permissions --allow <folder>",
                 final=operation == "write" and not self._fs.allow_write,
             )
 
@@ -632,11 +623,12 @@ class PermissionGate:
                 )
         return None
 
-    def check_command(self, command: str) -> PermissionResult:
+    def check_command(self, command: str, cwd: str | None = None) -> PermissionResult:
         """Check if a terminal command is allowed to execute.
 
         Args:
             command: The raw shell command string.
+            cwd: The folder it runs in, which a copy or a move is checked against.
 
         Evaluation order:
             1. Is terminal enabled? → DENY if not.
@@ -659,6 +651,7 @@ class PermissionGate:
         change = refuse_changes(self._tier, command)
         blocked = PermissionResult.refused(change) if change else None
         blocked = blocked or self.blocked_pattern_denial(command)
+        blocked = blocked or self.blocked_pattern_denial(other_name(command))
         if blocked is not None:
             return blocked
 
@@ -666,17 +659,13 @@ class PermissionGate:
         if self._term.allow_all:
             return PermissionResult(True, "Command allowed (unrestricted mode).")
 
-        # Tokenize exactly the way the executor will. `os_tools` runs the
-        # command through shlex.split; plain .split() here would let a quoted
+        # The executor uses the same words. Plain .split() here would let a quoted
         # argument fragment into harmless pieces: with a blocked path containing a
         # space, `code "/…/blocked dir/id_rsa"` would produce the tokens `code`,
         # `"/…/blocked`, `dir/id_rsa"`, none of which resolve inside the blocked
         # directory, and the command would be allowed. Fall back on unbalanced
         # quotes so we still return a verdict instead of raising.
-        try:
-            tokens = shlex.split(command, posix=(os.name != "nt"))
-        except ValueError:
-            tokens = command.strip().split()
+        tokens = command_words(command) or command.strip().split()
         executable = tokens[0] if tokens else ""
         executable_name = Path(executable.strip("\"'")).name.lower()
         executable_stem = Path(executable_name).stem.lower()
@@ -718,7 +707,7 @@ class PermissionGate:
         # Allowed commands (executable name match)
         for ac in self._term.allowed_commands:
             expected = ac.lower().strip()
-            if executable_name == expected or executable_stem == expected:
+            if expected in {executable_name, executable_stem, SAME_COMMAND.get(executable_stem)}:
                 # Privileged sub-command guard (runs after allowlist match)
                 arg_tokens = [t.lower() for t in tokens[1:]]
                 if executable_stem == "git" and ("-c" in arg_tokens or "config" in arg_tokens):
@@ -757,13 +746,14 @@ class PermissionGate:
                 # _EXFIL_STEMS is retained because it still carries meaning: for
                 # path-taking commands, bare arguments are presumed to be
                 # filenames even before they exist on disk.
-                blocked_result = self._check_path_args(
-                    tokens[1:], assume_paths=executable_stem in _EXFIL_STEMS
-                )
+                takes_paths = executable_stem in _EXFIL_STEMS | SAME_COMMAND.keys()
+                blocked_result = self._check_path_args(tokens[1:], assume_paths=takes_paths)
                 if blocked_result is not None:
                     return blocked_result
 
-                return self._allow_unless(refuse_command(command), f"Command '{ac}' is allowed.")
+                place = (_resolve_path(cwd or "."), self._fs.blocked_paths)
+                refusal = refuse_command(command) or transfer_exposure(command, *place)
+                return self._allow_unless(refusal, f"Command '{ac}' is allowed.")
 
         return PermissionResult(
             False,
@@ -833,6 +823,17 @@ class PermissionGate:
             return [_HOME / "Desktop", _HOME / "Downloads", _HOME / "Documents"]
         return list(self._fs.allowed_paths)
 
+    def command_folder(self) -> Path:
+        """Return the folder that a command runs in when its call names none.
+
+        That is Hachi's own folder if commands may run there, or else the first allowed folder
+        that exists. People start Hachi in their home folder, which usually isn't allowed (BB-481).
+        """
+        here = Path.cwd()
+        may_stay = self._tier == "unrestricted" or self.check_path(str(here), "list").allowed
+        folders = () if may_stay else self._fs.allowed_paths
+        return next((path for path in folders if path.is_dir()), here)
+
     def get_system_prompt_injection(self) -> str:
         """Returns a system prompt block informing the LLM of its boundaries.
 
@@ -845,11 +846,12 @@ class PermissionGate:
         if self._fs.allow_all:
             lines.append("Filesystem: FULL ACCESS (some paths still blocked for safety)")
         else:
-            path_names = [p.name for p in self._fs.allowed_paths]
-            lines.append(f"Accessible Folders: {', '.join(path_names)}")
+            folders = [str(path) for path in self._fs.allowed_paths]
+            lines.append(f"Accessible Folders: {', '.join(folders)}")
 
         if self._term.enabled:
             lines.append("Terminal: ENABLED (some commands may be restricted)")
+            lines.append(f"Commands run in {self.command_folder()} unless you set cwd")
         else:
             lines.append("Terminal: DISABLED — do NOT use run_terminal_command")
 
@@ -950,6 +952,9 @@ class InteractivePermissionGate:
     def get_allowed_paths(self) -> list[Path]:
         return self._base.get_allowed_paths()
 
+    def command_folder(self) -> Path:
+        return self._base.command_folder()
+
     def get_system_prompt_injection(self) -> str:
         return self._base.get_system_prompt_injection()
 
@@ -1027,7 +1032,7 @@ class InteractivePermissionGate:
             cwd: The folder the command runs in, which the request then names.
             concerns: Why the command's paths need approval, one reason for each.
         """
-        verdict = self._base.check_command(command)
+        verdict = self._base.check_command(command, cwd)
         if verdict.final or (verdict.allowed and not concerns):
             return verdict
         hidden = self._base.blocked_pattern_denial(unwrapped(command))

@@ -19,7 +19,13 @@ if TYPE_CHECKING:
         SecretStoreTimeoutError,
         set_secret_with_timeout,
     )
-    from hachi.core.security._command_policy import refuse_command, refuse_launch, split_command
+    from hachi.core.security._command_policy import (
+        command_words,
+        path_candidates,
+        refuse_command,
+        refuse_launch,
+        split_command,
+    )
     from hachi.core.security._credential_vault import CredentialVault
     from hachi.core.security._dotenv_store import remove_dotenv_value, write_dotenv_value
     from hachi.core.security._memory_guard import scan
@@ -108,6 +114,8 @@ _EXPORTS = {
     "SECRET_STORE_TIMEOUT_S": "_bounded_store",
     "SecretStoreTimeoutError": "_bounded_store",
     "set_secret_with_timeout": "_bounded_store",
+    "command_words": "_command_policy",
+    "path_candidates": "_command_policy",
     "refuse_command": "_command_policy",
     "refuse_launch": "_command_policy",
     "split_command": "_command_policy",
@@ -208,6 +216,7 @@ __all__ = [
     "build_action_approver",
     "build_session_permissions",
     "check_tool_ask_before",
+    "command_words",
     "confirm_spend_over_threshold",
     "container_backend_available",
     "create_default_secret_store",
@@ -220,6 +229,7 @@ __all__ = [
     "is_read_only",
     "load_allowlist",
     "outbound_redaction_disabled",
+    "path_candidates",
     "permissions_hint",
     "person_attached",
     "pin_url_candidates",

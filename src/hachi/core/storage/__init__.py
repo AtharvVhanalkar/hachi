@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         extract_text,
         is_document,
         is_picture,
+        read_lines,
         resolve_media_type,
     )
     from hachi.core.storage._files import (
@@ -94,6 +95,7 @@ _EXPORTS = {
     "extract_text": "_file_text",
     "is_document": "_file_text",
     "is_picture": "_file_text",
+    "read_lines": "_file_text",
     "resolve_media_type": "_file_text",
     "ContentExtractor": "_files",
     "FileMeta": "_files",
@@ -154,6 +156,7 @@ __all__ = [
     "is_picture",
     "match_any_word",
     "quarantine_corrupt_file",
+    "read_lines",
     "read_words",
     "resolve_media_type",
     "resolve_scanner",

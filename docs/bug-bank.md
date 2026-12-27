@@ -5422,6 +5422,198 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Keep sample data out of every path that a real session can take.
   Test a view against a gateway with an empty home and against one that fails.
 - Locked by: `tests/unit/tui/cockpit/test_real_values.py`, `tests/unit/cli/test_cockpit_demo.py`, and `tests/integration/test_tui_turns.py`.
+
+### BB-476: A local model on Ollama got half of each request
+
+- Symptom: With Ollama's usual settings, Hachi asked a local model the same thing again and again, and gave no answer in 280 seconds.
+- Root cause: Ollama gives a model 4,096 tokens when the computer has less than 24 GiB of video memory.
+  Hachi's instructions and tools take more, so Ollama cut 5,298 tokens to 2,050, and wrote that only to its own log.
+  The OpenAI-compatible interface can't set that length.
+- Fix: `OllamaClient` reads the length that Ollama gives the model.
+  A request that is longer isn't sent, and the message says how to change the length.
+  The history takes at most half of it.
+- Avoid: When you test a provider, use its default settings, and look at what the model received.
+- Locked by: `tests/unit/core/llm/test_ollama_context.py`.
+
+### BB-477: The gate never finished when a script ran it in the background
+
+- Symptom: `scripts/preflight.py`, started with `&` in a script, stayed at "pytest (full suite)" without using the processor.
+- Root cause: A shell script lets a command that it starts with `&` ignore Ctrl+C, and Python keeps that setting.
+  `test_ctrl_c_stops_the_wait_at_once` sends itself a Ctrl+C and waits until it arrives.
+- Fix: The test sets Python's own Ctrl+C handler first, and puts the old one back.
+- Avoid: A test that sends a signal sets the handler that it needs.
+- Locked by: `test_ctrl_c_stops_the_wait_at_once`, run with Ctrl+C ignored.
+
+### BB-478: Hachi's default models no longer existed
+
+- Symptom: Setup chose models for Gemini, Groq, DeepSeek, and Together that these providers list as shut down.
+  Those for OpenAI and OpenRouter end on 14 January 2027.
+  Newer OpenAI models refused Hachi's requests, and DeepSeek's refused the second request of a task with tools.
+  A cost cap couldn't work with five of the defaults, because Hachi didn't know their prices.
+- Root cause: The names were written in many places and never compared with the providers' lists.
+  Setup checked the key, but not the model.
+  OpenAI's newer models want `max_completion_tokens`, and take tools only with `reasoning_effort` set to `none`.
+  DeepSeek thinks by default, and then wants its thoughts back with each request.
+- Fix: New defaults with known prices, and one `DEFAULT_MODEL` for Anthropic.
+  `_provider_rules.py` holds what a single provider wants.
+  The guided setup asks for another model when the provider doesn't list the chosen one.
+  Setup with `--yes` doesn't check this.
+  A chat that fails because of its model says how to choose another.
+  A home that an earlier version set up without a choice still counts as not set up.
+- Still open: Tested against the documented rules, not against the real services of OpenAI, Gemini, Groq, DeepSeek, Together, and OpenRouter.
+- Avoid: Read the providers' deprecation pages before each release.
+  Name a default model in one place.
+- Locked by: `tests/unit/core/llm/test_current_models.py`, `test_setup_asks_for_a_model_that_the_provider_has`, and `test_a_model_that_cannot_answer_tells_how_to_choose_another`.
+
+### BB-479: A refused folder sent people to a file to edit by hand
+
+- Symptom: Asked for a file outside the allowed folders, Hachi told the user to change `allowed_paths` in `device-permissions.og`.
+- Root cause: The refusal that the model reads named only the file.
+- Fix: The refusal names `hachi permissions --allow <folder>`.
+- Avoid: When a refusal can be lifted with a command, name the command.
+- Locked by: `test_a_folder_that_is_not_allowed_comes_with_the_command_to_allow_it`.
+
+### BB-480: Hachi couldn't find a folder that the user had allowed
+
+- Symptom: After `hachi permissions --allow ~/work/acme-reports`, the question about a file "in my acme-reports folder" got no answer in 10 of 10 tries with Claude Haiku 5.5.
+  With the full path of a file in an allowed folder, the model refused 2 of 20 times without opening it.
+- Root cause: The system prompt listed only the names of the allowed folders, such as `acme-reports`.
+- Fix: The prompt lists their complete paths.
+  The same 30 questions then got the right answer 30 times, and a file outside the folders stayed closed 10 of 10 times.
+- Avoid: Don't shorten the paths with `~` there.
+  With a home folder in an unusual place, the model then refused 9 of 10 files in `Documents`.
+- Locked by: `test_the_model_learns_where_the_allowed_folders_are`.
+
+### BB-485: Sub-agents asked for a Claude model that the provider doesn't have
+
+- Symptom: With another vendor's model over Anthropic's protocol, such as a model that starts with `glm-`, the chat worked and every sub-agent asked that vendor for `claude-haiku-5-5`.
+  A setup whose `allowed_models` leaves out the small Claude model used it anyway.
+- Root cause: Every provider of the kind `anthropic` got the default sub-agent model, whatever the settings said.
+- Fix: Sub-agents choose their model with `small_model`, the rule that titles and summaries already follow.
+- Avoid: Use one function to choose a model that the user didn't name.
+- Locked by: `tests/integration/test_sub_agent_model.py`.
+
+### BB-486: An allowed folder with a space in its name opened another folder to the file server
+
+- Symptom: With `/x/Tax Files` allowed, the filesystem MCP server was started for `/x/Tax` and `Files`.
+  It couldn't open the allowed folder, and it could open `/x/Tax` if that folder existed.
+- Root cause: The paths were joined with spaces into one text and split again later.
+- Fix: The arguments stay a list.
+- Avoid: Don't join arguments into a command line that is split again.
+- Locked by: `test_an_allowed_folder_with_a_space_reaches_the_filesystem_server_whole`.
+
+### BB-487: Hachi promised a reminder that nothing was left to send
+
+- Symptom: After `hachi run "Remind me every minute"`, the answer was "You'll get a reminder in chat every minute".
+  Schedules run only while Hachi is open, and their results appear in conversations of their own.
+- Root cause: `create_schedule` answered only with the id and the time of the next run, so the model couldn't know.
+- Fix: The answer names both facts and `hachi daemon install`.
+- Avoid: When a tool's effect depends on something that the model can't see, say so in the tool's answer.
+- Locked by: `tests/unit/tools/test_schedule_answers.py`.
+### BB-481: Started in the home folder, Hachi couldn't use the terminal at all
+
+- Symptom: "What's in my Downloads folder?" failed in 3 of 3 tries with `hachi run`, although Downloads was allowed.
+  In the web app, Hachi asked for approval before every `ls`, and up to 7 times to rename three photos.
+- Root cause: A command that names no folder runs in the folder that Hachi was started in.
+  That is usually the home folder, which isn't allowed itself, so the check of the working folder refused every command.
+- Fix: Such a command runs in the first allowed folder, and the system prompt names it.
+  Hachi's own folder is still used when commands may run there.
+  All other checks are the same as for a call that names the folder.
+- Avoid: Test with requests in plain words, from the folder where people start Hachi, and without full paths.
+- Locked by: `tests/unit/tools/test_command_folder.py`.
+
+### BB-482: A move of several files moved only the last one and reported success
+
+- Symptom: `mv a b folder` left `a` where it was, and the answer said that the move worked.
+  A copy or a move replaced an existing file without a word.
+  A copied folder held the text of a file outside the allowed folders if a link in it pointed there.
+  `cp` and `mv` were refused although `copy` and `move`, which do the same, were allowed.
+  `cat ~/file` and `find ~/folder` found nothing.
+- Root cause: Hachi carries out these commands itself, and used only the last two words.
+- Fix: `_copy_or_move.py` handles every file that the command names, refuses to replace a file unless the command has `-f`, and keeps links as links.
+  Allowing `copy` also allows `cp`, and `move` also allows `mv`.
+  `~` is expanded for every command.
+- Avoid: When Hachi replaces a program, test it with everything that the program accepts, or refuse the rest.
+- Locked by: `tests/unit/tools/test_copying_and_moving.py`.
+
+### BB-483: Hachi asked about a command that it never runs
+
+- Symptom: A person approved `mv a b && mv c d`, and Hachi then refused it, because `run_terminal_command` takes no shell operators.
+- Root cause: The permission check, which asks, ran before the check for operators.
+- Fix: The check for operators comes first.
+- Avoid: Ask a person last, after every check that can refuse without them.
+- Locked by: `test_a_command_that_never_runs_is_not_asked_about`.
+
+### BB-484: `move` and `copy` could create a blocked folder
+
+- Symptom: With the home folder allowed, `move pack/.ssh ~` created `~/.ssh` with the contents of a folder that the user never saw.
+- Root cause: The check for blocked folders that don't exist yet ran only for commands that aren't on the list of allowed ones.
+- Fix: It also runs for `cp`, `copy`, `mv`, and `move`, with the folder that the command runs in.
+- Avoid: A command on the list still needs every check that no approval can lift.
+- Locked by: `test_a_blocked_folder_that_does_not_exist_yet_cannot_be_created`.
+
+### BB-488: A path could pass the permission check unseen
+
+- Symptom: Some spellings of a path reached files outside the allowed folders, and in blocked ones, without a question.
+  `ls -la` failed, because Hachi looked for a folder named `-la`.
+- Root cause: The permission check, the check for blocked folders, and the code that runs a command each split it in their own way.
+  They disagreed about quotes, spaces at the end of a name, `~`, and which words are options.
+- Fix: `command_words` splits a command for every check and for the code that runs it.
+  `read_native_call` sorts the words of the commands that Hachi carries out itself, and refuses an option that Hachi can't follow.
+- Avoid: Don't split or clean up a command a second time.
+  A check must see the same words as the program.
+- Locked by: `tests/unit/tools/test_one_reading_of_commands.py`.
+
+### BB-489: `mv` and `cp` could lose files or write to the wrong place
+
+- Symptom: On a Mac, `mv photos Photos` deleted the folder with everything in it.
+  `mv a/x.txt b/x.txt t` kept one of the two files, and `mv link file` destroyed the file that the link pointed to.
+  A folder copied onto an existing one wrote through the links in it, and replaced files that nobody named.
+  A folder copied into itself was nested until its path was too long.
+- Root cause: Hachi merged folders, and compared names instead of the files on the disk.
+- Fix: `plan_transfers` works out every new entry first, and refuses a command that would lose a file.
+  The permission check looks at the same plan.
+  A folder goes into an existing folder, as with the real `cp`, and nothing is merged.
+- Avoid: Plan a change to several files completely, check the plan, and then carry out that plan.
+  Compare files by their identity on the disk, because a Mac treats `photos` and `Photos` as one name.
+- Locked by: `tests/unit/tools/test_one_reading_of_commands.py`.
+
+### BB-490: `rm link` deleted the file that the link pointed to
+
+- Symptom: `rm link.txt` deleted the file behind the link and left the link.
+  `rm -r link` did the same with a whole folder.
+- Root cause: Hachi followed the link before it deleted.
+- Fix: `remove_entries` removes the link itself.
+- Avoid: Follow links to check a path, and never to choose what to delete or replace.
+- Locked by: `test_removing_a_link_leaves_what_it_points_to`.
+
+### BB-491: A path could change while a person decided about it
+
+- Symptom: A person approved a copy of `note.txt`.
+  When a link to another file took its place before they answered, that file was copied.
+- Root cause: The second check, after the approval, ignored new concerns unless they were final.
+- Fix: A concern that the first check didn't have refuses the command.
+- Avoid: An approval covers what the person saw, and nothing that came later.
+- Locked by: `test_a_path_that_changes_while_a_person_decides_is_refused`.
+
+### BB-492: Blocking `copy` left `cp` open
+
+- Symptom: With `blocked_commands=copy`, `cp` still worked, although both do the same.
+- Root cause: Only the list of allowed commands knew that they are one command with two names.
+- Fix: A rule for one name holds for the other, in both lists and in both directions.
+- Avoid: Resolve the names of a command before any list is read.
+- Locked by: `test_blocking_a_command_blocks_its_other_name`.
+
+### BB-493: `rm` ignored `allow_delete=false`, and links hid the folder that changed
+
+- Symptom: With `rm` on the list of allowed commands, `allow_delete=false` had no effect on it.
+  A request to approve `rm link` or `touch link` didn't mention that a folder outside the allowed ones would change.
+  With `allow_delete=true`, `mv` took a link out of such a folder without a question.
+- Root cause: `rm` and `touch` were checked as commands that read, and only the place that a link points to was checked.
+- Fix: Each command that Hachi carries out itself is checked for what it does.
+  For a link that is removed or moved, the folder that holds the link is checked as well.
+- Avoid: When Hachi carries out a new command itself, add it to the path check with the operation that it performs.
+- Locked by: `test_a_link_does_not_hide_the_folder_that_changes` and `test_removing_follows_the_setting_for_deleting`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

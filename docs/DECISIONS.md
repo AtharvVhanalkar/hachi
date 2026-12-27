@@ -2824,7 +2824,8 @@ Decided.
 This replaces the numbers of "Token-based window management".
 The history may take half of the model's context window, and at most 60,000 tokens.
 The model registry knows the window.
-A model that it doesn't know, such as a local one, keeps 24,000 tokens.
+For Ollama, Hachi asks the server how much it gives the model (BB-476).
+Other models that the registry doesn't know keep 24,000 tokens.
 `HACHI_MAX_ACTIVE_TOKENS` still sets another budget.
 The thresholds that remove old tool results grow with the budget: to 30,000 and 40,000 tokens.
 In the middle of a task, the model first gets the chance to take notes from these results (BB-470).
@@ -2836,6 +2837,25 @@ With 60,000 tokens the history holds about 30 full tool results, and the whole p
 A larger history costs more for each step, but the provider reads most of it from its cache at a tenth of the price or half of it.
 A chat without tools seldom gets that long.
 The other limits still end a turn that goes wrong: the caps for cost and tokens, 10 minutes, 100 tool calls, and 3 identical calls in a row.
+
+## Default models, without reasoning on OpenAI and DeepSeek (2026-12-23)
+
+Found.
+Most of Hachi's default models were shut down or had a date for it (BB-478).
+OpenAI's newer models take tools in chat completions only when their reasoning is off.
+DeepSeek's models think by default, and a task with tools then has to send the thoughts back.
+
+Decided.
+Each provider's default is its low-cost model that supports tools, has a published price, and has no date for its end: Claude Haiku 5.5, GPT-6 Luna, Gemini 3.5 Flash-Lite, `openai/gpt-oss-120b` on Groq, Muse Glimmer 30B on Together, and DeepSeek Flash.
+Settings that name a model keep it for the chat.
+Titles, summaries, facts, and sub-agents use Claude Haiku 5.5 for people who chat with a Claude model, unless their `allowed_models` leaves it out.
+On api.openai.com and api.deepseek.com, Hachi turns reasoning off.
+Other addresses of OpenAI-compatible servers get only the fields that all of them know.
+
+Why.
+ADR-0006 keeps other providers on the chat completions interface.
+OpenAI's other interface, Responses, would allow tools together with reasoning, and needs its own client.
+DeepSeek without thinking works as `deepseek-chat` did.
 ## Let a send rewind the conversation to just before an earlier turn (2026-12-23)
 
 Found.

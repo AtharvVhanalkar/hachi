@@ -26,7 +26,6 @@ from types import SimpleNamespace
 from typing import Any
 
 from hachi.core.agent import (
-    DEFAULT_SUB_AGENT_MODEL,
     ExecutionLoop,
     ToolRegistry,
     TurnContext,
@@ -35,6 +34,8 @@ from hachi.core.agent import (
     read_ending,
 )
 from hachi.core.config import (
+    DEFAULT_MODEL,
+    ProviderSettings,
     ResolvedConfig,
     get_hachi_paths,
     permissions_in_force,
@@ -85,6 +86,7 @@ from hachi.core.llm import (
     record_session_spend,
     repair_text,
     session_background_client,
+    small_model,
     today_utc_str,
 )
 from hachi.core.mcp import MCPManager, MCPServerConfig
@@ -241,6 +243,7 @@ _CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         # filesystem / shell
         "read_file",
+        "find_files",
         "write_file",
         "run_terminal_command",
         "rollback_changes",
@@ -1814,8 +1817,8 @@ def _configure_mcp_servers(
             # Override the hardcoded args with resolved paths from device-permissions.og
             allowed = gate.get_allowed_paths()
             if allowed:
-                path_args = " ".join(str(p) for p in allowed)
-                node.config["args"] = f"-y @modelcontextprotocol/server-filesystem {path_args}"
+                server = ("-y", "@modelcontextprotocol/server-filesystem")
+                node.config["args"] = [*server, *(str(p) for p in allowed)]
         else:
             # A non-filesystem MCP server runs an arbitrary command at boot.
             # Community-pack-sourced and agent-authored servers must be tier-gated /
@@ -2481,9 +2484,7 @@ def boot_agent(
     _ask_before_policy = AskBeforePolicy.from_config(_perms_cfg.get("ask_before"))
 
     provider_config = config.get("provider", {})
-    model_name = provider_config.get("model") or config.get("agent", {}).get(
-        "model", "claude-haiku-4-5"
-    )
+    model_name = provider_config.get("model") or config.get("agent", {}).get("model", DEFAULT_MODEL)
     max_tokens = config.get("agent", {}).get("max_tokens", 8192)
 
     # ------------------------------------------------------------------
@@ -2667,11 +2668,10 @@ def boot_agent(
 
     # Sub-agents reuse the SAME resolved provider credentials as the main agent so
     # delegation never fails with "ANTHROPIC_API_KEY must be provided". For Anthropic
-    # we drop to a cheaper model to keep delegation cost-aware; other providers keep
-    # the user's configured model.
-    sub_agent_provider = dict(provider_config)
-    if str(provider_config.get("kind", "anthropic")).lower() == "anthropic":
-        sub_agent_provider["model"] = DEFAULT_SUB_AGENT_MODEL
+    # we drop to a cheaper model to keep delegation cost-aware, if the settings permit it;
+    # other providers keep the user's configured model.
+    sub_agent_model = small_model(ProviderSettings.model_validate(provider_config))
+    sub_agent_provider = {**provider_config, "model": sub_agent_model}
     sub_agent_client = _make_boot_client(sub_agent_provider, secret_store, 4096)
 
     # 6b. Build routing infrastructure (behind [routing] flag; absent = back-compat).
@@ -2766,7 +2766,8 @@ def boot_agent(
     # model for them (BB-1420).
     settings = ResolvedConfig.model_validate(config)
     summary_client = session_background_client(settings, Capability.COMPACTION, client)
-    window = _registry_for_cost and _registry_for_cost.context_window_of(model_name)
+    known = _registry_for_cost and _registry_for_cost.context_window_of(model_name)
+    window = known or client.context_window
     memory = MemoryManager(job_queue=job_queue, llm_client=summary_client, context_window=window)
     memory.provider_id = identify_provider(settings.provider)
 
