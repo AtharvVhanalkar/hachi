@@ -3838,13 +3838,6 @@ for (const logo of logos) {
 - Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
 - Locked by: `tests/unit/cli/test_repl_resume.py`.
 
-### BB-372: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
-
-- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Root cause: `src/hachi/jobs/queue/_sqlite.py` and `src/hachi/cli/commands/jobs.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
-- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py` and `src/hachi/cli/commands/jobs.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
-- Locked by: `tests/test_channels_reliability_and_sqlite_backup.py`.
 ### BB-1401: Starting Hachi replaced a hand-written provider with a detected or default one
 
 - Symptom: until the setup wizard had run, `hachi serve`, `hachi gateway`, and the terminal UI rewrote a valid `settings.toml`.
@@ -4273,6 +4266,14 @@ for (const logo of logos) {
 - Avoid: Show a security setting from the object that enforces it, not from the setting.
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
+
+### BB-1434: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
+
+- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Root cause: `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
+- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
+- Locked by: `tests/test_channels_reliability_and_sqlite_backup.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

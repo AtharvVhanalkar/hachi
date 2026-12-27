@@ -13,7 +13,8 @@ from typer.testing import CliRunner
 from hachi.cli.main import app
 from hachi.core.config import HachiPaths, get_hachi_paths
 from hachi.jobs.queue import Job, SQLiteJobQueue
-from hachi.jobs.queue._sqlite import _default_db_path, migrate_legacy_jobs_db
+from hachi.jobs.queue._migration import migrate_legacy_jobs_db
+from hachi.jobs.queue._sqlite import _default_db_path
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -196,3 +197,22 @@ def test_backup_and_restore_include_runs_jobs_files_blobs_schedules_skills_and_b
     assert json.loads(paths.schedules_file.read_text(encoding="utf-8")) == [{"id": "sched-1"}]
     assert "custom" in (paths.skills_dir / "custom.og").read_text(encoding="utf-8")
     assert "brain" in paths.brain_file.read_text(encoding="utf-8")
+
+
+def test_find_damaged_uses_unified_hachi_paths_jobs_db(tmp_path: Path) -> None:
+    """damaged_databases.find_damaged must inspect HachiPaths.jobs_db."""
+    from hachi.cli.damaged_databases import find_damaged
+
+    paths = HachiPaths(
+        config_dir=tmp_path / "config",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        state_dir=tmp_path / "state",
+    )
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    paths.jobs_db.write_bytes(b"corrupt sqlite header")
+
+    with patch("hachi.cli.damaged_databases.get_hachi_paths", return_value=paths):
+        damaged = find_damaged(thorough=True)
+
+    assert [db.path for db in damaged] == [paths.jobs_db]
