@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Any
 
 from hachi.core.agent._tool_time import ToolTime, tool_time
 from hachi.core.llm import current_stops, record_late_spend, stop_requested, stoppable_by
-from hachi.core.security import commands_end_when, tool_approvals
+from hachi.core.security import (
+    AskBeforePolicy,
+    check_tool_ask_before,
+    commands_end_when,
+    confirm_spend_over_threshold,
+    tool_approvals,
+)
 
 if TYPE_CHECKING:
     import threading
@@ -20,7 +26,7 @@ if TYPE_CHECKING:
     from hachi.core.agent._turn_context import TurnContext
     from hachi.core.llm import CostTracker, ToolCall
     from hachi.core.memory import MemoryChanges
-    from hachi.core.security import TurnApprovals
+    from hachi.core.security import ActionApprover, TurnApprovals
 
     class _LoopGuardConfig(Protocol):
         max_tool_calls_per_turn: int
@@ -51,6 +57,51 @@ _USE_THE_FILES = frozenset(
 )
 
 ToolOutcome = tuple[Any, bool, Any]
+
+
+class AskBeforeGuard:
+    """Enforce ``[permissions.ask_before]`` confirmations for tools and per-turn spend."""
+
+    def __init__(
+        self,
+        policy: AskBeforePolicy | None,
+        approver: ActionApprover | None,
+    ) -> None:
+        self._policy = policy
+        self._approver = approver
+        self._turn_spend_approved: bool = False
+
+    def reset_turn(self) -> None:
+        """Reset per-turn confirmation state at the start of each ``run()``."""
+        if self._policy is not None:
+            self._turn_spend_approved = False
+
+    @property
+    def turn_spend_approved(self) -> bool:
+        """Whether the person already cleared this turn to go over its cost cap."""
+        return self._turn_spend_approved
+
+    def check_tool(self, tool_call: ToolCall) -> str | None:
+        """Return a denial message if *tool_call* is blocked by ``ask_before``, else ``None``."""
+        return check_tool_ask_before(self._policy, self._approver, tool_call.name, tool_call.input)
+
+    def confirm_turn_budget(self, turn_budget_reason: str) -> str | None:
+        """Return a stop reason if the loop must stop, or ``None`` if cleared to continue."""
+        is_cost_limit = (
+            "per-turn cost limit" in turn_budget_reason or "turn cost cap" in turn_budget_reason
+        )
+        if is_cost_limit and self._turn_spend_approved:
+            return None
+        approved, reason = confirm_spend_over_threshold(
+            self._policy,
+            self._approver,
+            turn_budget_reason=turn_budget_reason,
+            is_cost_limit=is_cost_limit,
+        )
+        if approved:
+            self._turn_spend_approved = True
+            return None
+        return reason
 
 
 def _resolved_error_future(message: str) -> concurrent.futures.Future[ToolOutcome]:

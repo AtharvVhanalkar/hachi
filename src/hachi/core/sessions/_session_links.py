@@ -2,7 +2,7 @@
 
 A gateway session has an id of its own, which its clients use. ``sessions.db`` keeps that
 id next to the conversation, so a gateway that restarts can carry on where a client left
-off (BB-353).
+off (BB-1439).
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from hachi.core.storage import LiveMarks
 
 if TYPE_CHECKING:
     import threading
+    from collections.abc import Callable
 
 _COLUMNS = {
     "gateway_session_id": "TEXT",
@@ -209,17 +210,24 @@ class SessionLinks:
         run, total_tokens, total_cost_usd, title, surface = row
         return ReopenedSession(run, total_tokens, total_cost_usd, bool(title), surface)
 
-    def hold(self, saved_id: str, run: int) -> None:
-        """Show other processes that this store's agent has a conversation open.
+    def hold(self, saved_id: str, run: int) -> Callable[[], None]:
+        """Show other processes that an agent of this store has a conversation open.
 
-        That lasts until :meth:`release`, or until the process ends.
+        That lasts until the agent calls the result, until :meth:`release`, or until the
+        process ends.
 
         Args:
             saved_id: The conversation.
             run: The agent's run, or 0 for an agent without a gateway session. The agent
                 with the newest one is who has the conversation open.
+
+        Returns:
+            A function that ends only this hold. Another call of it does nothing.
         """
-        self._held.enter_context(self._open.hold(saved_id, run))
+        held = ExitStack()
+        held.enter_context(self._open.hold(saved_id, run))
+        self._held.callback(held.close)
+        return held.close
 
     def release(self) -> None:
         """End what :meth:`hold` began."""
@@ -235,19 +243,22 @@ class SessionLinks:
         saved = self.find(session_id)
         return saved is not None and self._open.is_held_elsewhere(saved.saved_id, least_run)
 
-    def is_carried_on(self, saved_id: str) -> bool:
+    def is_carried_on(self, saved_id: str, run: int | None = None) -> bool:
         """Return whether another agent has carried on a conversation of this store's agent.
 
-        The conversation hasn't ended then, although this store's agent has (BB-379).
+        The conversation hasn't ended then, although this store's agent has (BB-1441).
 
         Args:
             saved_id: The conversation.
+            run: The agent's run. Without it, this is about the newest agent of this store.
+                Agents that share a store have to name theirs.
         """
         with self._lock:
             row = self._conn.execute(
                 "SELECT runs FROM sessions WHERE id = ?", (saved_id,)
             ).fetchone()
-            return row is not None and row[0] > self._runs.get(saved_id, row[0])
+            own = self._runs.get(saved_id) if run is None else run
+            return row is not None and own is not None and row[0] > own
 
     def close(self, saved_id: str) -> bool:
         """Mark a conversation as closed by its client, and return whether it was open.
