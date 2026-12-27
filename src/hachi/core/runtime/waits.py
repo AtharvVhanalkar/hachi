@@ -1,8 +1,8 @@
 """WaitConditionRegistry: arms and resolves wait conditions for durable runs.
 
 Generalises PendingApprovalRegistry to all WaitKind values.
-Each key maps to every run armed on it, and resolving a key is idempotent via a
-single-use key set (guards against double-wake).
+Each key maps to every run armed on it, and resolving a key removes it from the
+armed map so a duplicate wake for the same event is ignored.
 USER kind delegates to the existing PendingApprovalRegistry so current approval
 behavior is preserved.
 """
@@ -21,9 +21,10 @@ logger = logging.getLogger(__name__)
 class WaitConditionRegistry:
     """Process-wide store that maps wait keys to the run_ids waiting on them.
 
-    Thread-safe. Resolving a key is idempotent: every run armed on the key wakes
-    once, and a double wake (for example two event deliveries for the same pattern)
-    is silently dropped after the first.
+    Thread-safe. Resolving a key wakes every run armed on it once and removes
+    the key from the armed map, so a double wake (for example two event
+    deliveries for the same pattern) is silently dropped after the first.
+    Arming the key again later starts a new wait.
 
     Note: USER kind uses the standard PendingApprovalRegistry pathway; this
     registry records the mapping so the gateway /runs/{id}/wake endpoint can also
@@ -36,8 +37,6 @@ class WaitConditionRegistry:
         self._armed: dict[str, list[str]] = {}
         # run_id -> WaitCondition (for re-arm on restart)
         self._conditions: dict[str, WaitCondition] = {}
-        # resolved keys (single-use guard)
-        self._resolved: set[str] = set()
 
     def arm(self, run_id: str, wait: WaitCondition) -> None:
         """Record that *run_id* is waiting on *wait*.
@@ -54,8 +53,7 @@ class WaitConditionRegistry:
     def resolve(self, key: str, result: dict[str, Any]) -> str | None:
         """Wake every run armed on *key* and return the first run_id.
 
-        Idempotent: returns None (and logs) if the key was already resolved or is
-        not armed.
+        Idempotent: returns None if the key is not armed.
 
         Args:
             key:    The event pattern / approval id / ISO timestamp that fired.
@@ -70,8 +68,7 @@ class WaitConditionRegistry:
     def resolve_all(self, key: str, result: dict[str, Any]) -> list[str]:
         """Wake every run armed on *key* and return their run_ids.
 
-        Idempotent: returns an empty list (and logs) if the key was already
-        resolved or is not armed.
+        Idempotent: returns an empty list if the key is not armed.
 
         Args:
             key:    The event pattern / approval id / ISO timestamp that fired.
@@ -81,22 +78,15 @@ class WaitConditionRegistry:
             The run_ids to wake, in the order they were armed.
         """
         with self._lock:
-            if key in self._resolved:
-                logger.debug(
-                    "WaitConditionRegistry: key %r already resolved; ignoring double-wake",
-                    key,
-                )
-                return []
             run_ids = self._armed.pop(key, [])
             if not run_ids:
                 return []
-            self._resolved.add(key)
             for run_id in run_ids:
                 self._conditions.pop(run_id, None)
             return list(run_ids)
 
     def disarm(self, run_id: str) -> None:
-        """Remove all wait conditions for *run_id* (called on cancel / failure)."""
+        """Remove the wait condition for *run_id*, leaving other runs armed on its key."""
         with self._lock:
             wait = self._conditions.pop(run_id, None)
             if wait is None:

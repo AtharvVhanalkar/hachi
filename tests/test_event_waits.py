@@ -104,6 +104,36 @@ def test_event_wait_bridge_wakes_every_matching_run_through_wake_job(
     assert registry.get_condition("run-evt-3") == other.wait
 
 
+def test_event_wait_bridge_wakes_a_run_armed_after_a_resolved_pattern(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later run on the same pattern wakes after an earlier pattern resolved."""
+    queue = InMemoryJobQueue()
+    registry = WaitConditionRegistry()
+    first = _waiting_run("run-seq-1", "sess-seq-1", "deploy.*")
+    second = _waiting_run("run-seq-2", "sess-seq-2", "deploy.*")
+    store = _store(tmp_path, monkeypatch, first, second)
+    bus = EventBus()
+    bridge = run_wakes.EventWaitBridge(registry, queue)
+    bridge.attach(bus)
+    try:
+        assert first.wait is not None
+        registry.arm(first.run_id, first.wait)
+        bus.publish(_event("deploy.done", {"sha": "first"}))
+        assert [job.session_id for job in queue.get_pending(limit=10)] == ["sess-seq-1"]
+
+        assert second.wait is not None
+        registry.arm(second.run_id, second.wait)
+        bus.publish(_event("deploy.done", {"sha": "second"}))
+    finally:
+        bridge.stop()
+        store.close()
+
+    jobs = queue.get_pending(limit=10)
+    assert [job.session_id for job in jobs] == ["sess-seq-1", "sess-seq-2"]
+    assert jobs[1].payload["result"]["payload"] == {"sha": "second"}
+
+
 def test_event_wait_bridge_hears_events_from_a_replaced_bus(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
