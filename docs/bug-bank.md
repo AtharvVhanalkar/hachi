@@ -3805,7 +3805,6 @@ for (const logo of logos) {
 - Fix: read the child's post-`execve` `VmHWM` from `/proc/self/status` in `test_runaway_output_does_not_exhaust_parent_memory`, and run full-suite pytest in `.github/workflows/ci.yml` and `scripts/preflight.py` with `-n auto --maxprocesses=6`.
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
-
 ### BB-369: The CLI saved one-shot schedules that were already due
 
 - Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
@@ -3831,6 +3830,56 @@ for (const logo of logos) {
 - Fix: resolved `resume_id` before branching on `repl`, added `resume_session_id: str | None = None` to `_run_repl`, and passed `resume_session_id=resume_id` through to `boot_agent`.
 - Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
 - Locked by: `tests/unit/cli/test_repl_resume.py`.
+
+### BB-1401: Starting Hachi replaced a hand-written provider with a detected or default one
+
+- Symptom: until the setup wizard had run, `hachi serve`, `hachi gateway`, and the terminal UI rewrote a valid `settings.toml`.
+  A working custom endpoint became `anthropic`, or `ollama` when the `ollama` command was on `PATH`, and a `sandbox` tier became `guided`.
+  The terminal UI also opened the wizard for a config that already worked, and a file with a syntax error ended the start in a traceback.
+- Root cause: `OnboardingService.needs_setup` looked only at the steps recorded in `onboarding_state.json`, not at what the settings file said.
+  `ensure_workspace` also wrote the default provider into a new settings file, so the file alone couldn't show whether anyone had chosen it.
+- Fix: `has_chosen_provider` in `src/hachi/core/config/_first_start.py` recognizes a provider the user chose, and automatic setup leaves it alone even when its key is missing.
+  A new settings file holds no provider until one is chosen, automatic setup keeps the saved permission tier, and a settings file that can't be used stops the start with the reason.
+  `settings.example.toml` used `null`, which TOML doesn't have, so a copy of it never loaded; those keys are commented out now.
+- Avoid: Never write over a setting because a separate state file doesn't mention it; read the file you are about to change.
+- Locked by: `tests/unit/cli/test_first_run_setup.py`.
+
+### BB-1402: Spending caps were checked after the money was spent, and did nothing for unpriced models
+
+- Symptom: With a $0.01 session or daily cap, a $0.105 call ran and its reply came back with no warning.
+  With a $0.01 turn cap, the call was paid for and its finished answer was thrown away.
+  With a model that has no known price, all three dollar caps did nothing, and nothing said so.
+  `PUT /config/limits` answered 200 to `Infinity`, `NaN`, and negative numbers, which left no cap.
+  `hachi config-set session_cost_cap_usd` and guided setup accepted `inf` and `nan` too.
+- Root cause: BB-67 estimated the next call only for the fixed token ceiling, and the caps that users set were compared with past spending.
+  The router's `ResilientClient` also hid `max_tokens`, so in a routed session that estimate was zero.
+  The daily cap was read only between turns and never by sub-agents, and each sub-agent got a whole turn cap of its own.
+  Each way to set a cap had its own check, and none of them tested for a finite number.
+- Fix: `src/hachi/core/agent/_spend_guard.py` estimates each call from its prompt and output limit, and the loop refuses it before sending when it could cross a session, turn, or daily cap.
+  The estimate errs high: one token for every 2.5 bytes of text, plus the most that Claude bills for an image and for having tools.
+  Four characters per token, which `estimate_tokens` uses, was a third below what `claude-haiku-5-5` billed.
+  `SpendScope` carries the daily budget and the start of the turn to sub-agents through the shared cost tracker.
+  A finished answer is returned even when it reaches a cap.
+  A model without a known price still counts as $0 (BB-56), and a `budget.unenforced` event and a log warning say once that the cost cap can't stop it.
+  `parse_cost_cap` is the one check for a cost cap that the user sets.
+- Avoid: Check a spending cap against what the next call could cost, before you send it.
+  Compare an estimate that guards a limit with what the provider bills, and make it err high.
+  When a wrapper stands in for a client, expose every attribute that callers read from the client, because a missing one read with a default fails without a sign.
+  When a limit can't be enforced, say so.
+- Locked by: `tests/unit/core/agent/test_spend_caps.py`, `tests/integration/test_session_spend_caps.py`, `tests/unit/gateway/test_spend_limits_update.py`, `tests/test_config_get_set.py`, `tests/test_setup_engine.py`, `tests/test_cli_wizard.py`.
+
+### BB-1403: Both UIs showed a $5.00 daily budget when no cap was set
+
+- Symptom: With no spending limit saved, the terminal UI and the web UI showed today's spend "of $5.00", so you looked protected when nothing would stop the spending.
+  Changing the per-task cap in the web settings also saved that $5.00 as your real daily cap, and there was no way to remove a cap there.
+- Root cause: The terminal UI printed fixed amounts, and the web store started with 5.0 and 1.0.
+  Both web loaders skipped a cap that the gateway reported as null, and the settings page sent both caps whenever one changed.
+- Fix: A cap is an amount, "no cap", or "not loaded", and each state has its own text in both UIs.
+  `setSpendCapLive` sends only the cap that changed, sends 0 to remove one, and puts the old value back when the save fails.
+  The terminal UI compares the daily cap with the whole day's spend instead of one session's, and a run is compared with the per-task cap instead of the daily one.
+- Avoid: Never give a setting that protects the user a made-up default for display.
+  Keep "not set" and "not loaded" apart, and send only the fields the user edited.
+- Locked by: `spend-caps.test.tsx` in `frontend/tests`, `tests/unit/tui/cockpit/test_spend_cap_display.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

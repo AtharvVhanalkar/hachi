@@ -51,6 +51,11 @@ def doctor(
             api_key_env=api_key_env,
         )
 
+    needs_setup = service.needs_setup()
+    # validate_provider doesn't know a keyless endpoint or a key named by api_key_ref.
+    if not (provider_ok or needs_setup or service.needs_provider_key()):
+        provider_ok = True
+
     skill_count = 0
     skills_health = "unknown"
     mcp_servers_declared = 0
@@ -117,7 +122,7 @@ def doctor(
         "mcp_servers_declared": mcp_servers_declared,
         "session_cost_cap_usd": safety_and_limits["session_cost_cap_usd"],
         "safety_and_limits": safety_and_limits,
-        "onboarding_needs_setup": service.needs_setup(),
+        "onboarding_needs_setup": needs_setup,
         "secret_backend": store.healthcheck(),
         "memory_backend": describe_backend(cfg.memory),
         "environment_detection": service.detect_environment(),

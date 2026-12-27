@@ -13,6 +13,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from hachi.core import security
+from hachi.core.config._cost_caps import parse_cost_cap
+from hachi.core.config._first_start import has_chosen_provider
 from hachi.core.config._loader import (
     load_effective_config,
     read_env,
@@ -787,20 +789,16 @@ class OnboardingService:
         return self.apply_setup(plan_payload, project_dir=project_dir)
 
     def needs_setup(self, project_dir: Path | None = None) -> bool:
-        config = load_effective_config(project_dir=project_dir, paths=self.paths)
+        """Whether setup still has to pick a provider, which is never so once a user chose one."""
         state = self.resume_state()
+        if has_chosen_provider(self.paths, project_dir, setup_tier=state.selected_tier):
+            return False
+        is_marked_done = {"provider", "safety"}.issubset(state.completed_steps)
+        return not is_marked_done or self.needs_provider_key(project_dir)
 
-        provider_ready = bool(config.provider.kind and config.provider.model)
-        tier_ready = bool(config.permissions.tier)
-        completed = set(state.completed_steps)
-        is_marked_done = {"provider", "safety"}.issubset(completed)
-
-        if not (provider_ready and tier_ready and is_marked_done):
-            return True
-
-        # Even when setup is marked done, verify the provider key is actually
-        # resolvable so we route the user back to Setup instead of booting into
-        # a crash.  Keyless providers (Ollama) skip this check.
+    def needs_provider_key(self, project_dir: Path | None = None) -> bool:
+        """Whether the configured provider needs an API key that can't be found."""
+        config = load_effective_config(project_dir=project_dir, paths=self.paths)
         kind = str(config.provider.kind).strip().lower()
         if provider_requires_api_key(
             kind,
@@ -937,9 +935,10 @@ class OnboardingService:
                     if raw_val is None:
                         setattr(config.limits, limit_field, None)
                     elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-                        if float(raw_val) <= 0:
+                        cap = parse_cost_cap(raw_val, f"limits.{limit_field}")
+                        if cap <= 0:
                             raise ValueError(f"limits.{limit_field} must be positive")
-                        setattr(config.limits, limit_field, float(raw_val))
+                        setattr(config.limits, limit_field, cap)
                     else:
                         raise ValueError(f"limits.{limit_field} must be a positive number")
 
