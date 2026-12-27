@@ -3814,6 +3814,16 @@ for (const logo of logos) {
 - Avoid: check that a one-shot time is in the future at the CLI boundary before saving it.
 - Locked by: `tests/test_cli_schedule.py` (`test_add_rejects_past_time_without_saving`).
 
+### BB-370: `hachi reauth` deleted your model provider's key without asking
+
+- Symptom: `hachi reauth` spoke of integration tokens only, but it deleted every saved key, so no chat worked afterward.
+  It didn't ask first, and it didn't say what it had deleted.
+- Root cause: the command called `CredentialVault.clear_all`, which deletes every recorded name, while its help and its closing message described only some of them.
+- Fix: the command lists each name with the store that holds it, asks before it deletes, and takes `--yes` for scripts.
+  Its help and its closing message now say that every key goes.
+- Avoid: a command that deletes saved data names what it is about to delete, and asks first.
+- Locked by: `tests/unit/cli/test_reauth.py`.
+
 ### BB-371: Background jobs that outlast worker stop hit a closed SQLite connection and ran twice
 
 - Symptom: when a running job finished after `ResidentWorkerThread.stop()` timed out and `SQLiteJobQueue.shutdown()` closed `_db_conn`, `JobWorker.execute_one()` raised `sqlite3.ProgrammingError: Cannot operate on a closed database.`, logged a traceback, left the job `running`, and caused the next start to run it again.
