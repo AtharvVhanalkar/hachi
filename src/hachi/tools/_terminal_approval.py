@@ -109,4 +109,6 @@ def shell_script_denial(gate: TerminalGate, shell: str, script: str, cwd: str) -
     """
     if not isinstance(gate, InteractivePermissionGate):
         return _denial(gate.check_command(shell)) or check_shell_script(gate, script, cwd)
-    return _denial(gate.check_command(f"{shell}\n{script}", cwd)) or check_shell_script(gate, script, cwd)
+    return _denial(
+        gate.check_command(f"{shell}\n{script}", cwd)
+    ) or check_shell_script(gate, script, cwd)
