@@ -30,11 +30,13 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from hachi.core.agent import _cancellation, _safety_guards, _schema_validation
+from hachi.core.agent import _cancellation, _safety_guards, _schema_validation, _spend_guard
 from hachi.core.agent._tool_results import ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
+from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, unfinished_note
 from hachi.core.events import (
     BUDGET_EXCEEDED,
+    BUDGET_UNENFORCED,
     LLM_RETRY,
     SESSION_ITERATION_LIMIT,
     SESSION_TIME_LIMIT,
@@ -45,6 +47,12 @@ from hachi.core.llm import (
     LLMResponse,
     Message,
     ToolCall,
+    keep_what_arrived,
+    pause,
+    repair_json,
+    repair_text,
+    stoppable_by,
+    stream_well_formed,
     tool_use_history_block,
 )
 from hachi.core.obs.trace import (
@@ -54,14 +62,9 @@ from hachi.core.obs.trace import (
     detach_otel_context,
 )
 from hachi.core.obs.tracing import span
+from hachi.core.security import ToolAccess, truncate_guarded
 
 logger = logging.getLogger(__name__)
-
-# BB-114: appended to a returned final answer cut off by the output-token limit.
-_TRUNCATED_ANSWER_MARKER = (
-    "\n\n[Response truncated: the model reached its output-token limit. "
-    "Reply 'continue' for the rest.]"
-)
 
 # Transient HTTP statuses worth retrying on (rate limit, overloaded, gateway errors).
 _RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
@@ -88,10 +91,7 @@ def _compress_tool_output(text: str, max_chars: int = _TOOL_OUTPUT_MAX_CHARS) ->
     limit, the excess is dropped and a one-line note is appended so the model
     knows the output was cut. Non-tool (ToolResultBlocks) paths never call this.
     """
-    if len(text) <= max_chars:
-        return text
-    total = len(text)
-    return text[:max_chars] + f"\n[truncated: {total} chars total, showing first {max_chars}]"
+    return truncate_guarded(text, max_chars)
 
 
 def _is_retryable_llm_error(exc: Exception) -> bool:
@@ -101,6 +101,8 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     ``status_code``; httpx exposes ``response.status_code``) and falls back to
     message heuristics for connection/timeout errors that carry no status.
     """
+    if getattr(exc, "transient", None) is False:  # Such as a wait that ran out (BB-1408).
+        return False
     status = getattr(exc, "status_code", None)
     if status is None:
         response = getattr(exc, "response", None)
@@ -115,15 +117,6 @@ class AgentException(Exception):
     """Base exception for agent execution errors."""
 
     pass
-
-
-# ExecutionLoop.run() does NOT raise when max_iterations is exhausted. It
-# returns this prefix in a partial-summary string instead (see run()'s
-# SESSION_ITERATION_LIMIT branch). Callers that need to tell "the task
-# finished" from "the loop was cut off mid-task" (e.g. SubAgentRuntime
-# mapping this to a non-SUCCESS status) must check for this prefix on the
-# returned string. There is no exception to catch.
-INCOMPLETE_RESULT_PREFIX = "[INCOMPLETE]"
 
 
 class SuspendWorkflow(Exception):
@@ -171,7 +164,8 @@ class ToolRegistry:
     Separates the tool schemas (for the LLM) from the actual Python implementations.
     """
 
-    def __init__(self):
+    def __init__(self, access: ToolAccess | None = None) -> None:
+        self.access = access or ToolAccess("unrestricted")
         self._tools: dict[str, Callable[..., Any]] = {}
         self._schemas: list[dict[str, Any]] = []
         # tool_name -> lazy-loading group. Default "core" means a tool is always
@@ -372,12 +366,14 @@ class ToolRegistry:
         """
         if tool_call.parse_error:
             raise ValueError(f"Tool call '{tool_call.name}' rejected: {tool_call.parse_error}")
-        _schema_validation.validate_registered_call(self._schemas, tool_call)
 
         if tool_call.name not in self._tools:
             return f"Error: Tool '{tool_call.name}' is not registered."
 
         func = self._tools[tool_call.name]
+        if (refusal := self.access.refusal(tool_call.name, func)) is not None:
+            return refusal
+        _schema_validation.validate_registered_call(self._schemas, tool_call)
         try:
             result = func(**tool_call.input)
             return result
@@ -681,12 +677,14 @@ class ExecutionLoop:
             self._turn_client = self.llm_client
 
     def cancel(self) -> None:
-        """Signal the loop to stop at the start of the next iteration.
+        """Stop the turn within about a second, also while it waits for the model.
 
-        Thread-safe. The current LLM call and any in-progress tool execution
-        finish normally; the loop exits cleanly at the top of the following
-        iteration, preserving well-formed history (all tool_use blocks have
-        matching tool_result blocks).
+        Thread-safe. The reply keeps the text that had arrived, and the history stays
+        well-formed (all tool_use blocks have matching tool_result blocks). A tool that
+        is running isn't interrupted, but the turn no longer waits for it.
+
+        Two waits last longer: a new connection to the model's server, up to 10 seconds,
+        and the call that summarizes a long conversation.
         """
         self._cancel_event.set()
 
@@ -707,13 +705,14 @@ class ExecutionLoop:
         caught immediately in ``run()``) when interrupted mid-stream so the caller
         can commit partial text and return a clean result without touching LLMResponse.
         """
-        delay = _LLM_RETRY_BASE_DELAY
+        delay = 0.0
         for attempt in range(1, _MAX_LLM_RETRIES + 1):
             chunks_yielded = 0
             streamed_parts: list[str] = []
             try:
+                pause(delay)
                 with _cancellation.closing_stream(
-                    self._turn_client.generate_stream(**kwargs)
+                    stream_well_formed(self._turn_client, **kwargs)
                 ) as gen:
                     while True:
                         try:
@@ -723,8 +722,11 @@ class ExecutionLoop:
                         chunks_yielded += 1
                         streamed_parts.append(chunk)
                         on_delta(chunk)
+                        # Cooperative mid-stream cancel: check after each chunk so an
+                        # in-flight generation stops as soon as the next chunk arrives.
                         if self._cancel_event.is_set():
                             raise _StreamCancelled("".join(streamed_parts))
+                        # Wall-clock deadline check inside the stream loop.
                         if (
                             self._wall_deadline is not None
                             and time.monotonic() >= self._wall_deadline
@@ -733,12 +735,15 @@ class ExecutionLoop:
             except (_StreamCancelled, _StreamTimedOut):
                 raise  # propagate to run() without retry
             except Exception as exc:
+                if self._cancel_event.is_set():
+                    raise _StreamCancelled("".join(streamed_parts)) from exc
                 if (
                     chunks_yielded > 0
                     or attempt >= _MAX_LLM_RETRIES
                     or not _is_retryable_llm_error(exc)
                 ):
                     raise
+                delay = delay * 2 or _LLM_RETRY_BASE_DELAY
                 logger.warning(
                     "LLM stream failed pre-output (attempt %d/%d): %s; retrying in %.1fs",
                     attempt,
@@ -747,22 +752,56 @@ class ExecutionLoop:
                     delay,
                 )
                 self.on_event(LLM_RETRY, {"attempt": attempt, "error": str(exc)})
-                time.sleep(delay)
-                delay *= 2
         return LLMResponse()  # unreachable; satisfies type checker
 
     def _budget_exceeded(self) -> str | None:
         """Return a reason string if a per-session budget cap is hit, else None."""
-        if self.cost_tracker is None or (self.max_cost_usd <= 0 and self.max_tokens <= 0):
+        return _spend_guard.reached_cap_reason(self._session_caps())
+
+    def _session_caps(self) -> tuple[_spend_guard.Cap, ...]:
+        return _spend_guard.session_caps(self.cost_tracker, self.max_tokens, self.max_cost_usd)
+
+    def _turn_caps(self) -> tuple[_spend_guard.Cap, ...]:
+        return _spend_guard.turn_caps(
+            self.cost_tracker,
+            (self.max_tokens_per_turn, self.max_cost_per_turn),
+            (self._turn_tokens_start, self._turn_cost_start),
+        )
+
+    def _refuse_every_call(self) -> _spend_guard.Refusal | None:
+        """Return why no call may run at all, or None while the session has room for one."""
+        budget_reason = self._budget_exceeded()
+        if budget_reason:
+            return _spend_guard.Refusal(budget_reason)
+        ceiling_reason = self._safety_ceiling_exceeded()
+        return _spend_guard.Refusal(ceiling_reason, "safety_ceiling") if ceiling_reason else None
+
+    def _refuse_next_call(self, request: dict[str, Any]) -> _spend_guard.Refusal | None:
+        """Return why *request* must not be sent, or None when it fits under every cap.
+
+        Args:
+            request: The keyword arguments for the model client.
+        """
+        scope = _spend_guard.scope_of(self.cost_tracker)
+        daily_caps = _spend_guard.daily_caps(self.cost_tracker, scope.daily_budget)
+        caps = (*self._session_caps(), *self._turn_caps(), *daily_caps)
+        review = _spend_guard.review_call(self._turn_client, request, caps, scope)
+        if review.warning and scope.claim_warning(review.warning):
+            logger.warning(review.warning)
+            self.on_event(BUDGET_UNENFORCED, {"message": review.warning})
+        if (
+            review.refusal is not None
+            and "turn cost cap" in review.refusal.reason
+            and self._ask_before_guard.turn_spend_approved
+        ):
             return None
-        snap = self.cost_tracker.snapshot()
-        if self.max_tokens > 0 and snap.total_tokens >= self.max_tokens:
-            return f"token budget reached ({snap.total_tokens:,} >= {self.max_tokens:,})"
-        if self.max_cost_usd > 0 and snap.estimated_cost_usd >= self.max_cost_usd:
-            return (
-                f"cost budget reached (~${snap.estimated_cost_usd:.4f} >= ${self.max_cost_usd:.2f})"
-            )
-        return None
+        return review.refusal
+
+    def _stop_at_cap(self, refusal: _spend_guard.Refusal, user_input: str) -> str:
+        """Report a refused call, close the task, and return the turn's reply."""
+        self.on_event(BUDGET_EXCEEDED, {"reason": refusal.reason, "status": refusal.status})
+        self.memory.complete_task(user_input, f"Stopped: {refusal.reason}")
+        return f"[BUDGET LIMIT REACHED] {refusal.reason}"
 
     def _safety_ceiling_exceeded(self) -> str | None:
         """Return a reason string if the hard token safety ceiling is hit, else None.
@@ -840,21 +879,10 @@ class ExecutionLoop:
         the start of this ``run()`` call, so only the spend incurred by the current
         user message is counted, not earlier turns in the same session.
         """
-        if self.cost_tracker is None or (
-            self.max_cost_per_turn <= 0 and self.max_tokens_per_turn <= 0
-        ):
+        reason = _spend_guard.reached_cap_reason(self._turn_caps())
+        if reason is None:
             return None
-        snap = self.cost_tracker.snapshot()
-        turn_tokens = snap.total_tokens - self._turn_tokens_start
-        turn_cost = snap.estimated_cost_usd - self._turn_cost_start
-        if self.max_tokens_per_turn > 0 and turn_tokens >= self.max_tokens_per_turn:
-            return f"per-turn token limit reached ({turn_tokens:,} >= {self.max_tokens_per_turn:,})"
-        if self.max_cost_per_turn > 0 and turn_cost >= self.max_cost_per_turn:
-            reason = (
-                f"per-turn cost limit reached (~${turn_cost:.4f} >= ${self.max_cost_per_turn:.2f})"
-            )
-            return self._ask_before_guard.confirm_turn_budget(reason)
-        return None
+        return self._ask_before_guard.confirm_turn_budget(reason)
 
     @property
     def last_tool_calls(self) -> list[str]:
@@ -932,10 +960,12 @@ class ExecutionLoop:
         # One-time nudge when no spend budget is configured.
         self._emit_budget_nudge()
 
-        # Record the cost/token baseline at turn start so _turn_budget_exceeded()
-        # can compute deltas rather than checking cumulative session totals.
+        # Record the cost/token baseline at turn start so the per-turn caps count only
+        # this turn. Only a session passes a TurnContext; a sub-agent joins its turn.
         if self.cost_tracker is not None:
-            _snap = self.cost_tracker.snapshot()
+            _scope = _spend_guard.scope_of(self.cost_tracker)
+            _start_turn = _scope.join_turn if turn_context is None else _scope.begin_turn
+            _snap = _start_turn(self.cost_tracker.snapshot())
             self._turn_tokens_start = _snap.total_tokens
             self._turn_cost_start = _snap.estimated_cost_usd
 
@@ -954,8 +984,8 @@ class ExecutionLoop:
 
                 # Cooperative cancel: check before each LLM call so a cancel()
                 # call from another thread stops the loop at the iteration boundary
-                # without interrupting a running LLM call or leaving orphaned
-                # tool_use blocks in history.
+                # without leaving orphaned tool_use blocks in history.
+                # A cancel() during the call ends it in _stream_generate.
                 if self._cancel_event.is_set():
                     partial = "".join(self._partial_text)
                     self.on_event(
@@ -987,22 +1017,12 @@ class ExecutionLoop:
                         f"{self.max_wall_seconds:.0f}s wall-clock limit.{partial_suffix}"
                     )
 
-                # Stop before spending more if a per-session budget cap was hit.
-                budget_reason = self._budget_exceeded()
-                if budget_reason:
-                    self.on_event(BUDGET_EXCEEDED, {"reason": budget_reason})
-                    self.memory.complete_task(user_input_for_turn, f"Stopped: {budget_reason}")
-                    return f"[BUDGET LIMIT REACHED] {budget_reason}"
-
-                # Always-on token safety ceiling (independent of opt-in budgets).
-                ceiling_reason = self._safety_ceiling_exceeded()
-                if ceiling_reason:
-                    self.on_event(
-                        BUDGET_EXCEEDED,
-                        {"reason": ceiling_reason, "status": "safety_ceiling"},
-                    )
-                    self.memory.complete_task(user_input_for_turn, f"Stopped: {ceiling_reason}")
-                    return f"[BUDGET LIMIT REACHED] {ceiling_reason}"
+                # Stop before spending more if a per-session budget cap or the always-on
+                # token safety ceiling was hit. This comes before compaction, which can
+                # call the model to summarize the messages it drops.
+                refusal = self._refuse_every_call()
+                if refusal:
+                    return self._stop_at_cap(refusal, user_input_for_turn)
 
                 # Apply compaction, clearing, and repair, all behind the memory seam.
                 iter_state = self.memory.prepare_for_turn()
@@ -1046,8 +1066,6 @@ class ExecutionLoop:
                                 {"cleared": _extra_cleared, "tokens_before": _pre_gen_tokens},
                             )
 
-                self.on_event("thinking", {"iteration": iterations})
-
                 # Build the system prompt split into a stable cacheable prefix and a
                 # per-turn tail, so prompt caching reads the brain/.og prefix instead
                 # of rewriting it every turn (time/recall live in the dynamic tail).
@@ -1062,6 +1080,13 @@ class ExecutionLoop:
                 if dynamic_system is not None:
                     gen_kwargs["dynamic_system"] = dynamic_system
 
+                # BB-1402: refuse a call that could cross a cap while it is still free.
+                refusal = self._refuse_next_call(gen_kwargs)
+                if refusal:
+                    return self._stop_at_cap(refusal, user_input_for_turn)
+
+                self.on_event("thinking", {"iteration": iterations})
+
                 # 1. Ask the LLM to generate the next step (streaming; emits text_delta
                 #    events per chunk so TUI / SSE surfaces can render incrementally).
                 delta_parts: list[str] = []
@@ -1072,8 +1097,8 @@ class ExecutionLoop:
 
                 try:
                     _llm_model = getattr(self._turn_client, "model", "unknown")
-                    with span("llm.generate", model=_llm_model):
-                        response = self._stream_generate(on_delta=_on_delta, **gen_kwargs)
+                    with span("llm.generate", model=_llm_model), stoppable_by(self._cancel_event):
+                        response = keep_what_arrived(self._stream_generate, _on_delta, **gen_kwargs)
                         if response is None:
                             # Defense in depth: a resilient/streaming provider path can
                             # complete with a None value instead of raising when the
@@ -1148,9 +1173,10 @@ class ExecutionLoop:
                     except Exception:
                         pass
 
-                # Stop this turn if a per-turn budget cap is now exceeded.
+                # Stop before running tools if a per-turn budget cap is now exceeded. A
+                # finished answer is already paid for, so return it (BB-1402).
                 turn_budget_reason = self._turn_budget_exceeded()
-                if turn_budget_reason:
+                if response.tool_calls and turn_budget_reason:
                     self.on_event(BUDGET_EXCEEDED, {"reason": turn_budget_reason})
                     self.memory.complete_task(user_input_for_turn, f"Stopped: {turn_budget_reason}")
                     return f"[BUDGET LIMIT REACHED] {turn_budget_reason}"
@@ -1187,14 +1213,15 @@ class ExecutionLoop:
                 if not response.tool_calls:
                     # Sync facts and log the completed task via the memory seam.
                     self.memory.complete_task(user_input_for_turn, response.content or "")
-                    # BB-114: flag an answer cut off by the output-token limit in the
-                    # returned reply; the loop's own history keeps the model's raw text.
-                    if response.stop_reason in {"max_tokens", "length"}:
+                    # BB-114: flag an answer that isn't whole in the returned reply; the
+                    # loop's own history keeps the model's raw text.
+                    note = unfinished_note(response)
+                    if note:
                         logger.warning(
-                            "Final answer truncated by output-token limit (stop_reason=%s)",
-                            response.stop_reason,
+                            "Final answer isn't whole (stop_reason=%s)", response.stop_reason
                         )
-                        return (response.content or "") + _TRUNCATED_ANSWER_MARKER
+                        self.on_event("text_delta", {"text": note})  # BB-374
+                        return (response.content or "") + note
                     return response.content
 
                 # 3. Execute requested tools and detect skill switches
@@ -1299,10 +1326,10 @@ class ExecutionLoop:
                     # content untouched. Only this exact type opts into pass-through,
                     # so tools that return plain dicts keep being stringified.
                     if isinstance(raw_result, ToolResultBlocks):
-                        result_content: Any = list(raw_result.blocks)
-                        result_summary = raw_result.summary or "[multimodal content]"
+                        result_content: Any = repair_json(list(raw_result.blocks))
+                        result_summary = repair_text(raw_result.summary) or "[multimodal content]"
                     else:
-                        result_content = _compress_tool_output(str(raw_result))
+                        result_content = _compress_tool_output(repair_text(str(raw_result)))
                         result_summary = result_content
 
                     self.on_event(
