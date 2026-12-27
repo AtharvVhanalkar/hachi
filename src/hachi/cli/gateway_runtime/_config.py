@@ -16,7 +16,7 @@ from hachi.core.config import (
     persist_provider_api_key,
     write_global_config,
 )
-from hachi.core.security import create_default_secret_store
+from hachi.core.security import create_default_secret_store, set_permissions_tier
 from hachi.gateway.control_plane import GatewayProtocolError
 from hachi.gateway.provider_routing import sync_routing_after_provider_switch
 from hachi.gateway.workspace import get_permissions_file
@@ -252,20 +252,12 @@ class _ConfigMixin(_RuntimeBase):
 
         write_global_config(config)
 
-        # write_global_config persists the tier to settings.toml, but
-        # PermissionGate reads device-permissions.og (not settings.toml).  A tier
-        # change must therefore regenerate the .og so that (a) fresh boots pick it up
-        # and (b) boot_agent's reconcile step can detect the drift.
+        # The permission gate reads the tier from the permissions file, not from settings.toml.
         if tier:
-            _perm_file = get_permissions_file()
             try:
-                from hachi.core.security import sync_permissions_og_tier
-
-                sync_permissions_og_tier(_perm_file, tier)
-            except Exception:
-                _logger.warning(
-                    "update_permissions: failed to regenerate device-permissions.og", exc_info=True
-                )
+                set_permissions_tier(get_permissions_file(), tier)
+            except OSError as exc:
+                raise GatewayProtocolError(f"the permissions file can't be saved: {exc}") from exc
 
         return config.model_dump(mode="python", exclude_none=True)
 

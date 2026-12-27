@@ -31,11 +31,14 @@ console = Console()
 _OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 
 
-def _load_usable_settings() -> ResolvedConfig:
+def _load_usable_settings(output: Console | None = None) -> ResolvedConfig:
     """Read the settings file, or stop the start and say what is wrong with it.
 
     Starting on the defaults instead would send prompts to another provider and drop
     the spending limits the file sets.
+
+    Args:
+        output: Where to say what is wrong. Defaults to stdout.
 
     Raises:
         typer.Exit: If the file can't be parsed or holds an invalid value.
@@ -43,9 +46,10 @@ def _load_usable_settings() -> ResolvedConfig:
     try:
         return load_saved_settings(get_hachi_paths())
     except SettingsFileError as exc:
-        console.print(
+        (output or console).print(
             f"[bold red]Hachi can't use your settings file.[/bold red]\n{escape(exc.detail)}\n"
-            "Fix the file, or move it away to set up Hachi again. Hachi didn't change it.",
+            "Fix the file, then check it with hachi config-validate. Or move it away to set up "
+            "Hachi again. Hachi didn't change it.",
             soft_wrap=True,
         )
         raise typer.Exit(1) from exc
