@@ -84,9 +84,7 @@ def open_stores(
         elif paths is None:
             memory_provider = open_memory(load_effective_config().memory)
         else:
-            memory_provider = open_memory(
-                load_effective_config(paths=paths).memory, paths=paths
-            )
+            memory_provider = open_memory(load_effective_config(paths=paths).memory, paths=paths)
         yield Stores(memory_provider, sessions, jobs)
     finally:
         jobs.shutdown()
