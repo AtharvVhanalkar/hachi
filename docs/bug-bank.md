@@ -2822,10 +2822,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: validate control chars/newlines before writing `.og` templates, enforce `PermissionGate` interpreter and action checks when registering MCP servers, and mark agent-authored MCP nodes untrusted so `_configure_mcp_servers` requires explicit allowlisting or `unrestricted` tier.
 - Locked by: `tests/test_mcp_trust_security.py::TestAddMcpServerSecurityBoundaries` and `tests/test_mcp_trust_security.py::TestAgentAuthoredMcpBootTrust`.
 
-
-
-
-
 ### BB-253: Interrupted file uploads left stale metadata rows and temp blobs
 
 - Symptom: Scanner exceptions left metadata stuck at `received`, storage write errors left metadata stuck at `validated` without a blob, failed re-uploads downgraded healthy records, failed `LocalStorageProvider.put` calls leaked `.tmp_*.part` files, and `GET /files/{id}/content` could serve `failed` records.
@@ -2834,9 +2830,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: Never mark file metadata `validated` or `stored` before the blob write succeeds, and always unlink temporary `.part` files after closing them on error.
 - Locked by: `tests/test_file_lifecycle_consistency.py`.
 
-
-
-
 ### BB-254: File uploads duplicated full payloads in memory during ingest
 
 - Symptom: Concurrent file uploads multiplied RAM consumption because `POST /files` read up to `max_size_bytes + 1` into memory and `FilePipeline._sha256_stream` copied the stream again into a `BytesIO` and `.getvalue()` buffer.
@@ -2844,8 +2837,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Fix: Added `spool_and_hash` and `FileTooLargeError` in `src/hachi/core/storage/_file_spool.py`, updated `FilePipeline.ingest` to hash, scan, and store via streaming chunks, and updated `POST /files` to pass `file.file` directly without calling `file.read(max_bytes + 1)`.
 - Avoid: Never buffer an entire uploaded file into `bytes` or `BytesIO` in gateway routes or `FilePipeline`; stream in fixed chunks with `spool_and_hash`.
 - Locked by: `tests/test_file_upload_streaming_memory.py`.
-
-
 
 ### BB-255: `browser_screenshot` bypassed `PermissionGate` write, allowed-path, and blocked-path checks
 
@@ -3815,13 +3806,21 @@ for (const logo of logos) {
 - Avoid: don't use `RUSAGE_SELF.ru_maxrss` in a forked Linux subprocess to measure that child's own peak RSS (use `/proc/self/status` `VmHWM`), and bound `pytest-xdist` workers with `--maxprocesses=6` instead of unbounded `-n auto`.
 - Locked by: `tests/integration/test_command_containment.py` (`test_runaway_output_does_not_exhaust_parent_memory`).
 
-### BB-369: Background jobs that outlast worker stop hit a closed SQLite connection and ran twice
+### BB-369: The CLI saved one-shot schedules that were already due
+
+- Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
+- Root cause: the CLI passed the time to the scheduler, which checked the format but allowed tasks that were already due.
+- Fix: compare the parsed time with the current time before adding the schedule and show the current UTC and local times on rejection.
+- Avoid: check that a one-shot time is in the future at the CLI boundary before saving it.
+- Locked by: `tests/test_cli_schedule.py` (`test_add_rejects_past_time_without_saving`).
+
+### BB-371: Background jobs that outlast worker stop hit a closed SQLite connection and ran twice
 
 - Symptom: when a running job finished after `ResidentWorkerThread.stop()` timed out and `SQLiteJobQueue.shutdown()` closed `_db_conn`, `JobWorker.execute_one()` raised `sqlite3.ProgrammingError: Cannot operate on a closed database.`, logged a traceback, left the job `running`, and caused the next start to run it again.
 - Root cause: `SQLiteJobQueue.update_status()` and `update_attempt()` always used the persistent `_db_conn` that `shutdown()` had already closed, and `ResidentWorkerThread._run()` also invoked `_maybe_sweep()` after `stop()` woke `_stop_event.wait()`.
 - Fix: tracked `_closed` on `SQLiteJobQueue`, refused new claims after shutdown while persisting terminal status and retry updates from in-flight jobs over a short-lived connection in `src/hachi/jobs/queue/_sqlite.py`, and skipped `_maybe_sweep()` once `_stop_event` is set in `src/hachi/jobs/queue/_worker.py`.
 - Avoid: let in-flight worker completion writes handle a closed persistent queue connection cleanly instead of raising `ProgrammingError` during shutdown, and don't trigger idle sweeps after `_stop_event` is set.
-- Locked by: `tests/test_p2_02_job_queue.py` (`test_job_finishing_after_stop_and_shutdown_saves_result_and_runs_once`, `test_failing_job_after_stop_and_shutdown_persists_retry_without_error`, `test_func_job_finishing_after_stop_and_shutdown_logs_no_error`).
+- Locked by: `tests/test_p2_02_job_queue.py` (`test_job_finishing_after_stop_and_shutdown_saves_result_and_runs_once`, `test_failing_job_after_stop_and_shutdown_persists_retry_without_error`, `test_func_job_finishing_after_stop_and_shutdown_logs_no_error`, `test_late_retry_after_shutdown_does_not_clobber_second_queue_claim`, `test_late_result_after_shutdown_respects_second_queue_ownership`).
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
