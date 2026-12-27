@@ -33,15 +33,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hachi.core.agent._cancellation import classify_sub_agent_status, resolve_sub_agent_client
+from hachi.core.agent import _turn_outcome
+from hachi.core.agent._delegation_terms import DEFAULT_TIMEOUT_SECONDS, delegation_terms
 from hachi.core.agent._loop import AgentException, ExecutionLoop, ToolRegistry
-from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX
-from hachi.core.config import get_hachi_paths
+from hachi.core.agent._shortened_text import REPORT_ANSWER_CHARS, shorten
+from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, TurnOutcome
+from hachi.core.config import DEFAULT_MODEL, get_hachi_paths
+from hachi.core.llm import AnthropicClient, BaseLLMClient, Message
 from hachi.og_engine.parser import OGFile, parse_og_file
 
 if TYPE_CHECKING:
-    from hachi.core.agent._cancellation import CancelToken
-    from hachi.core.llm import BaseLLMClient, Message
     from hachi.core.memory import IterationState
 
 logger = logging.getLogger(__name__)
@@ -51,9 +52,9 @@ logger = logging.getLogger(__name__)
 # Constants
 # ==========================================
 
-DEFAULT_SUB_AGENT_MODEL = "claude-haiku-4-5"
+DEFAULT_SUB_AGENT_MODEL = DEFAULT_MODEL
 DEFAULT_MAX_ITERATIONS = 10
-DEFAULT_TIMEOUT_SECONDS = 120.0
+_NO_ANSWER = "The sub-agent ended without an answer."
 ROLES_DIRECTORY_NAME = "roles"
 
 
@@ -74,6 +75,13 @@ class SubAgentStatus(StrEnum):
     SUCCESS = "success"
     ERROR = "error"
     TIMEOUT = "timeout"
+
+
+def reports_failure(report: str) -> bool:
+    """Return whether what ``delegate_task`` returned is about a task that failed or never ran."""
+    lines = report.splitlines()[:2]
+    failed = any(line.startswith("Status: ") and line != "Status: success" for line in lines)
+    return failed or report.startswith("⛔ Delegation aborted")
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,21 +117,24 @@ class SubAgentReport:
     # Continuation request from the sub-agent (never auto-spawned).
     needs: dict[str, Any] | None = None
 
-    def to_orchestrator_string(self) -> str:
+    def to_orchestrator_string(self, answer_chars: int = REPORT_ANSWER_CHARS) -> str:
         """Format the report as a concise string for injection into the orchestrator's context.
 
         This is what the orchestrator's LLM actually sees. It contains everything
         needed to understand the result without any of the intermediate noise.
 
+        Args:
+            answer_chars: How much of the answer to show. A note says how much is missing.
+
         Returns:
-            A compact, structured string (typically 50-200 tokens).
+            A compact, structured string.
         """
         # prose: off
         lines = [
             f"[Sub-Agent Report: {self.role}]",
             f"Status: {self.status.value}",
             f"Task: {self.task[:200]}",
-            f"Result: {self.summary[:1000]}",
+            f"Result: {shorten(self.summary, answer_chars)}",
         ]
         if self.metadata:
             for key, value in self.metadata.items():
@@ -188,8 +199,11 @@ class SubAgentMemory:
         """Currently active skill name (always None for sub-agents)."""
         return self._active_skill
 
-    def add_message(self, message: Message) -> None:
-        """Append a message to the history. Captures user queries for reference."""
+    def add_message(self, message: Message, *, may_shorten: bool = True) -> None:
+        """Append a message to the history, which is never shortened.
+
+        Captures user queries for reference.
+        """
         if message.role == "user" and isinstance(message.content, str):
             self._last_user_query = message.content
         self._history.append(message)
@@ -509,6 +523,19 @@ class RoleResolver:
 # ==========================================
 
 
+def _finished_status(reply: str, steps: int) -> SubAgentStatus:
+    """Return ERROR without an answer, or when a spending cap came before a whole step.
+
+    An answer that the time limit cut short is a TIMEOUT.
+    """
+    outcome = _turn_outcome.turn_outcome(reply)
+    if outcome is TurnOutcome.TIME_LIMIT:
+        return SubAgentStatus.TIMEOUT
+    refused = steps == 0 and outcome is TurnOutcome.SPENDING_LIMIT
+    failed = refused or _turn_outcome.lacks_answer(reply)
+    return SubAgentStatus.ERROR if failed else SubAgentStatus.SUCCESS
+
+
 class SubAgentRuntime:
     """Isolated execution environment for a delegated sub-agent.
 
@@ -604,7 +631,6 @@ class SubAgentRuntime:
         self._max_tokens_per_turn = max_tokens_per_turn
         self._on_event = on_event or (lambda *a, **kw: None)
         self._cost_tracker = cost_tracker
-        self._cancel_event: CancelToken | None = None
 
         # Resolve the role .og file
         resolver = RoleResolver(workspace_dir)
@@ -646,17 +672,57 @@ class SubAgentRuntime:
             self._timeout_seconds,
         )
 
-    def attach_cancel_event(self, cancel_event: CancelToken | None) -> None:
-        """Link a parent cancellation token so cancelling the parent stops this sub-agent."""
-        self._cancel_event = cancel_event
-
     @staticmethod
     def _create_client(
         model: str,
         session_client: BaseLLMClient | None = None,
     ) -> BaseLLMClient:
-        """Create a lightweight LLM client for the sub-agent matching *session_client*."""
-        return resolve_sub_agent_client(model, session_client=session_client)
+        """Create a lightweight LLM client for the sub-agent.
+
+        Respects the session provider instead of always building an
+        AnthropicClient.  When *session_client* is provided its provider kind
+        is reused so OpenAI/Groq/etc. delegations build the correct client type.
+
+        Args:
+            model: The model identifier.
+            session_client: The parent session's LLM client.  Used to detect
+                the provider kind so the sub-agent stays on the same provider.
+
+        Returns:
+            A configured :class:`~hachi.core.llm.BaseLLMClient` instance.
+        """
+        from hachi.core.llm import OpenAICompatibleClient, create_llm_client
+
+        # Detect provider kind from the injected session client.
+        if session_client is not None and isinstance(session_client, OpenAICompatibleClient):
+            # OpenAI-compatible session: build a matching client.
+            provider_config: dict[str, Any] = {
+                "kind": "openai-compatible",
+                "model": model,
+                "base_url": session_client.base_url,
+                "api_key_env": None,
+            }
+            # Pass the already-resolved API key directly so we don't need env vars.
+            if session_client.api_key:
+                provider_config["api_key_env"] = None
+                # create_llm_client accepts explicit api_key via api_key_ref path only;
+                # easier to build directly for the compat case.
+                return OpenAICompatibleClient(
+                    base_url=session_client.base_url,
+                    model=model,
+                    api_key=session_client.api_key,
+                    max_tokens=4096,
+                )
+            return create_llm_client(provider_config, max_tokens=4096)
+
+        # Default: Anthropic (preserves back-compat for Anthropic sessions and when
+        # session_client is None or an AnthropicClient).
+        # Only an Anthropic session's key may be reused here, never another provider's.
+        session_key = address = None
+        if isinstance(session_client, AnthropicClient):
+            session_key = getattr(session_client, "api_key", None)
+            address = getattr(session_client, "base_url", None)
+        return AnthropicClient(session_key, model, max_tokens=4096, base_url=address)
 
     def run(self) -> SubAgentReport:
         """Execute the sub-agent and return a structured report.
@@ -694,23 +760,48 @@ class SubAgentRuntime:
             max_tokens_per_turn=self._max_tokens_per_turn,
             max_wall_seconds=self._timeout_seconds,
         )
-        if self._cancel_event is not None:
-            loop.attach_cancel_event(self._cancel_event, link_parent=True)
 
         # Inject the task as the initial user message
         loop.add_user_message(self._task)
 
         # Execute with guards
         try:
-            result = self._execute_with_timeout(loop, start_time)
+            result = self._run_loop(loop)
             elapsed = time.monotonic() - start_time
             token_estimate = self._estimate_tokens_from_memory(memory)
-            status = SubAgentStatus(
-                classify_sub_agent_status(result, incomplete_prefix=INCOMPLETE_RESULT_PREFIX)
+
+            # ExecutionLoop.run() never raises AgentException when max_iterations
+            # is exhausted (it returns a graceful [INCOMPLETE] string instead of
+            # raising), so the `except AgentException` branch below is
+            # unreachable for this case. Detect the prefix directly so an
+            # incomplete/cut-off sub-agent is never reported as SUCCESS.
+            if result.startswith(INCOMPLETE_RESULT_PREFIX):
+                logger.warning(
+                    "Sub-agent '%s' hit iteration limit after %.1fs (%d iterations)",
+                    self._role,
+                    elapsed,
+                    self._max_iterations,
+                )
+                return SubAgentReport(
+                    status=SubAgentStatus.TIMEOUT,
+                    summary=result,
+                    role=self._role,
+                    task=self._task,
+                    iterations=self._count_iterations(memory),
+                    duration_seconds=round(elapsed, 2),
+                    token_estimate=token_estimate,
+                )
+
+            logger.info(
+                "Sub-agent '%s' completed: %.1fs, ~%d tokens",
+                self._role,
+                elapsed,
+                token_estimate,
             )
+
             return SubAgentReport(
-                status=status,
-                summary=result,
+                status=_finished_status(result, _turn_outcome.count_whole_steps(memory.history)),
+                summary=_turn_outcome.unquote_markers(result) if result.strip() else _NO_ANSWER,
                 role=self._role,
                 task=self._task,
                 iterations=self._count_iterations(memory),
@@ -745,7 +836,7 @@ class SubAgentRuntime:
             )
             return SubAgentReport(
                 status=SubAgentStatus.TIMEOUT,
-                summary=f"Sub-agent timed out after {self._timeout_seconds:.0f} seconds.",
+                summary=f"Sub-agent timed out after {elapsed:.0f} seconds.",
                 role=self._role,
                 task=self._task,
                 duration_seconds=round(elapsed, 2),
@@ -772,37 +863,31 @@ class SubAgentRuntime:
         finally:
             loop.shutdown(wait=False)
 
-    def _execute_with_timeout(self, loop: ExecutionLoop, start_time: float) -> str:
-        """Run the execution loop with a wall-clock timeout check.
+    def _run_loop(self, loop: ExecutionLoop) -> str:
+        """Run the loop until it has an answer, or nobody waits for one any more.
 
-        The timeout is checked between iterations by the ExecutionLoop's
-        natural pausing points. This avoids threading complexity while still
-        providing a hard ceiling on sub-agent runtime.
+        The loop keeps the time limit itself, and returns what it has when the time is up.
 
         Args:
-            loop:       The configured ExecutionLoop instance.
-            start_time: The monotonic timestamp when execution began.
+            loop: The configured ExecutionLoop instance.
 
         Returns:
             The final textual response from the sub-agent.
 
         Raises:
-            TimeoutError: If wall-clock time exceeds timeout_seconds.
+            TimeoutError: Nobody waits for the result, or no time is left to get one.
             AgentException: If the iteration limit is exceeded.
         """
-        # Wrap the on_event callback to inject timeout checks
+        if self._timeout_seconds <= 0:  # The loop would read it as "no limit".
+            raise TimeoutError("No time was left for this task")
         original_event = self._on_event
+        terms = delegation_terms()
 
-        def _timeout_aware_event(*args: Any, **kwargs: Any) -> None:
-            elapsed = time.monotonic() - start_time
-            if elapsed > self._timeout_seconds:
-                raise TimeoutError(
-                    f"Sub-agent '{self._role}' exceeded timeout: "
-                    f"{elapsed:.1f}s > {self._timeout_seconds:.0f}s"
-                )
+        def _event_while_awaited(*args: Any, **kwargs: Any) -> None:
+            terms.raise_if_given_up(str(args[0]))
             original_event(*args, **kwargs)
 
-        loop.on_event = _timeout_aware_event
+        loop.on_event = _event_while_awaited
 
         return loop.run(max_iterations=self._max_iterations)
 
@@ -810,7 +895,8 @@ class SubAgentRuntime:
     def _count_iterations(memory: SubAgentMemory) -> int:
         """Count the number of ReAct iterations from the message history.
 
-        Each iteration corresponds to one assistant message in the history.
+        Each iteration corresponds to one assistant message in the history. A note that says
+        where the turn ended isn't one.
 
         Args:
             memory: The sub-agent's memory manager.
@@ -818,7 +904,8 @@ class SubAgentRuntime:
         Returns:
             The number of assistant turns (iterations).
         """
-        return sum(1 for msg in memory.history if msg.role == "assistant")
+        answers = [msg.content for msg in memory.history if msg.role == "assistant"]
+        return sum(_turn_outcome.is_from_model(content) for content in answers)
 
     @staticmethod
     def _estimate_tokens_from_memory(memory: SubAgentMemory) -> int:

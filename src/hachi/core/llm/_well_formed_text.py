@@ -92,16 +92,13 @@ def stream_well_formed(
             message.content = repaired
     stream = client.generate_stream(messages=messages, **repair_json(options))
     decoder = codecs.getincrementaldecoder(_UTF16)("replace")
-    try:
-        while True:
-            try:
-                delta = next(stream)
-            except StopIteration as end:
-                response: LLMResponse | None = end.value
-                break
-            yield decoder.decode(delta.encode(_UTF16, "surrogatepass"))
-    finally:
-        stream.close()
+    while True:
+        try:
+            delta = next(stream)
+        except StopIteration as end:
+            response: LLMResponse | None = end.value
+            break
+        yield decoder.decode(delta.encode(_UTF16, "surrogatepass"))
     if unfinished := decoder.decode(b"", final=True):
         yield unfinished
     if response is not None:
