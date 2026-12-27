@@ -3823,6 +3823,14 @@ for (const logo of logos) {
 - Avoid: a command that deletes saved data names what it is about to delete, and asks first.
 - Locked by: `tests/unit/cli/test_reauth.py`.
 
+### BB-371: Background jobs that outlast worker stop hit a closed SQLite connection and ran twice
+
+- Symptom: when a running job finished after `ResidentWorkerThread.stop()` timed out and `SQLiteJobQueue.shutdown()` closed `_db_conn`, `JobWorker.execute_one()` raised `sqlite3.ProgrammingError: Cannot operate on a closed database.`, logged a traceback, left the job `running`, and caused the next start to run it again.
+- Root cause: `SQLiteJobQueue.update_status()` and `update_attempt()` always used the persistent `_db_conn` that `shutdown()` had already closed, and `ResidentWorkerThread._run()` also invoked `_maybe_sweep()` after `stop()` woke `_stop_event.wait()`.
+- Fix: tracked `_closed` on `SQLiteJobQueue`, refused new claims after shutdown while persisting terminal status and retry updates from in-flight jobs over a short-lived connection in `src/hachi/jobs/queue/_sqlite.py`, and skipped `_maybe_sweep()` once `_stop_event` is set in `src/hachi/jobs/queue/_worker.py`.
+- Avoid: let in-flight worker completion writes handle a closed persistent queue connection cleanly instead of raising `ProgrammingError` during shutdown, and don't trigger idle sweeps after `_stop_event` is set.
+- Locked by: `tests/test_p2_02_job_queue.py` (`test_job_finishing_after_stop_and_shutdown_saves_result_and_runs_once`, `test_failing_job_after_stop_and_shutdown_persists_retry_without_error`, `test_func_job_finishing_after_stop_and_shutdown_logs_no_error`, `test_late_retry_after_shutdown_does_not_clobber_second_queue_claim`, `test_late_result_after_shutdown_respects_second_queue_ownership`).
+
 ### BB-1400: `--repl` silently ignored `--continue` and `--resume`
 
 - Symptom: running `hachi run --repl --continue`, `hachi run --repl --resume`, `hachi --repl --continue`, or `hachi --repl --resume` always started a fresh conversation instead of resuming the selected session.
