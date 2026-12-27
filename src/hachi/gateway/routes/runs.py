@@ -189,10 +189,8 @@ def _add_control_routes(
                 detail=f"Run {run_id!r} is {run.status.value!r}, not 'waiting'",
             )
 
-        # Resolve via WaitConditionRegistry (idempotent)
-        registry = get_wait_registry()
-        wake_key = run.wait.key if run.wait else run_id
-        registry.resolve(wake_key, result_payload)
+        # Disarm only this run so other runs on the same wait key stay armed.
+        get_wait_registry().disarm(run_id)
 
         try:
             await _dispatch_wake(control_plane, run, result_payload)

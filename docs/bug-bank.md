@@ -11458,6 +11458,15 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
 
+### BB-1452: Tasks that waited for an event never went on
+
+- Symptom: A durable run suspended on `WaitKind.EVENT` never woke when its event was published.
+  When two runs waited on the same event pattern, arming the second run replaced the first, and after a later session replaced the process event bus the bridge stopped hearing events.
+- Root cause: Nothing subscribed `EventBus` events to `WaitKind.EVENT` patterns, `WaitConditionRegistry` stored one run per key, and the bridge listened only to the first bus.
+- Fix: `EventWaitBridge` in `src/hachi/gateway/run_wakes.py` listens on every bus that `boot_agent` creates, including when `_boot_gateway_durable_runs` starts it at gateway boot, `WaitConditionRegistry` keeps every run armed on a key, and each wake goes through `wake_job` so the job carries `session_id`.
+- Avoid: Keep every waiter armed on a shared key, and attach the event wait bridge to every bus a session opens.
+- Locked by: `tests/test_event_waits.py`.
+
 ### BB-1453: A quiet gateway SSE turn polled about 20 times a second
 
 - Symptom: While a turn ran and the model was quiet, `session_event_stream` read the session event log every 50 ms.
