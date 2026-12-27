@@ -462,10 +462,12 @@ def test_notifier_windows_user_content_via_env_vars_not_interpolated() -> None:
 
 def test_notifier_prewarm_does_not_block(tmp_path: Path) -> None:
     """DesktopNotifier constructor must return before the prewarm call ends on Windows."""
+    started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def _slow_runner(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:  # type: ignore[override]
+        started.set()
         release.wait(timeout=5)
         finished.set()
         return subprocess.CompletedProcess(cmd, 0)
@@ -479,6 +481,7 @@ def test_notifier_prewarm_does_not_block(tmp_path: Path) -> None:
             DesktopNotifier(prewarm=True)
 
         assert not finished.is_set(), "the constructor waited for the prewarm call to end"
+        assert started.wait(timeout=5), "the prewarm call never ran"
     finally:
         release.set()
 
