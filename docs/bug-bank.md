@@ -11428,6 +11428,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't rely on a signal to interrupt a long sleep or wait, because another thread can get it.
 - Locked by: `test_signals_that_another_thread_gets_end_the_wait_soon` in `tests/integration/test_stop_signals.py`.
 
+### BB-1449: Gmail replies were refused, or went to the wrong address
+
+- Symptom: `google_reply_thread` refused any thread whose last message has a name in its From header, such as `Sam Lee <sam@example.com>`.
+  When the user had written last, it picked the user as the recipient, and it ignored `Reply-To`.
+- Root cause: `reply_thread` took the From header of the last message, even one that the user had sent, and passed the whole header to a validator that accepts only a bare address.
+  The tests used `bob@example.com` as the header, so they passed.
+- Fix: It answers a message that the user sent at its To header, and any other at `Reply-To` or else From, and reads the addresses out of the header with `getaddresses`.
+- Avoid: Parse an address header before you validate it or send to it, and test with a header that has a name in it.
+- Locked by: `tests/unit/integrations/test_gmail_reply_recipient.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
