@@ -2822,10 +2822,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: validate control chars/newlines before writing `.og` templates, enforce `PermissionGate` interpreter and action checks when registering MCP servers, and mark agent-authored MCP nodes untrusted so `_configure_mcp_servers` requires explicit allowlisting or `unrestricted` tier.
 - Locked by: `tests/test_mcp_trust_security.py::TestAddMcpServerSecurityBoundaries` and `tests/test_mcp_trust_security.py::TestAgentAuthoredMcpBootTrust`.
 
-
-
-
-
 ### BB-253: Interrupted file uploads left stale metadata rows and temp blobs
 
 - Symptom: Scanner exceptions left metadata stuck at `received`, storage write errors left metadata stuck at `validated` without a blob, failed re-uploads downgraded healthy records, failed `LocalStorageProvider.put` calls leaked `.tmp_*.part` files, and `GET /files/{id}/content` could serve `failed` records.
@@ -2834,9 +2830,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: Never mark file metadata `validated` or `stored` before the blob write succeeds, and always unlink temporary `.part` files after closing them on error.
 - Locked by: `tests/test_file_lifecycle_consistency.py`.
 
-
-
-
 ### BB-254: File uploads duplicated full payloads in memory during ingest
 
 - Symptom: Concurrent file uploads multiplied RAM consumption because `POST /files` read up to `max_size_bytes + 1` into memory and `FilePipeline._sha256_stream` copied the stream again into a `BytesIO` and `.getvalue()` buffer.
@@ -2844,8 +2837,6 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Fix: Added `spool_and_hash` and `FileTooLargeError` in `src/hachi/core/storage/_file_spool.py`, updated `FilePipeline.ingest` to hash, scan, and store via streaming chunks, and updated `POST /files` to pass `file.file` directly without calling `file.read(max_bytes + 1)`.
 - Avoid: Never buffer an entire uploaded file into `bytes` or `BytesIO` in gateway routes or `FilePipeline`; stream in fixed chunks with `spool_and_hash`.
 - Locked by: `tests/test_file_upload_streaming_memory.py`.
-
-
 
 ### BB-255: `browser_screenshot` bypassed `PermissionGate` write, allowed-path, and blocked-path checks
 
@@ -3822,6 +3813,31 @@ for (const logo of logos) {
 - Fix: added `_client_pool` to `ModelRouter` in `src/hachi/core/llm/_routing/router.py` (persisting across `new_turn()` and clearing on `apply_snapshot()`); added optional `registry_name` to `OpenAICompatProvider` (`src/hachi/core/providers/openai_compat_provider.py`) and `AnthropicProvider` (`src/hachi/core/providers/anthropic_provider.py`) wired from `ProviderRegistry.from_config()` (`src/hachi/core/providers/registry.py`); and replaced the 7 s blind sleep in `StdioTransport._start_inner()` (`src/hachi/core/mcp/_client.py`) with a bounded 0.15 s startup-crash probe.
 - Avoid: keep raw LLM client connection pools alive across `ModelRouter.new_turn()` (invalidate only on `apply_snapshot()`), register named providers under their configured names rather than collapsing by `kind`, and never put multi-second blind `time.sleep` calls in MCP stdio startup when JSON-RPC handshake timeout already bounds readiness.
 - Locked by: `tests/test_http_pool_named_providers_and_mcp_readiness.py`.
+### BB-369: The CLI saved one-shot schedules that were already due
+
+- Symptom: `hachi schedule add --at` accepted a past time and the next scheduler tick ran the task.
+- Root cause: the CLI passed the time to the scheduler, which checked the format but allowed tasks that were already due.
+- Fix: compare the parsed time with the current time before adding the schedule and show the current UTC and local times on rejection.
+- Avoid: check that a one-shot time is in the future at the CLI boundary before saving it.
+- Locked by: `tests/test_cli_schedule.py` (`test_add_rejects_past_time_without_saving`).
+
+### BB-370: `hachi reauth` deleted your model provider's key without asking
+
+- Symptom: `hachi reauth` spoke of integration tokens only, but it deleted every saved key, so no chat worked afterward.
+  It didn't ask first, and it didn't say what it had deleted.
+- Root cause: the command called `CredentialVault.clear_all`, which deletes every recorded name, while its help and its closing message described only some of them.
+- Fix: the command lists each name with the store that holds it, asks before it deletes, and takes `--yes` for scripts.
+  Its help and its closing message now say that every key goes.
+- Avoid: a command that deletes saved data names what it is about to delete, and asks first.
+- Locked by: `tests/unit/cli/test_reauth.py`.
+
+### BB-1400: `--repl` silently ignored `--continue` and `--resume`
+
+- Symptom: running `hachi run --repl --continue`, `hachi run --repl --resume`, `hachi --repl --continue`, or `hachi --repl --resume` always started a fresh conversation instead of resuming the selected session.
+- Root cause: `_launch_assistant` in `src/hachi/cli/launch.py` branched into `_run_repl()` before calling `_resolve_resume_target(resume=resume, continue_latest=continue_latest)`, and `_run_repl` did not accept or forward `resume_session_id` to `boot_agent`.
+- Fix: resolved `resume_id` before branching on `repl`, added `resume_session_id: str | None = None` to `_run_repl`, and passed `resume_session_id=resume_id` through to `boot_agent`.
+- Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
+- Locked by: `tests/unit/cli/test_repl_resume.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
