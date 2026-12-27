@@ -48,7 +48,7 @@ def _open_each(name: str, root: Path, start: Barrier) -> None:
 def test_processes_that_start_together_can_all_open_a_new_database(
     name: str, tmp_path: Path
 ) -> None:
-    """BB-394: one of them failed with "database is locked" or "table already exists"."""
+    """BB-1428: one of them failed with "database is locked" or "table already exists"."""
     context = multiprocessing.get_context("spawn")
     start = context.Barrier(_PROCESSES)
     processes = [

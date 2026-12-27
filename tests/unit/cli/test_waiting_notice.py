@@ -1,4 +1,4 @@
-"""The notice that ``hachi run`` shows while the model is silent (BB-356)."""
+"""The notice that ``hachi run`` shows while the model is silent (BB-1408)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ NEVER = 3600.0
 
 
 def test_long_silence_is_announced_again_and_again() -> None:
-    """BB-356: ``hachi run`` showed nothing for three minutes."""
+    """BB-1408: ``hachi run`` showed nothing for three minutes."""
     said: queue.Queue[str] = queue.Queue()
 
     with WaitingNotice(said.put, first_after=SOON, repeat_every=SOON) as notice:

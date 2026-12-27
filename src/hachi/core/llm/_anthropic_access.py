@@ -44,7 +44,7 @@ def resolve_anthropic_access(
     """Return the key, and the server's address when it isn't Anthropic's own.
 
     A key that the settings name wins over ``ANTHROPIC_API_KEY``, which only goes to the
-    server it belongs to (BB-383).
+    server it belongs to (BB-1434).
 
     Args:
         names: The names from the settings.

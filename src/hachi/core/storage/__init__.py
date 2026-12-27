@@ -27,6 +27,14 @@ if TYPE_CHECKING:
         set_aside_database,
     )
     from hachi.core.storage._file_lock import file_lock
+    from hachi.core.storage._file_scanner import (
+        ClamAVCommandScanner,
+        RejectAllScanner,
+        ScannerConfigurationError,
+        ScannerExecutionError,
+        ScanStatus,
+        resolve_scanner,
+    )
     from hachi.core.storage._file_spool import FileTooLargeError
     from hachi.core.storage._files import (
         ContentExtractor,
@@ -63,6 +71,12 @@ _EXPORTS = {
     "is_damaged_database": "_damaged_databases",
     "set_aside_database": "_damaged_databases",
     "file_lock": "_file_lock",
+    "ClamAVCommandScanner": "_file_scanner",
+    "RejectAllScanner": "_file_scanner",
+    "ScanStatus": "_file_scanner",
+    "ScannerConfigurationError": "_file_scanner",
+    "ScannerExecutionError": "_file_scanner",
+    "resolve_scanner": "_file_scanner",
     "FileTooLargeError": "_file_spool",
     "ContentExtractor": "_files",
     "FileMeta": "_files",
@@ -89,6 +103,7 @@ __all__ = [
     "FTS_TOKENIZER",
     "CheckpointManager",
     "ChecksumError",
+    "ClamAVCommandScanner",
     "ContentExtractor",
     "FileMeta",
     "FileMetaStore",
@@ -96,7 +111,11 @@ __all__ = [
     "FileTooLargeError",
     "LocalStorageProvider",
     "NoOpScanner",
+    "RejectAllScanner",
     "ScanResult",
+    "ScanStatus",
+    "ScannerConfigurationError",
+    "ScannerExecutionError",
     "StorageProvider",
     "VirusScanHook",
     "_build_extractor_chain",
@@ -113,6 +132,7 @@ __all__ = [
     "match_any_word",
     "quarantine_corrupt_file",
     "read_words",
+    "resolve_scanner",
     "set_aside_database",
     "split_unspaced",
     "split_unspaced_words",

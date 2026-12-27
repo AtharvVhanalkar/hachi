@@ -43,7 +43,7 @@ def log_turn(
     session_id: str,
     memory: MemoryManager,
     provider: MemoryProvider | None,
-) -> None:
+) -> int | None:
     """Save a turn's messages, and let the memory learn from what the user typed.
 
     A turn in which the user made Hachi forget something isn't learned from, because its
@@ -55,17 +55,21 @@ def log_turn(
         session_id: The conversation.
         memory: The conversation's memory, which queues the search for facts.
         provider: The memory backend, if there is one.
+
+    Returns:
+        The row of the turn's message, or None if it wasn't stored.
     """
-    store.log_message(session_id, "user", turn.message)
+    message_id = store.log_message(session_id, "user", turn.message)
     store.log_message(session_id, "assistant", turn.answer, model=turn.model or None)
     store.turns.names.name_newest(session_id, turn.turn_id)
     typed_id = store.turns.record_origin(session_id, surface=turn.surface, tools=turn.tools)
     if typed_id is None:
-        return
+        return message_id
     if turn.changes.has_forgotten:
         store.turns.forget(session_id, typed_id)
-        return
+        return message_id
     if provider is not None:
         for fact_id in turn.changes.saved:
             provider.add_fact_source(fact_id, FactSource(session_id, typed_id))
     memory.queue_fact_extraction(turn.message, session_id=session_id, message_id=typed_id)
+    return message_id

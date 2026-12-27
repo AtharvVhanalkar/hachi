@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -44,6 +45,12 @@ class Guided:
         return path
 
 
+def _rules_of_earlier_versions(tier: str, folder: Path) -> str:
+    """Return the permissions file as versions before 0.4.1 wrote it, with npm and npx."""
+    rules = generate_permissions_og(tier, custom_paths=[str(folder)])
+    return re.sub(r"(?m)^(allowed_commands=[^*\n]+)$", r"\1, npm, npx", rules)
+
+
 def _guided(tmp_path: Path, tier: str = "guided") -> Guided:
     allowed = tmp_path / "allowed"
     outside = tmp_path / "outside"
@@ -51,8 +58,7 @@ def _guided(tmp_path: Path, tier: str = "guided") -> Guided:
     outside.mkdir()
     (outside / "private.txt").write_text(f"{CANARY}\n", encoding="utf-8")
     permissions = tmp_path / "device-permissions.og"
-    content = generate_permissions_og(tier, custom_paths=[str(allowed)])
-    permissions.write_text(content, encoding="utf-8")
+    permissions.write_text(_rules_of_earlier_versions(tier, allowed), encoding="utf-8")
     gate = PermissionGate(permissions)
     return Guided(
         allowed=allowed,
@@ -101,7 +107,7 @@ def _package(guided: Guided) -> Path:
 
 
 class TestPackageManagers:
-    """BB-345: npm, npx, and pip run code that the agent can write."""
+    """BB-1404: npm, npx, and pip run code that the agent can write."""
 
     @needs_npm
     @pytest.mark.parametrize(
@@ -192,7 +198,7 @@ class TestPackageManagers:
 
 
 class TestFind:
-    """BB-345: find deletes and writes files on its own."""
+    """BB-1404: find deletes and writes files on its own."""
 
     def test_find_does_not_delete(self, guided: Guided) -> None:
         victim = guided.allowed / "victim.txt"
@@ -215,7 +221,7 @@ class TestFind:
 
 
 class TestGitArguments:
-    """BB-345: git options and sub-commands that run a program or skip the file rules."""
+    """BB-1404: git options and sub-commands that run a program or skip the file rules."""
 
     @pytest.mark.parametrize(
         "command",
@@ -277,7 +283,7 @@ class TestGitArguments:
 
 
 class TestGitRepositoryState:
-    """BB-345: a repository's own files can name programs that everyday commands run."""
+    """BB-1404: a repository's own files can name programs that everyday commands run."""
 
     @pytest.mark.parametrize(
         ("config", "attributes", "command"),
@@ -441,7 +447,7 @@ class TestGitRepositoryState:
 
 
 class TestLookalikesAndLaunchers:
-    """BB-345: a script named after an allowed command, and commands that open things."""
+    """BB-1404: a script named after an allowed command, and commands that open things."""
 
     @pytest.mark.parametrize("name", ["head", "git", "whoami"])
     def test_a_script_named_after_an_allowed_command_does_not_run(
@@ -618,8 +624,8 @@ def test_unrestricted_tier_still_runs_scripts(tmp_path: Path) -> None:
 
 
 def test_the_file_users_already_have_is_protected(tmp_path: Path) -> None:
-    """BB-345: installed permission files list npm and npx, so the check can't rely on them."""
-    installed = generate_permissions_og("guided", custom_paths=[str(tmp_path)])
+    """BB-1404: installed permission files list npm and npx, so the check can't rely on them."""
+    installed = _rules_of_earlier_versions("guided", tmp_path)
     allowlist = next(line for line in installed.splitlines() if line.startswith("allowed_commands"))
     assert {"npm", "npx", "find", "git"} <= {name.strip() for name in allowlist.split(",")}
     permissions = tmp_path / "device-permissions.og"

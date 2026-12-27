@@ -1,7 +1,7 @@
 """Which server gets the user's recordings and text for speech, and with which key.
 
 The user chooses it with a key for speech, or else by the OpenAI-compatible provider that
-their settings name for chat. A key that is only in the environment isn't a choice (BB-382).
+their settings name for chat. A key that is only in the environment isn't a choice (BB-1433).
 """
 
 from __future__ import annotations

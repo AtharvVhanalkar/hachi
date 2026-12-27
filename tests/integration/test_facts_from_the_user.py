@@ -73,7 +73,7 @@ def session(isolated_hachi_home: Path, boot: BootSession) -> AgentSession:  # no
 
 
 def test_facts_are_looked_for_only_in_what_the_user_typed(session: AgentSession) -> None:
-    """BB-391: the answer was read for facts too, and it repeats what a file says."""
+    """BB-1429: the answer was read for facts too, and it repeats what a file says."""
     session.loop.llm_client = _Scripted(_READ_A_FILE, f"The file says that {_PLANTED}")
 
     session.chat("I live in Pune. What does ~/Documents/team.md say?")
@@ -111,7 +111,7 @@ def test_text_that_the_user_did_not_type_is_not_read_for_facts(
 
 
 def test_a_fact_names_the_conversation_it_came_from(session: AgentSession) -> None:
-    """BB-393: it named none, so nothing could tell it from a fact the user asked to save."""
+    """BB-1431: it named none, so nothing could tell it from a fact the user asked to save."""
     session.loop.llm_client = _Scripted("Noted.")
     session.chat("By the way, I live in Pune.")
     [job] = _fact_jobs()
@@ -128,7 +128,7 @@ def test_a_fact_names_the_conversation_it_came_from(session: AgentSession) -> No
 
 
 def test_a_digest_leaves_out_answers_that_can_repeat_a_file(session: AgentSession) -> None:
-    """BB-391: a later conversation recalled the file's text as something Hachi knew."""
+    """BB-1429: a later conversation recalled the file's text as something Hachi knew."""
     session.loop.llm_client = _Scripted(
         "Pune is in Maharashtra.", _READ_A_FILE, f"It says that {_PLANTED}", f"Yes, {_PLANTED}"
     )
@@ -162,7 +162,7 @@ def test_a_channel_message_is_not_taken_for_the_users_own(
     isolated_hachi_home: Path,  # noqa: ARG001
     boot: BootSession,
 ) -> None:
-    """BB-392: what anyone wrote to the bot was saved as if the user had typed it."""
+    """BB-1430: what anyone wrote to the bot was saved as if the user had typed it."""
     channel_agent = boot()
     channel_agent.loop.llm_client = _Scripted("Noted.")
     runner = GatewaySessionRunner(lambda: channel_agent)
