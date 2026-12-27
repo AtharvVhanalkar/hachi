@@ -538,6 +538,8 @@ def shutdown_session_resources(
                 session_id,
                 exc_info=True,
             )
+        # The store can stay open, but this agent no longer has the conversation.
+        _close_optional(session, "_release_conversation", "conversation release")
 
     if getattr(session, "_owns_job_queue", True):
         _close_optional(getattr(session, "_job_queue", None), "shutdown", "session job_queue")
@@ -570,6 +572,14 @@ def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:
         definitions = getattr(inst, "mcp_definitions", None)
         if isinstance(definitions, dict):
             definitions.clear()
+
+
+def close_own_queue(queue: JobQueue) -> None:
+    """Close the job queue of an agent that has ended, unless the whole process uses it."""
+    with _LOCK:
+        is_shared = any(shared.job_queue is queue for shared in _INSTANCES.values())
+    if not is_shared:
+        queue.shutdown()
 
 
 def resolve_wake_job_queue(control_plane: GatewayControlPlane | None = None) -> JobQueue | None:

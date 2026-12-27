@@ -570,6 +570,25 @@ class SQLiteJobQueue(JobQueue):
         logger.info("SQLiteJobQueue: re-drove %d dead-letter job(s)", count)
         return count
 
+    def discard_pending_func_jobs(self, session_id: str) -> int:
+        """Drop the queued in-process callables of a session that has ended."""
+        with self._lock:
+            if self._closed:
+                return 0
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT job_id FROM jobs WHERE status = 'pending' AND owner_id = ? "
+                    "AND handler_name = '' AND (session_id = ? "
+                    "OR json_extract(payload, '$.session_id') = ?)",
+                    (self._instance_id, session_id, session_id),
+                ).fetchall()
+                job_ids = [str(row[0]) for row in rows]
+                for job_id in job_ids:
+                    conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+            for job_id in job_ids:
+                self._func_table.pop(job_id, None)
+        return len(job_ids)
+
     def forget_session(self, session_id: str, message_id: int | None = None) -> int:
         """Delete the jobs that hold text of a session, because the user took it back."""
         with self._conn() as conn:

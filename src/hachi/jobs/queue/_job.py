@@ -150,6 +150,17 @@ class JobQueue(ABC):
             The number of jobs re-queued.
         """
 
+    def discard_pending_func_jobs(self, session_id: str) -> int:
+        """Drop the queued in-process callables of a session that has ended.
+
+        Args:
+            session_id: The session whose queued callables are no longer useful.
+
+        Returns:
+            How many jobs were dropped.
+        """
+        return 0
+
     @abstractmethod
     def forget_session(self, session_id: str, message_id: int | None = None) -> int:
         """Delete the jobs that hold text of a session, because the user took it back.

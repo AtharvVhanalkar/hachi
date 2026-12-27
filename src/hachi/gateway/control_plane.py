@@ -390,6 +390,8 @@ class GatewayControlPlane:
             history=tuple(history),
         )
 
+        if self.saved_sessions is not None:
+            self.saved_sessions.make_room()
         with self._connections_lock:
             evicted = self._lifecycle.pop_expired_idle_sessions(
                 self._connections, self._api_sessions
@@ -505,6 +507,9 @@ class GatewayControlPlane:
             raise GatewayProtocolError("session_id is required")
         with self._connections_lock:
             known_live = normalized_session_id in self._connections
+            if known_live:  # The one used last comes last.
+                used = self._connections.pop(normalized_session_id)
+                self._connections[normalized_session_id] = used
         if not known_live:
             # Distinguish a known-but-expired session (has history in SQLite)
             # from a garbage id so the frontend can recover gracefully.
@@ -554,6 +559,27 @@ class GatewayControlPlane:
                 behavior.
         """
         with self._lifecycle.key_lock(session_key):
+            with self._connections_lock:
+                session_id = self._api_sessions.get(session_key)
+                known = bool(session_id and session_id in self._connections)
+            if session_id and not known and self.saved_sessions is not None:
+                # It can rest (BB-702).
+                self.saved_sessions.resume(session_id, owner_token_hash)
+                known = self.saved_sessions.is_live(session_id)
+            if not known:
+                created = self.create_session(
+                    client_id=f"api:{session_key}",
+                    surface="api",
+                    protocol_version=PROTOCOL_VERSION,
+                    capabilities=[],
+                )
+                session_id = created["session_id"]
+                with self._connections_lock:
+                    self._api_sessions[session_key] = session_id
+                # Stamp ownership immediately, mirroring the /sessions create route;
+                # the sessions of channel senders must not be ownerless.
+                if owner_token_hash is not None:
+                    self.set_session_owner(session_id, owner_token_hash)
             with self._connections_lock:
                 session_id = self._api_sessions.get(session_key)
                 known = bool(session_id and session_id in self._connections)

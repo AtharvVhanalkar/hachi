@@ -7472,6 +7472,138 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: That answer counts as one of a model that declines (BB-650), with the filter's reason.
 - Avoid: Read the code of an error before you treat all errors with one status alike.
 - Locked by: the `filter` cases in `tests/integration/test_declined_answers.py`.
+### BB-680: A setting that was saved during a resumed task left half of the old agent running
+
+- Symptom: After you saved a setting or closed the chat while a resumed task ran, the log said `Agent shutdown failed` and `cannot join current thread`.
+  The tool servers, threads, and open files of the old agent stayed, and a closed chat got no end and no digest.
+- Root cause: A resumed task runs in the agent's own job worker, and the end of its turn shuts a replaced or closed agent down from that thread.
+  `ResidentWorkerThread.stop` then waited for its own thread, which raises, so no later step of the shutdown ran.
+- Fix: `stop` returns at once when the worker's own thread calls it, and the thread ends after the job.
+- Avoid: A job can end the agent that runs it, so nothing in a shutdown may wait for the thread that calls it.
+  Test a job through the real worker, not from a thread of the test.
+- Locked by: `tests/integration/test_woken_tasks.py`.
+
+### BB-681: A resumed task that was cut off was lost, or passed for done
+
+- Symptom: You approved a task, and something cut it off.
+  After a crash it stayed `running` for good, after a stop, a shutdown, or a spending cap that refused every call it was `completed`, and after a failed model call it was `failed`.
+  Another wake got a 409, so the approved work was lost.
+- Root cause: `resume_run` never read how the turn ended, and nothing noticed a run whose process was gone.
+- Fix: Only a turn that finished, or that suspended the task again, completes the run.
+  After any other end the run is `waiting` again, and its `detail` says why.
+  Hachi doesn't repeat it by itself, because the turn can have done a part of the task: a job that is left over does nothing, and the next wake tells the model to check what is done.
+  The process that carries a run on holds a mark (`LiveMarks`), which the system removes when the process ends, so a `running` run without one was lost.
+  Each change of a run's state (`RunStateStore.replace`) needs the state that was read before, so a run that you cancelled in the meantime stays cancelled.
+- Avoid: Read how a turn ended (`read_ending`) before you call its task done.
+  A state that means "in progress" needs a sign of life from the process that set it.
+- Locked by: `tests/integration/test_woken_tasks.py`, `tests/unit/core/storage/test_live_marks.py`, and `test_a_database_without_the_detail_column_is_upgraded`.
+
+### BB-682: Waking a task in a closed chat ran a paid turn that nobody could read
+
+- Symptom: After you closed a chat, a wake of its task got `waking`, and the model did the task and was paid.
+  The chat refuses messages, so nobody could answer it or stop it there.
+- Root cause: Closing a chat is final everywhere in the gateway, but the wake route and `resume_run` never looked at it.
+- Fix: The wake gets a 409 that says so, and cancels the run.
+  If the chat is closed after the wake, the run ends as `cancelled`, and an agent that was just starting for it is shut down again (`rehydrate_session`).
+- Avoid: Whatever starts a turn in a saved chat has to check that the chat wasn't closed, before it starts and again when its agent is ready.
+- Locked by: `tests/integration/test_woken_tasks.py`.
+
+### BB-683: Deleting a chat during its resumed task left the task behind
+
+- Symptom: You deleted a chat while its resumed task ran.
+  The task stayed on the Work screen, and the reason that the model wrote for it, with names from the chat, stayed in `runs.db`.
+- Root cause: The end of the task saved the run with an insert, which brought the deleted row back after everything was cleaned up.
+- Fix: `RunStateStore.replace` changes a run only if it is still there.
+- Avoid: Work that ends later may update what it started from, and never insert it again.
+- Locked by: `test_a_chat_that_is_deleted_during_a_woken_task_leaves_nothing_of_it`.
+
+### BB-684: With a second Hachi open, the wrong one carried on a resumed task
+
+- Symptom: The gateway and the full-screen chat, or `hachi run --repl`, ran on one home, and you woke a task of the gateway's open chat.
+  Often the full-screen chat did the task, so the gateway's model didn't know about it at the next message, and quitting the full-screen chat ended the gateway's chat.
+  `hachi run --repl` can't carry on tasks, but it took the job, used up its three attempts, and the task was never done.
+- Root cause: Every worker of every process takes any named job from the shared queue.
+- Fix: A job's handler can have a rule for who may run it (`may_run` in `JobRegistry.register`), and a worker leaves the jobs that aren't for its process.
+  A process may carry on a task if it serves chats, isn't stopping, and no other gateway session has the chat open.
+  An open chat is a mark of its process (`SessionLinks.hold`), so the task goes to another Hachi as soon as that process ends, however it ends.
+- Avoid: Before a worker takes a job from the shared queue, check that its process can do the job, and that no other process holds what the job changes.
+- Locked by: `tests/integration/test_wakes_in_two_processes.py`.
+
+### BB-685: A task that waited for a time never went on
+
+- Symptom: The model suspended a task until 17:00, and nothing happened at 17:00, with and without `[jobs] durable_handlers`.
+  It also got no answer when it gave a time such as `tomorrow`.
+- Root cause: The sweep wakes only runs with a `timeout_at`, and nothing ever set one.
+- Fix: A wait for a time queues its wake at once, for that time (`timed_wake_job`), so it survives a restart and needs no setting.
+  Every gateway starts a worker at its start, so the task goes on even if no chat is open by then.
+  `core_suspend_workflow` refuses a time that it can't read or that is over, and says what is wrong.
+- Avoid: Test a promise that a tool makes to the model from the call to the effect.
+- Locked by: `tests/integration/test_timed_waits.py` and `tests/unit/core/runtime/test_wake_times.py`.
+
+### BB-686: A chat found its own summary among the past conversations
+
+- Symptom: After a restart, or while `hachi run` worked beside an open chat, the chat's model got a summary of the same chat as a past session.
+  After a kill, that summary lacked what was said since it was written.
+- Root cause: The start of every Hachi saved a digest for each conversation without an end, also for one that another process had open.
+  A digest that exists isn't written again after a kill.
+  The search for digests didn't leave out the conversation that asked.
+- Fix: `save_missing_episodes` skips a conversation that another process has open, and `add_episodes` leaves out the digest of the conversation that asks.
+- Avoid: What is recalled from past conversations never includes the one that asks.
+- Locked by: `tests/integration/test_digests_after_a_kill.py`.
+
+### BB-702: After 48 to 100 chats, the gateway refused every new one until a restart
+
+- Symptom: With the 256 open files that macOS gives a program, the gateway answered with error 500 from the 48th chat on.
+  With more files allowed, it refused the 101st chat with "Maximum active sessions reached (100)".
+  At 99 chats it held 767 MB of memory and 514 files, and used 6% of a CPU core while nobody wrote anything.
+- Root cause: A chat kept its agent until the client closed the chat, and the web UI never does that.
+  The memory of an agent that had ended stayed too, because its parts refer to each other and Python's garbage collector rarely ran.
+- Fix: Before a chat opens, the chats that were quiet the longest rest, so that 20 keep their agents (`SavedSessions.make_room`).
+  The next message starts the agent again, as after a restart, and streams go on where they were.
+  A chat that answers a message or waits for an approval stays.
+  The runtime runs the garbage collector after every tenth agent that has ended, and the gateway asks for 4,096 open files.
+  After 200 chats it now holds about 340 MB, 122 files, and 45 threads.
+- Avoid: Whatever a client can open and leave needs a limit that Hachi enforces without the client.
+  Open more of them than the limit in a test, and compare files, threads, and memory.
+- Locked by: `tests/integration/test_quiet_chats.py` and `tests/unit/cli/test_open_files.py`.
+
+### BB-703: The gateway wasn't ready any more after its newest chat was closed
+
+- Symptom: You closed or deleted the chat that was opened last, and `/readiness` answered 503 with "resident worker thread is not alive".
+  Docker Compose uses that route as the health check, so the container became unhealthy.
+- Root cause: The check looked at the worker of the agent that started last, and a worker ends with its agent.
+- Fix: The runtime forgets the worker when its agent ends, so the check finds only a worker that ended by itself.
+- Avoid: A check that something is alive has to know when it was ended on purpose.
+- Locked by: `test_the_gateway_stays_ready_when_its_newest_chat_is_closed`.
+
+### BB-704: A closed chat kept the files of its job queue open
+
+- Symptom: Each closed chat, and each saved setting while a chat was open, left two or three files open until the garbage collector ran.
+- Root cause: `AgentSession.shutdown` closed the session store but not the job queue.
+- Fix: The end of the agent closes its queue, unless the whole process uses that one or a job still runs.
+- Avoid: What an agent opens at its start, it closes at its end.
+- Locked by: `test_a_closed_chat_leaves_no_file_open`.
+
+### BB-705: A saved setting made the model forget that a task waits
+
+- Symptom: You saved a setting while a task of the open chat waited, for example for an approval.
+  The model then read `[This message got no answer.]` for the task's message, and could do the first part of the task again.
+- Root cause: The new agent gets what was said without the steps of the turns, and a suspension is only in the result of a tool.
+- Fix: The hand-over turns the result of `core_suspend_workflow` into the reply that is also saved, `[WORKFLOW SUSPENDED]` with the reason.
+- Avoid: Compare what the model reads after a saved setting with what it reads after a restart.
+- Locked by: `test_a_setting_that_is_saved_while_a_task_waits_leaves_the_model_informed`.
+
+### BB-706: A long chat refused every message for good
+
+- Symptom: After many messages, each new one got "Token safety ceiling reached (1,992,000 + up to 8,192 for the next call >= 2,000,000)".
+  Nothing said how to go on, and no setting changed it.
+  With a server that reports no cached tokens, about 50 calls with 40,000 tokens each were enough.
+- Root cause: The ceiling is there to stop a task that goes on by itself without an end, but it counted everything since the chat was opened.
+- Fix: The count starts again when a person sends a message.
+  A task that wakes itself doesn't start it again, and a sub-agent counts with the turn that started it.
+  The notice says how much was used and that another message goes on.
+- Avoid: A limit that nobody set needs a way on, and its message must name it.
+- Locked by: `tests/integration/test_token_ceiling.py`, `test_a_task_that_wakes_itself_again_and_again_ends_at_the_token_ceiling`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

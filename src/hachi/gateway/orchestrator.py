@@ -139,10 +139,12 @@ from hachi.gateway._turn_log import FinishedTurn, is_kept, log_turn
 from hachi.gateway._turn_totals import read_totals
 from hachi.gateway.job_registry import build_job_registry
 from hachi.gateway.mcp_boot import ServerStart, reconcile_mcp_servers, start_side_by_side
+from hachi.gateway.run_wakes import timed_wake_job
 from hachi.gateway.schedule_runs import run_in_chat
 from hachi.gateway.shared_services import (
     ProcessSharedServices,
     open_run_state_store,
+    resolve_session_store,
     shutdown_session_resources,
 )
 from hachi.gateway.skill_library import list_skills, reload_tool_servers
@@ -491,6 +493,7 @@ class AgentSession(TurnRewindMixin):
         self._session_store: SessionStore | None = None
         self._session_id: str | None = None
         self._run: int | None = None
+        self._release_conversation: Callable[[], None] | None = None
         self.surface = "cli"  # Where the session's messages are typed.
         # Auto-title is generated once, from the first turn's exchange.
         self._title_generated: bool = False
@@ -1455,6 +1458,8 @@ class AgentSession(TurnRewindMixin):
             )
             with open_run_state_store() as _run_store:
                 _run_store.upsert(run)
+            if kind is WaitKind.TIME and self._job_queue is not None:
+                self._job_queue.enqueue(timed_wake_job(run, wait.key))
             get_wait_registry().arm(run.run_id, wait)
             self._emit_event(
                 RUN_SUSPENDED,
@@ -1529,7 +1534,7 @@ class AgentSession(TurnRewindMixin):
         turns = self._session_store.turns if self._session_store else None
         recalled = recall_for_message(
             user_input,
-            MemorySources(self._memory_provider, turns, self._episodic_top_k),
+            MemorySources(self._memory_provider, turns, self._episodic_top_k, self._session_id),
             in_context=message_texts(self.memory.history),
             prefetched=self._pop_prefetch(),
         )
@@ -1730,6 +1735,9 @@ class AgentSession(TurnRewindMixin):
                 logger.warning("shutdown: failed to capture episodic summary", exc_info=True)
 
         self._record_last_spend()
+        queue = getattr(self, "_job_queue", None)
+        if queue is not None and self._session_id:
+            queue.discard_pending_func_jobs(self._session_id)
         # End persistent session, owned job queue, and owned MCP pool (skipping shared singletons).
         has_ended = shutdown_session_resources(
             self,
@@ -1980,79 +1988,39 @@ def _boot_recover_runs(
     """Restart-recovery pass for durable runs.
 
     Scans the RunStateStore on boot and:
+    - **RUNNING** runs left by a crash: lets them wait for another wake. A run whose
+      conversation is gone can't be carried on, so it has failed.
     - **WAITING** runs: re-arm each WaitCondition in the in-process registry so
       EVENT/TIME/USER wakes can still fire.
-    - **RUNNING** runs left by a crash: if a ``resume_cursor`` exists, enqueue a
-      ``resume_run`` job to replay from the last turn; otherwise mark as FAILED
-      with a clear message so the operator knows work was lost.
 
     This is best-effort: any exception per run is logged and skipped so one
     corrupt record never blocks a whole boot.
     """
     try:
-        from hachi.core.events import now_iso
         from hachi.core.runtime.state import RunStatus
-        from hachi.jobs import Job, JobStatus
 
         with open_run_state_store() as store:
+            for run in store.put_back_lost_runs():
+                sessions = resolve_session_store()
+                if sessions is not None and sessions.links.find(run.session_id) is None:
+                    gone = "Hachi stopped or crashed during the task, and its conversation is gone."
+                    store.replace(run, run.moved_to(RunStatus.FAILED, gone))
+                    logger.info("_boot_recover_runs: marked crashed run %r as FAILED", run.run_id)
             waiting_runs = store.waiting()
-            for run in waiting_runs:
-                try:
-                    if run.wait is not None:
-                        wait_registry.arm(run.run_id, run.wait)
-                        logger.info(
-                            "_boot_recover_runs: re-armed WAITING run %r (kind=%s key=%s)",
-                            run.run_id,
-                            run.wait.kind.value if run.wait else "?",
-                            run.wait.key if run.wait else "?",
-                        )
-                except Exception:
-                    logger.warning(
-                        "_boot_recover_runs: failed to re-arm run %r", run.run_id, exc_info=True
-                    )
-
-            # Recover RUNNING runs (crashed mid-turn).
-            all_runs = store.list_all(limit=500)
-            for run in all_runs:
-                if run.status != RunStatus.RUNNING:
-                    continue
-                try:
-                    if run.resume_cursor and run.resume_cursor > 0:
-                        job = Job(
-                            job_id="",
-                            name="resume_run_recovery",
-                            handler_name="resume_run",
-                            payload={"run_id": run.run_id, "result": {"reason": "crash_recovery"}},
-                            status=JobStatus.PENDING,
-                            session_id=run.session_id,
-                        )
-                        job_queue.enqueue(job)
-                        logger.info(
-                            "_boot_recover_runs: re-enqueued resume for crashed run %r",
-                            run.run_id,
-                        )
-                    else:
-                        run = run.model_copy(
-                            update={
-                                "status": RunStatus.FAILED,
-                                "payload": {
-                                    **run.payload,
-                                    "error": "Process crashed while RUNNING; no resume cursor",
-                                },
-                                "updated_at": now_iso(),
-                            }
-                        )
-                        store.upsert(run)
-                        logger.info(
-                            "_boot_recover_runs: marked crashed run %r as FAILED (no cursor)",
-                            run.run_id,
-                        )
-                except Exception:
-                    logger.warning(
-                        "_boot_recover_runs: failed to recover RUNNING run %r",
+        for run in waiting_runs:
+            try:
+                if run.wait is not None:
+                    wait_registry.arm(run.run_id, run.wait)
+                    logger.info(
+                        "_boot_recover_runs: re-armed WAITING run %r (kind=%s key=%s)",
                         run.run_id,
-                        exc_info=True,
+                        run.wait.kind.value if run.wait else "?",
+                        run.wait.key if run.wait else "?",
                     )
+            except Exception:
+                logger.warning(
+                    "_boot_recover_runs: failed to re-arm run %r", run.run_id, exc_info=True
+                )
     except Exception:
         logger.warning("_boot_recover_runs: recovery pass failed", exc_info=True)
 

@@ -273,6 +273,9 @@ Chats and sub-agents that work at the same time can therefore pass a cap togethe
   With the default `agent.max_tokens` of 8192, the first call of a session can use about 18,000 tokens, which is about $0.01 on `claude-haiku-5-5` and $0.27 on `claude-opus-4-8`.
   The refusal names the cap, what is spent, and the estimate.
   Raise the cap or lower `agent.max_tokens`, then start a new session.
+- Without any cap, Hachi still stops a task that has used 2,000,000 tokens since your last message.
+  Tokens that the provider read from its cache don't count.
+  Send another message, such as "continue", to go on.
 - A cost cap needs a model with a known price.
   Hachi counts any other model as $0 and warns once per session and model that the cost cap can't stop it.
   Set `max_session_tokens` or `max_turn_tokens` for that model instead.
@@ -722,7 +725,7 @@ max_session_tokens = 500000
 |----------|---------|---------|
 | `HACHI_GATEWAY_API_TOKEN` | unset | Bearer token required for protected gateway routes. |
 | `HACHI_GATEWAY_API_TOKEN_FILE` | unset | Read the token from a file (Docker-secret friendly). |
-| `HACHI_GATEWAY_MAX_SESSIONS` | `100` | Max concurrent sessions. |
+| `HACHI_GATEWAY_MAX_SESSIONS` | `100` | How many chats can be open at the same time. Quiet ones make room for a new one, and go on with their next message. |
 | `HACHI_GATEWAY_MAX_PROMPT_CHARS` | `100000` | Max characters per prompt. |
 | `HACHI_CORS_ORIGINS` | `localhost:5173,4173` | Comma list of allowed CORS origins (`*` for any). |
 | `HACHI_NO_BROWSER` | unset | Set to `1` so `hachi serve --open` and the quickstart hand-off print the URL instead of opening a browser. |

@@ -626,6 +626,14 @@ tests/unit/tools/test_reading_long_files.py,Files & Workspace
 tests/unit/tools/test_schedule_answers.py,Jobs & Scheduling
 tests/unit/tools/test_session_search_tool.py,Search & Retrieval
 tests/unit/tools/test_terminal_approvals.py,Security & Trust
+tests/integration/test_wakes_in_two_processes.py,Jobs & Scheduling
+tests/integration/test_woken_tasks.py,Jobs & Scheduling
+tests/unit/core/storage/test_live_marks.py,Persistence & Data Integrity
+tests/integration/test_timed_waits.py,Jobs & Scheduling
+tests/unit/core/runtime/test_wake_times.py,Jobs & Scheduling
+tests/unit/cli/test_open_files.py,CLI & Terminal UI
+tests/integration/test_quiet_chats.py,API & Gateway
+tests/integration/test_token_ceiling.py,LLM & Providers
 tests/integration/test_session_rewind.py,Memory & Context
 tests/integration/test_session_turn_ids.py,API & Gateway
 tests/unit/core/test_memory_rewind.py,Memory & Context

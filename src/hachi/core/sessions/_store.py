@@ -1053,6 +1053,7 @@ class SessionStore(TranscriptRewindMixin):
                 self._flush_timer = None
         # Commit any rows inserted since the last commit before closing.
         self.flush_sync()
+        self.links.release()
         try:
             self._conn.close()
         except Exception:
