@@ -3822,7 +3822,7 @@ for (const logo of logos) {
 - Avoid: a command that deletes saved data names what it is about to delete, and asks first.
 - Locked by: `tests/unit/cli/test_reauth.py`.
 
-### BB-371: Tests that a call doesn't wait compared the time with limits of 0.05 to 0.25 seconds
+### BB-1150: Tests that a call doesn't wait compared the time with limits of 0.05 to 0.25 seconds
 
 - Symptom: on a busy computer, `tests/test_gateway_runtime_lifecycle.py`, `tests/test_cockpit_chat_live.py`, `tests/test_g3_compaction.py`, and `tests/test_os_tools_hardening.py` failed now and then and passed on a second run.
   `test_notifier_prewarm_does_not_block` also passed when the prewarm ran on the caller's thread, because the injected runner turns the prewarm off.
@@ -3831,6 +3831,7 @@ for (const logo of logos) {
   The compaction test counts the calls to the slow LLM client instead of timing them, and the prewarm test patches `_default_runner` so the prewarm really runs.
 - Avoid: to prove that a call doesn't wait for something, hold that thing on a `threading.Event` and check that it hasn't finished when the call returns; don't compare the time with a short limit.
 - Locked by: `tests/test_gateway_runtime_lifecycle.py` (`test_close_connection_returns_promptly_and_defers_shutdown_until_active_chat_finishes`, `test_reload_agents_returns_promptly_and_defers_old_agent_shutdown`), `tests/test_cockpit_chat_live.py::TestChatViewOffline::test_submit_does_not_block_the_ui_while_sending`, `tests/test_g3_compaction.py::test_prepare_for_turn_does_not_block_on_llm`, and `tests/test_os_tools_hardening.py` (`test_notifier_windows_dispatch_is_non_blocking`, `test_notifier_prewarm_does_not_block`).
+
 ### BB-371: Background jobs that outlast worker stop hit a closed SQLite connection and ran twice
 
 - Symptom: when a running job finished after `ResidentWorkerThread.stop()` timed out and `SQLiteJobQueue.shutdown()` closed `_db_conn`, `JobWorker.execute_one()` raised `sqlite3.ProgrammingError: Cannot operate on a closed database.`, logged a traceback, left the job `running`, and caused the next start to run it again.
