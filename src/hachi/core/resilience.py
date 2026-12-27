@@ -33,6 +33,7 @@ from hachi.core.llm import (
     ModelCallStoppedError,
     ModelRequest,
     PictureRefusedError,
+    close_llm_client,
     is_limited_for_a_time,
     leave_waits_to_caller,
     limit_first_answer,
@@ -41,7 +42,6 @@ from hachi.core.llm import (
     require_pictures,
     worth_waiting_for,
 )
-from hachi.core.llm._client import close_llm_client
 
 logger = logging.getLogger(__name__)
 
