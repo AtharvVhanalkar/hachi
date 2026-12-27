@@ -3824,6 +3824,14 @@ for (const logo of logos) {
 - Avoid: a command that deletes saved data names what it is about to delete, and asks first.
 - Locked by: `tests/unit/cli/test_reauth.py`.
 
+### BB-1400: `--repl` silently ignored `--continue` and `--resume`
+
+- Symptom: running `hachi run --repl --continue`, `hachi run --repl --resume`, `hachi --repl --continue`, or `hachi --repl --resume` always started a fresh conversation instead of resuming the selected session.
+- Root cause: `_launch_assistant` in `src/hachi/cli/launch.py` branched into `_run_repl()` before calling `_resolve_resume_target(resume=resume, continue_latest=continue_latest)`, and `_run_repl` did not accept or forward `resume_session_id` to `boot_agent`.
+- Fix: resolved `resume_id` before branching on `repl`, added `resume_session_id: str | None = None` to `_run_repl`, and passed `resume_session_id=resume_id` through to `boot_agent`.
+- Avoid: resolve shared launch options like `--continue`/`--resume` before surface-specific (`--repl` vs. cockpit) branches, and thread them into every launch surface.
+- Locked by: `tests/unit/cli/test_repl_resume.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
