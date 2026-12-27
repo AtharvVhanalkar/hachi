@@ -40,7 +40,7 @@ class GatewaySessionRunner:
         if agent is None:
             # Outside the lock: a boot can wait for a slow MCP server.
             agent = self._boot()
-            agent.surface = "channel"  # Anyone may be writing, not only the user (BB-392).
+            agent.surface = "channel"  # Anyone may be writing, not only the user (BB-1430).
             with self._lock:
                 self._agents[session_key] = agent
                 is_stopping = self._is_stopping
@@ -64,7 +64,7 @@ class GatewaySessionRunner:
             agent.end_turns()
 
     def shutdown(self) -> None:
-        """Save and close every session and what they share. Call :meth:`interrupt` first."""
+        """Save and close every session. Call :meth:`interrupt` first."""
         with self._lock:
             agents = list(self._agents.values())
             self._agents.clear()

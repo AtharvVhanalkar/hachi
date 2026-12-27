@@ -1,4 +1,4 @@
-"""BB-386: an "Ask before…" switch that is on makes Hachi ask, in every tier.
+"""BB-1438: an "Ask before…" switch that is on makes Hachi ask, in every tier.
 
 Each test boots a real session on saved settings and runs tools the way the loop does.
 The network is off, so a tool that isn't stopped fails to send instead of sending.
@@ -73,15 +73,8 @@ DELETIONS: dict[str, tuple[str, dict[str, Any]]] = {
 
 SENDING: dict[str, tuple[str, dict[str, Any]]] = {
     "a message": ("send_slack_message", {"channel": "#all", "text": "the plan"}),
-    "Slack": ("slack_send_message", {"channel_id": "#all", "text": "the plan"}),
-    "the calendar": (
-        "google_create_event",
-        {
-            "title": "the plan",
-            "start_time_iso": "2026-01-05T10:00:00Z",
-            "end_time_iso": "2026-01-05T11:00:00Z",
-        },
-    ),
+    "Slack": ("slack_send_message", {"channel": "#all", "text": "the plan"}),
+    "the calendar": ("google_create_event", {"summary": "the plan"}),
     "Notion": ("notion_append_to_page", {"page_id": "p", "content": "the plan"}),
     "an email": (
         "google_send_email",
@@ -388,7 +381,7 @@ def test_a_sub_agent_cannot_do_what_needs_a_person(open_chat: OpenChat) -> None:
     sub_agent = _build_scoped_registry(chat.registry, chat.session.permission_gate)
 
     for tool, tool_input in (DELETIONS["rm"], SENDING["a message"], SENDING["git push"]):
-        with person_attached(), tool_approvals(None):  # As the sub-agent's own loop does.
+        with person_attached():
             assert _REFUSED in _execute(sub_agent, tool, chat._filled(tool, tool_input))
     assert chat.victim.exists()
 
@@ -417,7 +410,7 @@ def test_settings_that_cannot_be_read_leave_the_switches_on(
 
     switches = permissions_in_force().gate.ask_before
 
-    assert (switches.network_egress, switches.delete_files) == (True, True)
+    assert (switches.sending, switches.deleting) == (True, True)
 
 
 def test_the_terminal_ui_is_asked_too(tmp_path: Path) -> None:

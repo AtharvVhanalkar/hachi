@@ -2,7 +2,7 @@
 
 A gateway session has an id of its own, which its clients use. ``sessions.db`` keeps that
 id next to the conversation, so a gateway that restarts can carry on where a client left
-off (BB-1353).
+off (BB-1439).
 """
 
 from __future__ import annotations
@@ -237,7 +237,7 @@ class SessionLinks:
         return held.close
 
     def release(self) -> None:
-        """End every hold that :meth:`hold` began."""
+        """End what :meth:`hold` began."""
         self._held.close()
 
     def is_open_elsewhere(self, session_id: str, least_run: int = 0) -> bool:
@@ -251,13 +251,13 @@ class SessionLinks:
         return saved is not None and self._open.is_held_elsewhere(saved.saved_id, least_run)
 
     def read_open(self) -> set[str]:
-        """Return the saved ids of the conversations that an agent of any process has open."""
+        """Return the saved ids of the conversations that any process has open."""
         return self._open.read_held()
 
     def is_carried_on(self, saved_id: str, run: int | None = None) -> bool:
-        """Return whether another agent has carried on a conversation of an agent.
+        """Return whether another agent has carried on a conversation of this store's agent.
 
-        The conversation hasn't ended then, although that agent has (BB-379).
+        The conversation hasn't ended then, although this store's agent has (BB-1441).
 
         Args:
             saved_id: The conversation.

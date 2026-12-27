@@ -173,9 +173,6 @@ class Transcript {
       case 'session.chat.started':
         this.start(event, textOf(payload, 'user_input'), textOf(payload, 'request_id'));
         break;
-      case 'session.rewound':
-        this.removeFrom(textOf(payload, 'turn_id'));
-        break;
       case 'text.stream.delta':
         this.addText(event, textOf(payload, 'text'));
         break;
@@ -273,17 +270,6 @@ class Transcript {
     this.place(sent);
   }
 
-  /** Take away a turn and everything after it, because an edit in another tab replaces them. */
-  private removeFrom(turnId: string): void {
-    const reply = this.byTurn.get(turnId);
-    const index = reply ? this.placed.indexOf(reply) : -1;
-    if (index < 0) return; // An edit in this tab has done it already.
-    const hasQuestion = this.placed[index - 1]?.message.role === 'you';
-    for (const slot of this.placed.splice(hasQuestion ? index - 1 : index)) {
-      this.open.delete(slot);
-    }
-  }
-
   /** Add a turn from the saved history, which has the whole question and the whole answer. */
   private openSaved(event: TurnEvent, question: string): void {
     this.closeSaved();
@@ -318,8 +304,8 @@ class Transcript {
       };
       this.placed.push({ message, isCopy: true });
     }
-    const replyTurn = { ...NEW_TURN, id: event.turn_id ?? null, state, isPlaced: true };
-    const reply = { role: 'hachi' as const, text: '', cards: [], routine: null, replyTurn };
+    const turn = { ...NEW_TURN, id: event.turn_id ?? null, state, isPlaced: true };
+    const reply = { role: 'hachi' as const, text: '', cards: [], routine: null, replyTurn: turn };
     const slot: Slot = { message: { id: nextMessageId(), ...reply, ...time }, isCopy: true };
     this.placed.push(slot);
     this.index(slot);
@@ -520,8 +506,7 @@ export function failTurn(
   const isReply = isReplyTo(requestId);
   return changeReplies(
     messages,
-    (message) =>
-      isReply(message) && (message.replyTurn?.state !== 'ended' || message.error === true),
+    (message) => isReply(message) && (message.replyTurn?.state !== 'ended' || message.error === true),
     (reply) => fail(reply, reason, isLost),
   );
 }

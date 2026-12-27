@@ -332,7 +332,8 @@ def _build_extractor_chain() -> list[ContentExtractor]:
                 }
 
             def extract(self, data: IO[bytes], media_type: str) -> str:
-                return read_word_text(docx.Document(data))
+                doc = docx.Document(data)
+                return read_word_text(doc)
 
         chain.append(_DocxExtractor())
         logger.debug("FilePlatform: python-docx extractor registered")
@@ -343,7 +344,7 @@ def _build_extractor_chain() -> list[ContentExtractor]:
     try:
         import openpyxl  # noqa: PLC0415
 
-        from hachi.core.storage._file_text import read_workbook_text
+        from hachi.core.storage._file_text import write_cell
 
         class _XlsxExtractor:
             def supports(self, media_type: str) -> bool:
@@ -355,7 +356,12 @@ def _build_extractor_chain() -> list[ContentExtractor]:
 
             def extract(self, data: IO[bytes], media_type: str) -> str:
                 wb = openpyxl.load_workbook(data, read_only=True, data_only=True)
-                return read_workbook_text(wb)
+                lines = []
+                for ws in wb.worksheets:
+                    lines.append(f"# Sheet: {ws.title}")
+                    for row in ws.iter_rows(values_only=True):
+                        lines.append("\t".join(write_cell(value) for value in row))
+                return "\n".join(lines)
 
         chain.append(_XlsxExtractor())
         logger.debug("FilePlatform: openpyxl extractor registered")
@@ -421,12 +427,16 @@ class FileMetaStore:
                 pass
 
     def _connect(self) -> sqlite3.Connection:
-        if self._schema_ready:
-            return _file_ownership.open_files_database(self._db_path)
-        with file_lock(self._db_path):  # Another process may be creating it now (BB-394).
-            conn = _file_ownership.open_files_database(self._db_path)
-            _file_ownership.ensure_files_schema(conn, _FILES_SCHEMA, _FILES_MIGRATIONS)
-        self._schema_ready = True
+        # Another process may be creating the database now (BB-1428).
+        with file_lock(self._db_path):
+            conn = sqlite3.connect(str(self._db_path), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            if not self._schema_ready:
+                _file_ownership.ensure_files_schema(conn, _FILES_SCHEMA, _FILES_MIGRATIONS)
+                self._schema_ready = True
         return conn
 
     def save(self, meta: FileMeta, *, owner_token_hash: str | None = None) -> None:

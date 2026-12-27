@@ -521,7 +521,7 @@ def check_workspace(
 
 
 def command_environment(gate: WorkspaceGate, command: str) -> dict[str, str] | None:
-    """Return the environment the command must run with, or None for the one every command gets.
+    """Return the environment the command must run with, or None to inherit Hachi's.
 
     Args:
         gate: The permission gate of the session.

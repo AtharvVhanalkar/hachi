@@ -323,8 +323,7 @@ class AnthropicClient(BaseLLMClient):
                 environment variable.
             model: The target Claude model identifier.
             max_tokens: The maximum number of tokens to generate.
-            timeout: Seconds to wait for any answer. None waits 600s for a whole one, or 60s for
-                a stream to open.
+            timeout: Per-request timeout in seconds. None waits 600s, or 60s for a stream to open.
             base_url: A server other than Anthropic's, which needs its own *api_key*.
         """
         require_own_key(base_url, api_key)
@@ -885,15 +884,12 @@ def create_llm_client(
     # local servers that reject unknown fields can set it False in provider config.
     stream_usage: bool = bool(provider_config.get("stream_usage", True))
     extra_headers = provider_config.get("headers")
-    # Only a caller such as the router sets it. The setting is ``routing.resilience.timeout_s``.
-    limit = float(provider_config["timeout"]) if "timeout" in provider_config else None
-    timeout_s: float = 60.0 if limit is None else limit
+    timeout_s: float = float(provider_config["timeout"]) if "timeout" in provider_config else 60.0
 
     if kind == "anthropic":
         names = KeyNames(api_key_ref, api_key_env)
         key, server = resolve_anthropic_access(names, base_url, secret_store, _resolve_api_key)
-        # Without a limit of its own, a whole answer may take longer than a stream to open.
-        return AnthropicClient(key, model, max_tokens, limit, server)
+        return AnthropicClient(key, model, max_tokens, timeout_s, server)
 
     api_key: str | None = None
     if api_key_ref and secret_store is not None:

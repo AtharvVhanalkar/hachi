@@ -1,4 +1,4 @@
-"""Which configured provider the router uses for a model (BB-1366)."""
+"""Which configured provider the router uses for a model (BB-1421)."""
 
 from __future__ import annotations
 

@@ -35,10 +35,7 @@ class _LiveServer:
 
 
 def _connect_live(agents: Mapping[str, AgentSession], cfg: MCPServerConfig) -> _LiveServer:
-    """Connect the server, and offer its tools in every open chat.
-
-    The chats share the connection (BB-363). The first one that asks for it makes it.
-    """
+    """Connect the server in every open chat. Each chat has its own connection."""
     if not agents:
         message = "Restart gateway to activate (no active agent session)."
         return _LiveServer("pending_restart", 0, message)

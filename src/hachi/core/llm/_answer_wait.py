@@ -2,7 +2,7 @@
 
 Before a server has sent anything, silence means that it is down, busy, or at another
 address, so the wait is short and nothing repeats it. Once the server has opened its
-answer, a model may think for minutes before the next word, so the wait is long (BB-1356).
+answer, a model may think for minutes before the next word, so the wait is long (BB-1408).
 """
 
 from __future__ import annotations
@@ -162,8 +162,6 @@ class ModelHttpClient(httpx.Client):
                 address.
         """
         limits = request.extensions.get("timeout", {})
-        # The Anthropic SDK uses one number for every limit.
-        limits["connect"] = min(limits.get("connect") or CONNECT_SECONDS, CONNECT_SECONDS)
         wait = limits.get("read")
         if stream:
             limits["read"] = wait = self.first_answer_seconds

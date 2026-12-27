@@ -44,7 +44,7 @@ describe('PermissionsSection: Ask before…', () => {
 
     expect(screen.getByText(/refuses when nobody can answer/)).toBeTruthy();
     expect(screen.getByText(/can't tell what another program does/)).toBeTruthy();
-    expect(screen.getByText(/goes on over its own cap without asking/)).toBeTruthy();
+    expect(screen.getByText(/always stops at its spending cap/)).toBeTruthy();
   });
 });
 
@@ -110,7 +110,7 @@ describe('PermissionsSection level descriptions (BB-372)', () => {
   });
 });
 
-describe('PermissionsSection safety notice (BB-369)', () => {
+describe('PermissionsSection safety notice (BB-1427)', () => {
   async function show(safetyNotice: string | null) {
     useStore.setState({ safety: 'guarded', safetyNotice, configLoaded: true });
     const { default: PermissionsSection } = await import('./PermissionsSection');

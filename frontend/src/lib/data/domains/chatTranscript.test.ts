@@ -101,32 +101,6 @@ describe('the message that an event belongs to', () => {
   });
 });
 
-describe('a conversation that another tab rewinds', () => {
-  const rewind = (turn: string) => event(null, 'session.rewound', { turn_id: turn });
-  const three = replayHistory(
-    [],
-    [...save('t1', 'one', '1'), ...save('t2', 'two', '2'), ...save('t3', 'three', '3')],
-  );
-
-  it('loses the turn and what follows it, and then shows the edited message', () => {
-    const messages = applyTurnEvents(three, [
-      rewind('t2'),
-      start('t4', 'key-of-another-tab', 'two, edited'),
-      say('t4', 'New.'),
-    ]);
-
-    expect(read(messages)).toEqual(['Q: one', 'A: 1', 'Q: two, edited', 'A: New.']);
-  });
-
-  it('stays as it is when the turn is gone already, as in the tab that sent the edit', () => {
-    const edited = sendMessage(three.slice(0, 2), 100, 'two, edited');
-
-    const messages = applyTurnEvents(edited, [rewind('t2'), start('t4', 'key-100')]);
-
-    expect(read(messages)).toEqual(['Q: one', 'A: 1', 'Q: two, edited', 'A: ']);
-  });
-});
-
 describe('the answer to the request', () => {
   const running = applyTurnEvents(sendMessage([], 2, 'one'), [
     start('t1', 'key-2'),

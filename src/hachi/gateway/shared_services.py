@@ -30,25 +30,27 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from hachi.gateway.mcp_boot import ServerPool
 from hachi.gateway.routing_store import RoutingConfigStore
-from hachi.gateway.session_resources import close_optional
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable
+    from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from hachi.core.config import MemorySettings
     from hachi.core.mcp import MCPManager
     from hachi.core.memory import MemoryIndex, MemoryProvider, MemoryWriter
+    from hachi.core.runtime.store import RunStateStore
     from hachi.core.sessions import SessionStore
     from hachi.gateway.control_plane import GatewayControlPlane
     from hachi.jobs.queue import JobQueue
@@ -66,22 +68,6 @@ logger = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 # Keyed by config fingerprint so distinct configs get distinct instances.
 _INSTANCES: dict[str, ProcessSharedServices] = {}
-_ONE_PER_PROCESS = (
-    "mcp_manager",
-    "mcp_pool",
-    "session_store",
-    "_store_file",
-    "_replaced_stores",
-    "job_queue",
-    "scheduler",
-    "scheduler_runner_started",
-    "_schedule_runner_lock",
-    "_schedule_runners",
-    "_active_schedule_runner",
-    "wait_registry",
-    "_background_tasks",
-    "_background_lock",
-)
 
 
 def identify_file(path: Path) -> tuple[int, int] | None:
@@ -152,6 +138,8 @@ class ProcessSharedServices:
     graph_index: Any  # MemoryIndex | None
     memory_writer: Any  # MemoryWriter | None
     brain_dir: str
+    # What each shared MCP server started from, so a new chat restarts a changed one.
+    mcp_definitions: dict[str, str] = field(default_factory=dict, repr=False)
     # The provider over the memory files, which every session shares; None for
     # in_memory, which they don't.
     memory_provider: Any = field(default=None)  # FTS5MemoryProvider | None
@@ -225,24 +213,18 @@ class ProcessSharedServices:
     session_store: SessionStore | None = field(default=None)
     _store_file: tuple[int, int] | None = field(default=None, repr=False)
     _replaced_stores: list[SessionStore] = field(default_factory=list, repr=False)
+    _mcp_configured: bool = field(default=False, repr=False)
+    _mcp_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _store_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _queue_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def __post_init__(self) -> None:
-        """Watch over the servers of the shared ``MCPManager``."""
-        self.mcp_pool = ServerPool(self.mcp_manager)
-
-    def ensure_mcp_configured(
-        self, configure_fn: Callable[[MCPManager], None], disabled: Collection[str] = ()
-    ) -> MCPManager:
-        """Let *configure_fn* bring the shared ``MCPManager`` up to date, and return it (BB-363).
-
-        Args:
-            configure_fn: Calls ``mcp_pool.bring_up``, which leaves servers alone that didn't
-                change since the last chat started.
-            disabled: The servers that a person turned off.
-        """
-        return self.mcp_pool.configure(configure_fn, disabled)
+    def ensure_mcp_configured(self, configure_fn: Callable[[MCPManager], None]) -> MCPManager:
+        """Bring the shared ``MCPManager`` up to date with the settings (BB-363)."""
+        with self._mcp_lock:
+            configure_fn(self.mcp_manager)
+            self._mcp_configured = True
+        mgr: MCPManager = self.mcp_manager
+        return mgr
 
     def ensure_session_store(self) -> SessionStore:
         """Return the process-wide ``SessionStore``, creating it lazily once (BB-363).
@@ -317,9 +299,8 @@ class ProcessSharedServices:
 
         MCP health check:
           Before returning a cached instance the MCP manager is health-checked.
-          If any server in the pool is dead the instance is re-initialized. The new one
-          keeps the database, the queue, and the pool, which the open chats use, and the
-          chat that boots restarts the dead server.
+          If any server in the pool is dead the entire instance is torn down and
+          re-initialized so sessions never inherit a broken pool.
 
         Args:
             config:       Full agent config dict (used for memory-backend selection).
@@ -330,8 +311,6 @@ class ProcessSharedServices:
         """
         global _INSTANCES
         fp = _config_fingerprint(config, brain_dir)
-
-        takes_over = not force_reinit
 
         # Fast-path: check without the lock first (double-checked locking).
         if not force_reinit:
@@ -364,16 +343,9 @@ class ProcessSharedServices:
             new_instance = cls._init(config, brain_dir, fingerprint=fp)
             former = next(reversed(_INSTANCES.values()), None)
             new_instance.routing_store = former.routing_store if former else RoutingConfigStore()
-            if former and takes_over and getattr(former, "brain_dir", None) == brain_dir:
-                new_instance._take_over(former)
             _INSTANCES[fp] = new_instance
 
         return new_instance
-
-    def _take_over(self, former: ProcessSharedServices) -> None:
-        """Keep what the process has only one of, because the open chats use it."""
-        for name in _ONE_PER_PROCESS:
-            setattr(self, name, getattr(former, name))
 
     @classmethod
     def _mcp_pool_healthy(cls, mcp_manager: Any) -> bool:
@@ -381,8 +353,7 @@ class ProcessSharedServices:
 
         A dead pool is detected when at least one previously-started server is
         no longer alive.  An empty pool (no servers configured) is considered
-        healthy because there is nothing to revive. Neither a server that is starting nor
-        one that never started, and so has no tools, counts as dead.
+        healthy because there is nothing to revive.
         """
         try:
             servers: dict[str, Any] = mcp_manager._servers
@@ -391,8 +362,7 @@ class ProcessSharedServices:
 
         for server in servers.values():
             try:
-                never_started = server._loading is True or server.tools == []
-                if not (never_started or server.is_alive):
+                if not server.is_alive:
                     return False
             except Exception:
                 return False  # unexpected error → treat as dead
@@ -418,7 +388,7 @@ class ProcessSharedServices:
 
     @classmethod
     def shutdown_all(cls) -> None:
-        """Close what the agents of this process share. A process calls this when it ends."""
+        """Clear every cached singleton, as the test suite does when it ends."""
         global _INSTANCES
         with _LOCK:
             _shutdown_shared_queues(_INSTANCES.values())
@@ -552,10 +522,67 @@ def resolve_session_store() -> Any:
         return None
 
 
+def _close_optional(resource: object, method: str, label: str) -> None:
+    """Invoke *method* on *resource* if present, logging best-effort errors."""
+    fn = getattr(resource, method, None)
+    if callable(fn):
+        try:
+            fn()
+        except (sqlite3.Error, OSError, RuntimeError):
+            logger.debug("ProcessSharedServices: %s failed", label, exc_info=True)
+
+
+def open_run_state_store() -> AbstractContextManager[RunStateStore]:
+    """Open a ``RunStateStore`` that auto-closes when owned (not a test mock factory)."""
+    from hachi.core.runtime.store import RunStateStore
+
+    store = RunStateStore()
+    if isinstance(RunStateStore, type):
+        return contextlib.closing(store)
+    return contextlib.nullcontext(store)
+
+
+def shutdown_session_resources(
+    session: object, *, emit_mcp_shutdown: Callable[[int], None]
+) -> bool:
+    """Close session-owned SessionStore, JobQueue, and MCPManager (skipping shared ones).
+
+    Returns:
+        Whether the conversation has ended, and no other agent carries it on.
+    """
+    has_ended = True
+    session_store = getattr(session, "_session_store", None)
+    session_id = getattr(session, "_session_id", None)
+    if session_store is not None and session_id:
+        try:
+            has_ended = session_store.end_session(session_id, getattr(session, "_run", None))
+            if getattr(session, "_owns_session_store", True):
+                session_store.shutdown()
+        except (sqlite3.Error, OSError, RuntimeError):
+            logger.warning(
+                "shutdown: failed to end/shutdown session store for %s",
+                session_id,
+                exc_info=True,
+            )
+        # The store can stay open, but this agent no longer has the conversation.
+        _close_optional(session, "_release_conversation", "conversation release")
+
+    if getattr(session, "_owns_job_queue", True):
+        _close_optional(getattr(session, "_job_queue", None), "shutdown", "session job_queue")
+
+    if getattr(session, "_owns_mcp_manager", True):
+        mcp = getattr(session, "mcp_manager", None)
+        if mcp is not None:
+            if has_ended:
+                emit_mcp_shutdown(int(getattr(mcp, "server_count", 0)))
+            mcp.shutdown()
+    return has_ended
+
+
 def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:
     """Close shared job queues, session stores, MCP pools, and schedule runners."""
     for inst in instances:
-        close_optional(getattr(inst, "_active_schedule_runner", None), "stop", "schedule runner")
+        _close_optional(getattr(inst, "_active_schedule_runner", None), "stop", "schedule runner")
         if hasattr(inst, "_active_schedule_runner"):
             inst._active_schedule_runner = None
         runners = getattr(inst, "_schedule_runners", None)
@@ -563,11 +590,24 @@ def _shutdown_shared_queues(instances: Iterable[ProcessSharedServices]) -> None:
             runners.clear()
         if hasattr(inst, "scheduler_runner_started"):
             inst.scheduler_runner_started = False
-        close_optional(getattr(inst, "job_queue", None), "shutdown", "job_queue")
-        close_optional(getattr(inst, "session_store", None), "shutdown", "session_store")
+        _close_optional(getattr(inst, "job_queue", None), "shutdown", "job_queue")
+        _close_optional(getattr(inst, "session_store", None), "shutdown", "session_store")
         for store in getattr(inst, "_replaced_stores", ()):
-            close_optional(store, "shutdown", "replaced session_store")
-        close_optional(getattr(inst, "mcp_manager", None), "shutdown", "mcp_manager")
+            _close_optional(store, "shutdown", "replaced session_store")
+        _close_optional(getattr(inst, "mcp_manager", None), "shutdown", "mcp_manager")
+        if hasattr(inst, "_mcp_configured"):
+            inst._mcp_configured = False
+        definitions = getattr(inst, "mcp_definitions", None)
+        if isinstance(definitions, dict):
+            definitions.clear()
+
+
+def close_own_queue(queue: JobQueue) -> None:
+    """Close the job queue of an agent that has ended, unless the whole process uses it."""
+    with _LOCK:
+        is_shared = any(shared.job_queue is queue for shared in _INSTANCES.values())
+    if not is_shared:
+        queue.shutdown()
 
 
 def resolve_wake_job_queue(control_plane: GatewayControlPlane | None = None) -> JobQueue | None:

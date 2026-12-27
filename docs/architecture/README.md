@@ -112,7 +112,7 @@ Failed writes surface in the `jobs/failed` read-model (visible in the TUI badge)
 - Integration scopes
 
 The tier is in `settings.toml` too.
-`permissions_in_force` in `src/hachi/core/config/_permission_tier.py` builds the gate for a session from the strictest tier that either file or `HACHI_PERMISSION_TIER` names, `write_missing_permissions` writes a missing permissions file for the tier in `settings.toml`, and everything that shows the tier reads it there.
+`permissions_in_force` in `src/hachi/core/config/_permission_tier.py` builds the gate for a session from the strictest tier that either file or `HACHI_PERMISSION_TIER` names, and everything that shows the tier reads it there.
 `save_permission_tier` in the same module writes both files, and every place where a user chooses a tier calls it.
 
 A change of `device-permissions.og` reads the file and writes it back inside `lock_permissions`, and a change of `settings.toml` does so inside `lock_settings`, because the terminal and a gateway can make one at the same moment.

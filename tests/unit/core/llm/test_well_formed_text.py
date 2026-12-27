@@ -1,4 +1,4 @@
-"""BB-1352: text with a lone surrogate is repaired, and all other text is left alone."""
+"""BB-1414: text with a lone surrogate is repaired, and all other text is left alone."""
 
 from __future__ import annotations
 

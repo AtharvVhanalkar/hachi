@@ -1,4 +1,4 @@
-"""Tests for the link between a gateway session and its saved conversation (BB-1353)."""
+"""Tests for the link between a gateway session and its saved conversation (BB-1439)."""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ def _ended_at(store: SessionStore, saved_id: str) -> object:
 
 
 def test_only_the_last_agent_of_a_conversation_ends_it(tmp_path: Path) -> None:
-    """The agent before it stops later, when its turn is done (BB-379)."""
+    """The agent before it stops later, when its turn is done (BB-1441)."""
     path = str(tmp_path / "sessions.db")
     before, after = SessionStore(db_path=path), SessionStore(db_path=path)
     saved_id = before.start_session(model="m")

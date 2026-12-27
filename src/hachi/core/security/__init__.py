@@ -13,7 +13,7 @@ if TYPE_CHECKING:
         get_approval_registry,
     )
     from hachi.core.security._archive_safety import ArchiveSecurityError, safe_extract
-    from hachi.core.security._ask_before import AskBeforePolicy
+    from hachi.core.security._ask_before import AskBefore
     from hachi.core.security._bounded_store import (
         SECRET_STORE_TIMEOUT_S,
         SecretStoreTimeoutError,
@@ -72,8 +72,13 @@ if TYPE_CHECKING:
         write_permissions,
     )
     from hachi.core.security._policy_wiring import (
+        AskBeforePolicy,
+        build_action_approver,
         check_tool_ask_before,
         confirm_spend_over_threshold,
+        read_explicit_settings_tier,
+        reconcile_permissions_gate,
+        sync_permissions_og_tier,
     )
     from hachi.core.security._process_containment import commands_end_when, run_contained
     from hachi.core.security._rate_limit import OutboundRateLimiter, RateLimiter
@@ -128,7 +133,7 @@ _EXPORTS = {
     "RegistryApprover": "_approvals",
     "get_approval_registry": "_approvals",
     "ArchiveSecurityError": "_archive_safety",
-    "AskBeforePolicy": "_ask_before",
+    "AskBefore": "_ask_before",
     "safe_extract": "_archive_safety",
     "SECRET_STORE_TIMEOUT_S": "_bounded_store",
     "SecretStoreTimeoutError": "_bounded_store",
@@ -172,9 +177,14 @@ _EXPORTS = {
     "require_one_item": "_permissions_file",
     "set_permissions_tier": "_permissions_file",
     "write_permissions": "_permissions_file",
-    "commands_end_when": "_process_containment",
+    "AskBeforePolicy": "_policy_wiring",
+    "build_action_approver": "_policy_wiring",
     "check_tool_ask_before": "_policy_wiring",
     "confirm_spend_over_threshold": "_policy_wiring",
+    "read_explicit_settings_tier": "_policy_wiring",
+    "reconcile_permissions_gate": "_policy_wiring",
+    "sync_permissions_og_tier": "_policy_wiring",
+    "commands_end_when": "_process_containment",
     "run_contained": "_process_containment",
     "OutboundRateLimiter": "_rate_limit",
     "RateLimiter": "_rate_limit",
@@ -224,6 +234,7 @@ __all__ = [
     "UNTRUSTED_MARK",
     "ActionApprover",
     "ArchiveSecurityError",
+    "AskBefore",
     "AskBeforePolicy",
     "CredentialVault",
     "GrantError",
@@ -253,6 +264,7 @@ __all__ = [
     "ValidationResult",
     "add_folder",
     "blocked_folder_in",
+    "build_action_approver",
     "build_session_permissions",
     "check_secret_readable",
     "check_tool_ask_before",
@@ -282,9 +294,11 @@ __all__ = [
     "pin_url_candidates",
     "pin_url_to_resolved_ip",
     "read_dotenv_value",
+    "read_explicit_settings_tier",
     "read_own_env_file",
     "read_permissions_tier",
     "read_secret_store_backend",
+    "reconcile_permissions_gate",
     "redact_outbound",
     "redact_secrets",
     "redact_structure",
@@ -302,6 +316,7 @@ __all__ = [
     "set_permissions_tier",
     "set_secret_with_timeout",
     "split_command",
+    "sync_permissions_og_tier",
     "take_guarded_part",
     "tool_approvals",
     "truncate_guarded",

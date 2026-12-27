@@ -32,11 +32,11 @@ _HEAD_BYTES = 65_536
 # prose: off
 PART_PROPERTIES: dict[str, Any] = {
     "offset": {
-        "type": "integer",
+        "type": ["integer", "string"],
         "description": "Character to start at. Default 0.",
     },
     "limit": {
-        "type": "integer",
+        "type": ["integer", "string"],
         "description": f"Characters to return, {_MIN_PART_CHARS} to {MAX_PART_CHARS}.",
     },
 }

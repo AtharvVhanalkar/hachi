@@ -24,7 +24,13 @@ from typing import Any
 
 from hachi.core.config import get_hachi_paths
 from hachi.core.security import redact_secrets
-from hachi.core.sessions import _modality_spend, _open, _saved_costs, _session_links, _turn_search
+from hachi.core.sessions import (
+    _modality_spend,
+    _open,
+    _saved_costs,
+    _session_links,
+    _turn_search,
+)
 from hachi.core.sessions._forgotten import MAX_MESSAGE_CHARS
 from hachi.core.sessions._rewind import TranscriptRewindMixin
 from hachi.core.storage import apply_migrations

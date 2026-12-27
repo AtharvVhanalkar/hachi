@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urljoin
 
-from hachi.core.errors import MCPError
-from hachi.core.mcp._tool_call import ToolFailedError
 from hachi.core.security import guard_untrusted
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from hachi.core.agent import ToolRegistry
     from hachi.core.security import ActionApprover
+
+logger = logging.getLogger(__name__)
 
 _MAX_TOOL_DESCRIPTION_CHARS = 500
 _MAX_PROP_DESCRIPTION_CHARS = 250
@@ -113,11 +116,7 @@ class _McpServerLike(Protocol):
     """Minimal MCPServerConnection interface used during tool registration."""
 
     name: str
-
-    @property
-    def tools(self) -> list[dict[str, Any]]:
-        """The server's tools, as it describes them."""
-        ...
+    tools: list[dict[str, Any]]
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
         """Execute a tool on the remote server and return its text result."""
@@ -263,13 +262,9 @@ def build_mcp_tool_handler(
     *,
     approver: ActionApprover | None = None,
 ) -> Callable[..., str]:
-    """Create the callable for one MCP tool, which asks before a destructive call.
-
-    What the server says is labeled as untrusted, also when the tool or the server fails.
-    """
+    """Create a guarded callable for one MCP tool with optional ActionApprover gating."""
     original_name = str(tool.get("name") or "")
     destructive = is_destructive_mcp_tool(tool)
-    source = f"MCP tool '{original_name}' (server '{server.name}')"
 
     def handler(**kwargs: object) -> str:
         if destructive and approver is not None:
@@ -281,18 +276,46 @@ def build_mcp_tool_handler(
             if not approved:
                 return f"Permission Denied: {reason}"
 
-        try:
-            answer = server.call_tool(original_name, dict(kwargs))
-        except ToolFailedError as failure:
-            text, _flagged = guard_untrusted(failure.detail, source=source)
-            raise ToolFailedError(f"{source} reported a failure:\n{text}") from failure
-        except MCPError as error:
-            if "rpc_error" not in error.context:  # Hachi's own words
-                raise
-            text, _flagged = guard_untrusted(error.detail, source=source)
-            refusal = f"{source} refused the call:\n{text}"
-            raise MCPError(refusal, context=error.context) from error
-        guarded, _flagged = guard_untrusted(answer, source=source)
+        raw = server.call_tool(original_name, dict(kwargs))
+        guarded, _flagged = guard_untrusted(
+            raw,
+            source=f"MCP tool '{original_name}' (server '{server.name}')",
+        )
         return str(guarded)
 
     return handler
+
+
+def _fixed_sends(flag: bool, _input: Mapping[str, object]) -> bool:
+    """Return whether a tool sends data out, whatever the call is."""
+    return flag
+
+
+def register_mcp_server_tools(
+    server_name: str,
+    server: _McpServerLike,
+    registry: ToolRegistry,
+    *,
+    approver: ActionApprover | None = None,
+) -> list[str]:
+    """Register *server*'s tools safely, skipping collisions with existing tools (BB-366)."""
+    registered: list[str] = []
+    for tool in server.tools:
+        tool_name = str(tool.get("name") or "")
+        if not tool_name:
+            continue
+        namespaced_name = f"{server_name}_{tool_name}"
+        schema = sanitize_mcp_schema(server_name, tool, namespaced_name)
+        handler = build_mcp_tool_handler(server, tool, approver=approver)
+        hints = tool.get("annotations")
+        sends = not (isinstance(hints, dict) and hints.get("readOnlyHint") is True)
+        registry.access.declare(handler, reads_only=False, sends=partial(_fixed_sends, sends))
+        if registry.register(schema, handler):
+            registered.append(namespaced_name)
+        else:
+            logger.warning(
+                "[mcp] skipping tool '%s' from server '%s': name collides with an existing tool",
+                namespaced_name,
+                server_name,
+            )
+    return registered

@@ -27,7 +27,7 @@ from hachi.core.config import (
     load_saved_settings,
     persist_provider_api_key_with_fallback,
     resolve_enforced_caps,
-    write_missing_permissions,
+    write_first_permissions,
 )
 
 console = Console()
@@ -112,7 +112,7 @@ def _apply_quick_setup_if_needed() -> None:
     permission_tier = _load_usable_settings().permissions.tier
     service = OnboardingService()
     if not service.needs_setup():
-        write_missing_permissions()
+        write_first_permissions(get_hachi_paths(), permission_tier)
         return
 
     provider = find_ready_provider(service) or {

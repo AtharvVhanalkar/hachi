@@ -29,6 +29,7 @@ import os
 import shlex
 import subprocess
 import threading
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -36,8 +37,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from hachi.core.agent import ToolRegistry
 from hachi.core.config import read_env
 from hachi.core.errors import MCPError
-from hachi.core.mcp import _remote_guard, _tool_call, _tool_guard
-from hachi.core.mcp._offered_tools import ToolOffers, note_tool_change, note_tool_change_in
+from hachi.core.mcp import _remote_guard, _tool_guard
+from hachi.core.mcp._offered_tools import OfferedTools, note_tool_change, note_tool_change_in
+from hachi.core.mcp._tool_call import (
+    SessionEndedError,
+    ToolFailedError,
+    answer_or_failure,
+    in_session,
+)
 from hachi.core.resilience import HealthRecorder, RetryPolicy, resilient_call
 
 if TYPE_CHECKING:
@@ -966,7 +973,7 @@ class HttpTransport(MCPTransport):
             if resp.status_code == 404 and _headers:
                 # Other calls may still wait on this client, so it isn't closed here.
                 self._alive, self._client = False, None
-                raise _tool_call.SessionEndedError(f"MCP server '{self._name}' ended the session")
+                raise SessionEndedError(f"MCP server '{self._name}' ended the session")
             resp.raise_for_status()
             # Capture the session id assigned on initialize for subsequent requests.
             _sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
@@ -974,7 +981,7 @@ class HttpTransport(MCPTransport):
                 self._session_id = _sid
             note_tool_change_in(resp.text, self.tools_changed)
             return self._parse_response_body(resp.text)
-        except _tool_call.SessionEndedError:
+        except SessionEndedError:
             raise
         except Exception as exc:
             logger.warning("[mcp/http] %s: send_and_receive error: %s", self._name, exc)
@@ -1260,9 +1267,10 @@ class MCPServerConnection:
 
     def reload_tools(self) -> None:
         """Ask for the tools again if the server said that they changed."""
-        if self._transport.is_alive and self._transport.tools_changed.is_set():
-            self._transport.tools_changed.clear()
-            _tool_call.in_session(self._load_tools, self._try_reconnect)
+        changed = self._transport.tools_changed
+        if self._transport.is_alive and changed.is_set():
+            changed.clear()
+            in_session(self._load_tools, self._try_reconnect)
 
     def stop(self) -> None:
         """Shut down the transport."""
@@ -1320,7 +1328,7 @@ class MCPServerConnection:
         if not self._transport.is_alive:
             self._try_reconnect()
 
-        def _attempt() -> str | _tool_call.ToolFailedError:
+        def _attempt() -> str | ToolFailedError:
             # Inner reconnect: if the transport died between the outer liveness
             # check and now (e.g. a prior call killed it), reconnect once.
             if not self._transport.is_alive:
@@ -1330,7 +1338,7 @@ class MCPServerConnection:
                         f"MCP server '{self.name}' transport is not alive and reconnect failed",
                         context={"server": self.name},
                     )
-            return _tool_call.answer_or_failure(
+            return answer_or_failure(
                 lambda: self._call_tool_once(tool_name, arguments), self._try_reconnect
             )
 
@@ -1347,7 +1355,7 @@ class MCPServerConnection:
                     type(exc).__name__,
                 ),
             )
-            if isinstance(result, _tool_call.ToolFailedError):
+            if isinstance(result, ToolFailedError):
                 raise result
             return result
         except MCPError:
@@ -1440,7 +1448,7 @@ class MCPServerConnection:
             raw = raw[:_MCP_RESPONSE_MAX_CHARS] + marker
 
         if result.get("isError") is True:
-            raise _tool_call.ToolFailedError(raw)
+            raise ToolFailedError(raw)
         return raw
 
     def _next_request_id(self) -> int:
@@ -1569,14 +1577,34 @@ class MCPManager:
 
     def __init__(self) -> None:
         self._servers: dict[str, MCPServerConnection] = {}
-        self._offers = ToolOffers(self._find_server)
+        self._offered_by_registry: weakref.WeakKeyDictionary[ToolRegistry, OfferedTools] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._setup_locks_guard = threading.Lock()
+        self._setup_locks: dict[str, threading.Lock] = {}
         # Boot failures for servers that failed before entering _servers (e.g. bad
         # TOML config or gate denial). These appear in get_inventory() as "failed"
         # entries so the operator UI always shows a complete picture (Bug 4).
         self._boot_failures: dict[str, str] = {}
+        self._approver: ActionApprover | None = None
+        self._registered_tools: dict[str, list[str]] = {}
 
-    def _find_server(self, name: str) -> MCPServerConnection | None:
-        return self._servers.get(name)
+    def _offered_for(self, registry: ToolRegistry) -> OfferedTools:
+        """Return the tools that *registry* holds from the servers of this manager."""
+        offered = self._offered_by_registry.get(registry)
+        if offered is None:
+            offered = OfferedTools(self._servers)
+            self._offered_by_registry[registry] = offered
+        return offered
+
+    def _setup_lock_for(self, server_name: str) -> threading.Lock:
+        """Return the lock that serializes starting *server_name*."""
+        with self._setup_locks_guard:
+            lock = self._setup_locks.get(server_name)
+            if lock is None:
+                lock = threading.Lock()
+                self._setup_locks[server_name] = lock
+            return lock
 
     def setup_from_node(self, node: Any) -> bool:
         """Create and start an MCP server from a role=mcp .og node.
@@ -1712,50 +1740,51 @@ class MCPManager:
         # real credential reaches the subprocess/transport without touching TOML.
         from dataclasses import replace as _dc_replace
 
-        try:
-            store = _get_module_secret_store()
-            resolved_env = _resolve_secret_refs(cfg.env, store)
-            resolved_headers = _resolve_secret_refs(cfg.headers, store)
-            cfg = _dc_replace(cfg, env=resolved_env, headers=resolved_headers)
-        except _MissingSecretError as exc:
-            placeholder = MCPServerConnection(
+        with self._setup_lock_for(cfg.name):
+            try:
+                store = _get_module_secret_store()
+                resolved_env = _resolve_secret_refs(cfg.env, store)
+                resolved_headers = _resolve_secret_refs(cfg.headers, store)
+                cfg = _dc_replace(cfg, env=resolved_env, headers=resolved_headers)
+            except _MissingSecretError as exc:
+                placeholder = MCPServerConnection(
+                    name=cfg.name,
+                    command=cfg.command,
+                    args=cfg.args,
+                    env={},
+                    transport=cfg.transport,
+                    url=cfg.url,
+                    headers={},
+                )
+                placeholder._last_error = str(exc)
+                self._servers[cfg.name] = placeholder
+                logger.warning("[mcp] %s: missing secret: %s", cfg.name, exc)
+                return False
+
+            server = MCPServerConnection(
                 name=cfg.name,
                 command=cfg.command,
                 args=cfg.args,
-                env={},
+                env=cfg.env,
+                request_timeout_seconds=cfg.request_timeout_seconds,
+                boot_timeout_seconds=cfg.boot_timeout_seconds,
                 transport=cfg.transport,
                 url=cfg.url,
-                headers={},
+                headers=cfg.headers,
             )
-            placeholder._last_error = str(exc)
-            self._servers[cfg.name] = placeholder
-            logger.warning("[mcp] %s: missing secret: %s", cfg.name, exc)
-            return False
-
-        server = MCPServerConnection(
-            name=cfg.name,
-            command=cfg.command,
-            args=cfg.args,
-            env=cfg.env,
-            request_timeout_seconds=cfg.request_timeout_seconds,
-            boot_timeout_seconds=cfg.boot_timeout_seconds,
-            transport=cfg.transport,
-            url=cfg.url,
-            headers=cfg.headers,
-        )
-        # Mark as loading so inventory shows "starting" during boot.
-        server._loading = True
-        # Optimistically register so get_inventory returns an entry immediately.
-        self._servers[cfg.name] = server
-        try:
-            ok = server.start()
-        finally:
-            server._loading = False
-        if not ok:
-            # Keep the failed entry in _servers so get_inventory can surface the
-            # error; the gateway can call shutdown() to remove it if desired.
-            pass
-        return ok
+            # Mark as loading so inventory shows "starting" during boot.
+            server._loading = True
+            # Optimistically register so get_inventory returns an entry immediately.
+            self._servers[cfg.name] = server
+            try:
+                ok = server.start()
+            finally:
+                server._loading = False
+            if not ok:
+                # Keep the failed entry in _servers so get_inventory can surface the
+                # error; the gateway can call shutdown() to remove it if desired.
+                pass
+            return ok
 
     def register_tools(
         self, registry: ToolRegistry, *, approver: ActionApprover | None = None
@@ -1769,9 +1798,9 @@ class MCPManager:
             registry: The ToolRegistry to mount tools onto.
             approver: Optional ActionApprover to gate destructive MCP tool calls.
         """
-        if approver is not None:
-            self._offers.in_registry(registry).approver = approver
         # By name, because the servers are here in the order in which they answered.
+        if approver is not None:
+            self._approver = approver
         for server_name, server in sorted(self._servers.items()):
             self._register_server_tools(server_name, server, registry)
 
@@ -1784,16 +1813,18 @@ class MCPManager:
         approver: ActionApprover | None = None,
     ) -> None:
         """Register a server's tools, replacing any names it registered before."""
-        self._offers.in_registry(registry).offer(server_name, server, approver)
-
-    @property
-    def _registered_tools(self) -> dict[str, list[str]]:
-        """The registry tool names actually registered for each server."""
-        return self._offers.names()
+        effective_approver = approver if approver is not None else self._approver
+        offered = self._offered_for(registry)
+        offered.offer(server_name, server, registry, approver=effective_approver)
+        self._registered_tools[server_name] = offered.tool_names(server_name)
 
     def follow_tool_changes(self, registry: ToolRegistry) -> None:
         """Bring *registry* up to date with the servers whose tools changed."""
-        self._offers.in_registry(registry).follow()
+        offered = self._offered_for(registry)
+        offered.follow(registry)
+        for server_name in self._servers:
+            if offered.tool_names(server_name):
+                self._registered_tools[server_name] = offered.tool_names(server_name)
 
     def register_server_tools(
         self,
@@ -1820,6 +1851,7 @@ class MCPManager:
         server = self._servers.get(server_name)
         if server is None:
             return False
+        self._offered_for(registry).withdraw(server_name, registry)
         self._register_server_tools(server_name, server, registry, approver=approver)
         return True
 
@@ -1830,9 +1862,10 @@ class MCPManager:
         model immediately, but the connection and inventory entry remain so the
         operator can re-enable it.  Returns the number of tools removed.
         """
-        return self._offers.in_registry(registry).withdraw(server_name)
+        self._registered_tools.pop(server_name, None)
+        return self._offered_for(registry).withdraw(server_name, registry)
 
-    def remove_server(self, server_name: str, registry: ToolRegistry | None = None) -> bool:  # noqa: ARG002
+    def remove_server(self, server_name: str, registry: ToolRegistry | None = None) -> bool:
         """Tear down a server completely: unregister tools, stop it, drop it.
 
         Used to delete a server at runtime so it disappears from the live
@@ -1841,8 +1874,7 @@ class MCPManager:
 
         Args:
             server_name: The logical name of the server to remove.
-            registry:    The live ToolRegistry of the chat that asks. The tools go from
-                every registry that has them, because the chats share the server.
+            registry:    Optional live ToolRegistry to unregister the tools from.
 
         Returns:
             ``True`` if the server was present and removed; ``False`` otherwise.
@@ -1850,12 +1882,19 @@ class MCPManager:
         server = self._servers.get(server_name)
         if server is None:
             return False
-        self._offers.withdraw(server_name)
+        for offered_registry, offered in list(self._offered_by_registry.items()):
+            try:
+                offered.withdraw(server_name, offered_registry)
+            except Exception:
+                logger.warning(
+                    "[mcp] failed to unregister tools for %r", server_name, exc_info=True
+                )
         try:
             server.stop()
         except Exception:
             logger.warning("[mcp] failed to stop server %r", server_name, exc_info=True)
         self._servers.pop(server_name, None)
+        self._registered_tools.pop(server_name, None)
         return True
 
     def get_server_tool_count(self, server_name: str) -> int:
@@ -1950,8 +1989,7 @@ class MCPManager:
         return sum(len(s.tools) for s in self._servers.values())
 
     def shutdown(self) -> None:
-        """Remove the tools of every server from every chat, and end the connections."""
-        for name, server in self._servers.items():
-            self._offers.withdraw(name)
+        """Terminate all MCP server connections."""
+        for _name, server in self._servers.items():
             server.stop()
         self._servers.clear()

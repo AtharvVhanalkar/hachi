@@ -86,7 +86,7 @@ def test_a_later_message_recalls_what_an_earlier_conversation_said(
 def test_recall_is_for_the_current_message_not_the_previous_one(
     open_session: OpenSession,
 ) -> None:
-    """BB-1363: from the second message on, recall answered the message before."""
+    """BB-1417: from the second message on, recall answered the message before."""
     writer = MemoryWriter(memory_dir=get_hachi_paths().memory_dir)
     writer.write_fact("The user keeps the spare key under the blue pot.")
     writer.write_fact("The user's pancake batter needs buttermilk.")
@@ -130,7 +130,7 @@ def test_what_another_program_sent_is_not_recalled_as_the_users_words(
 def test_an_apps_message_is_not_the_users_when_saving_its_answer_fails(
     open_session: OpenSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BB-381: the message was saved, and the error skipped the note that an app sent it."""
+    """BB-1425: the message was saved, and the error skipped the note that an app sent it."""
     app, _ = open_session()
     log_message = SessionStore.log_message
 

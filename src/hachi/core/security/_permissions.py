@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Literal
 
 from hachi.core.config import get_hachi_paths
-from hachi.core.security._ask_before import NEEDS_A_PERSON, NO_SWITCHES, AskBeforePolicy
+from hachi.core.security._ask_before import NEEDS_A_PERSON, AskBefore
 from hachi.core.security._blocked_folders import (
     blocked_folder_exposure,
     find_folder_of,
@@ -40,7 +40,7 @@ from hachi.core.security._command_policy import (
 )
 from hachi.core.security._read_only_tier import is_read_only, refuse_changes, refuse_operation
 from hachi.core.security._shown_path import shown_path
-from hachi.core.security._tier_rules import is_unc, limit_rules, parse_csv, read_rules, tier_of
+from hachi.core.security._tier_rules import limit_rules, read_rules, tier_of
 from hachi.core.security._transfer_commands import SAME_COMMAND, other_name, transfer_exposure
 
 # ==========================================
@@ -324,11 +324,24 @@ _TIER_DEFAULTS: dict[str, dict[str, dict[str, str]]] = {
 # ==========================================
 
 
+def _is_unc(raw: str) -> bool:
+    r"""Return True if *raw* is a Windows UNC path (``\\server\share`` or ``//server/share``)."""
+    stripped = raw.strip()
+    return stripped.startswith("\\\\") or stripped.startswith("//")
+
+
 def _resolve_path(raw: str) -> Path:
     """Resolve a raw path string to an absolute canonical path."""
     if raw.startswith("~"):
         return Path(raw).expanduser().resolve()
     return Path(raw).resolve()
+
+
+def _parse_csv(raw: str) -> tuple[str, ...]:
+    """Parse a comma-separated string into a tuple of stripped values."""
+    if not raw or not raw.strip():
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _get_config(node_map: dict, node_name: str, tier: str) -> dict[str, str]:
@@ -362,19 +375,14 @@ class PermissionGate:
     """
 
     def __init__(
-        self,
-        permissions_file: Path,
-        *,
-        at_most: Iterable[str] = (),
-        asks: AskBeforePolicy = NO_SWITCHES,
+        self, permissions_file: Path, *, at_most: Iterable[str] = (), asks: AskBefore | None = None
     ):
         """Parse device-permissions.og and build immutable rule sets.
 
-        Falls back to Sandbox defaults if the file is malformed. The tier is never looser
-        than any tier in *at_most*. A missing file names no tier, so the strictest one in
-        *at_most* applies then, or Sandbox. *asks* adds to what needs approval.
+        Falls back to Sandbox defaults if the file is missing or malformed. The tier is
+        never looser than any tier in *at_most*. *asks* adds to what needs approval.
         """
-        self.ask_before = asks
+        self.ask_before = asks or AskBefore()
         node_map = limit_rules(read_rules(permissions_file), at_most, _TIER_DEFAULTS)
         self._tier = tier_of(node_map, _TIER_DEFAULTS)
 
@@ -392,8 +400,8 @@ class PermissionGate:
         raw_blocked = cfg.get("blocked_paths", "")
 
         allow_all = raw_allowed.strip() == "*"
-        allowed = () if allow_all else tuple(_resolve_path(p) for p in parse_csv(raw_allowed))
-        blocked = tuple(_resolve_path(p) for p in parse_csv(raw_blocked))
+        allowed = () if allow_all else tuple(_resolve_path(p) for p in _parse_csv(raw_allowed))
+        blocked = tuple(_resolve_path(p) for p in _parse_csv(raw_blocked))
         changes = not is_read_only(self._tier)
 
         return FilesystemRules(
@@ -412,8 +420,8 @@ class PermissionGate:
         raw_blocked = cfg.get("blocked_commands", "")
 
         allow_all = raw_allowed.strip() == "*"
-        allowed = () if allow_all else parse_csv(raw_allowed)
-        blocked = parse_csv(raw_blocked)
+        allowed = () if allow_all else _parse_csv(raw_allowed)
+        blocked = _parse_csv(raw_blocked)
 
         return TerminalRules(
             enabled=cfg.get("enabled", "false").lower() == "true",
@@ -432,7 +440,7 @@ class PermissionGate:
         if not raw_allowed and self._tier == "unrestricted":
             raw_allowed = "*"
         allow_all = raw_allowed == "*"
-        allowlist = () if allow_all else tuple(parse_csv(raw_allowed))
+        allowlist = () if allow_all else tuple(_parse_csv(raw_allowed))
         return MCPRules(
             filesystem_enabled=cfg.get("enabled", "true").lower() == "true",
             allow_all_servers=allow_all,
@@ -513,7 +521,7 @@ class PermissionGate:
         # UNC paths (\\server\share or //server/share) bypass blocked-path checks
         # because they resolve to network locations that cannot be matched against
         # the local allowed_paths list.
-        refusal = "UNC network paths are not permitted." if is_unc(path) else None
+        refusal = "UNC network paths are not permitted." if _is_unc(path) else None
         refusal = refusal or refuse_operation(self._tier, operation)
         if refusal is not None:
             return PermissionResult.refused(refusal)
@@ -638,9 +646,8 @@ class PermissionGate:
             )
 
         change = refuse_changes(self._tier, command)
-        blocked = (
-            PermissionResult.refused(change) if change else self.blocked_pattern_denial(command)
-        )
+        blocked = PermissionResult.refused(change) if change else None
+        blocked = blocked or self.blocked_pattern_denial(command)
         blocked = blocked or self.blocked_pattern_denial(other_name(command))
         if blocked is not None:
             return blocked
@@ -822,7 +829,8 @@ class PermissionGate:
         """
         here = Path.cwd()
         may_stay = self._tier == "unrestricted" or self.check_path(str(here), "list").allowed
-        return here if may_stay else next((p for p in self._fs.allowed_paths if p.is_dir()), here)
+        folders = () if may_stay else self._fs.allowed_paths
+        return next((path for path in folders if path.is_dir()), here)
 
     def get_system_prompt_injection(self) -> str:
         """Returns a system prompt block informing the LLM of its boundaries.
@@ -931,7 +939,7 @@ class InteractivePermissionGate:
         return self._base.tier
 
     @property
-    def ask_before(self) -> AskBeforePolicy:
+    def ask_before(self) -> AskBefore:
         return self._base.ask_before
 
     @property

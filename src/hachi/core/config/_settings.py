@@ -71,8 +71,8 @@ class AskBeforeSettings(BaseModel):
 
     A flag that is on makes Hachi ask before a class of action in every permission tier, and
     refuse the action when nobody can answer. A flag that is off adds nothing: what the tier
-    asks about or refuses stays that way. ``AskBeforePolicy`` in ``hachi.core.security``
-    enforces the flags. The web UI shows the flags in Settings →
+    asks about or refuses stays that way. ``AskBefore`` in ``hachi.core.security`` enforces
+    ``network_egress`` and ``delete_files``. The web UI shows the flags in Settings →
     Permissions & safety.
 
     The keys mirror the toggle ids the frontend sends, so a single
@@ -81,7 +81,7 @@ class AskBeforeSettings(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    # Ask before a turn goes on over its own cost cap. If this is off, it goes on.
+    # Nothing reads this one. A task always stops at its cost cap.
     spend_over_threshold: bool = True
     # Ask before a tool or a command sends data off this machine. Opening a page doesn't count.
     network_egress: bool = True
@@ -406,7 +406,9 @@ class SearchSettings(BaseModel):
     tools (``web_search``, ``extract_url``) are registered automatically.
 
     Attributes:
-        provider:          Provider name.  ``"tavily"`` is the only built-in.
+        provider:          Provider name. Supported built-ins are ``"tavily"``
+                           (requires an API key) and opt-in ``"webrouter"``
+                           (keyless; requires ``hachi-og[webrouter]``).
                            ``None`` (default) = search tools not registered.
         max_calls_per_turn: Hard cap on outbound search/extract calls per agent turn.
                            ``0`` = disabled (no per-turn cap).

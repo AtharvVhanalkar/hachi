@@ -71,7 +71,7 @@ def log_turn(
         provider: The memory backend, if there is one.
 
     Returns:
-        The row of the turn's message, or None if it isn't kept.
+        The row of the turn's message, or None if it wasn't stored.
     """
     if not is_kept(turn.surface):
         return None

@@ -24,8 +24,8 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
-from hachi.core._retry_policy import RetryPolicy
-from hachi.core._retry_policy import is_transient as _is_transient
+from pydantic import BaseModel, ConfigDict
+
 from hachi.core.llm import (
     BaseLLMClient,
     LLMResponse,
@@ -42,17 +42,90 @@ from hachi.core.llm import (
     worth_waiting_for,
 )
 
-__all__ = [
-    "HealthRecorder",
-    "ProviderHealth",
-    "ResilientClient",
-    "RetryPolicy",
-    "resilient_call",
-]
-
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# HTTP status codes / exception patterns that indicate a transient error worth retrying.
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529})
+
+# Exception type names that are transient (matched by class name substring).
+_TRANSIENT_EXCEPTION_NAMES: tuple[str, ...] = (
+    "timeout",
+    "Timeout",
+    "RateLimitError",
+    "APIConnectionError",
+    "ConnectError",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "RemoteProtocolError",
+    "InternalServerError",
+    "OverloadedError",
+    "ServiceUnavailable",
+)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """Return ``True`` when *exc* is likely a transient error worth retrying."""
+    # BB-120: an exception may explicitly opt in/out of retry (e.g. a request that
+    # reached the server but was unanswered must not be re-sent).
+    flag = getattr(exc, "transient", None)
+    if isinstance(flag, bool):
+        return flag
+    cls_name = type(exc).__name__
+    for name in _TRANSIENT_EXCEPTION_NAMES:
+        if name in cls_name:
+            return True
+    # httpx / anthropic SDK may embed the status code as an attribute.
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if isinstance(status, int) and status in _TRANSIENT_STATUS_CODES:
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# RetryPolicy
+# ---------------------------------------------------------------------------
+
+
+class RetryPolicy(BaseModel):
+    """Configures retry and circuit-breaker behavior.
+
+    Args:
+        max_attempts: Total number of attempts (1 = no retry).
+        backoff_base_s: Base wait in seconds before the first retry; doubles each attempt.
+        timeout_s: How long to wait for a model's server to start answering, in seconds.
+            Default 60s.
+        breaker_threshold: Consecutive failures before the breaker opens.
+        breaker_cooldown_s: Seconds the breaker stays open before entering half-open.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    max_attempts: int = 3
+    backoff_base_s: float = 0.5
+    timeout_s: float = 60.0
+    breaker_threshold: int = 5
+    breaker_cooldown_s: float = 30.0
+
+    @classmethod
+    def from_config(cls, config: Any) -> RetryPolicy:
+        """Extract ``[routing.resilience]`` from a :class:`~hachi.core.config.ResolvedConfig`.
+
+        Falls back to defaults when the section is absent.
+        """
+        try:
+            routing = getattr(config, "routing", None)
+            if routing is not None:
+                res = getattr(routing, "resilience", None)
+                if res is not None:
+                    if isinstance(res, RetryPolicy):
+                        return res
+                    return cls.model_validate(res if isinstance(res, dict) else res.model_dump())
+        except Exception:
+            pass
+        return cls()
 
 
 # ---------------------------------------------------------------------------
@@ -360,8 +433,7 @@ class ResilientClient(BaseLLMClient):
             try:
                 with require_pictures(required=looks_first):
                     response = resilient_call(fn_builder(client), self._policy, recorder)
-                if client is not self._inner:
-                    response.model = str(getattr(client, "model", ""))
+                response.model = str(getattr(client, "model", ""))
                 self._note_answer_of(client)
                 return response
             except ModelCallStoppedError:
@@ -425,12 +497,10 @@ class ResilientClient(BaseLLMClient):
                 raise
         return (yield from self._stream(request, others_look=False))
 
-    def _stream_past_breaker(self, request: ModelRequest) -> Generator[str, None, LLMResponse]:
-        """Stream one answer while the breaker keeps the primary from being asked first.
-
-        If no other client answers, a primary that was only limited for a time is asked in spite
-        of the breaker, because the caller has waited for the limit to end (BB-811).
-        """
+    def _stream_past_breaker(
+        self, request: ModelRequest
+    ) -> Generator[str, None, LLMResponse]:
+        """Stream one answer while the breaker keeps the primary from being asked first."""
         limit = self._recorder.limit
         error = limit or RuntimeError(
             f"Provider {self._recorder._provider} circuit breaker is open"
@@ -448,10 +518,16 @@ class ResilientClient(BaseLLMClient):
                 error = exc
         if limit is None:
             raise error
-        return (yield from self._stream(request, others_look=False, others_error=error))
+        return (
+            yield from self._stream(request, others_look=False, others_error=error)
+        )
 
     def _stream(
-        self, request: ModelRequest, *, others_look: bool, others_error: Exception | None = None
+        self,
+        request: ModelRequest,
+        *,
+        others_look: bool,
+        others_error: Exception | None = None,
     ) -> Generator[str, None, LLMResponse]:
         """Stream one answer, or raise the refusal of a picture that *others_look* at too.
 
@@ -497,7 +573,7 @@ class ResilientClient(BaseLLMClient):
                 # BB-118: mid-stream failure; never retry/fail over (matches
                 # ExecutionLoop._stream_generate).
                 raise
-            if others_error:
+            if others_error is not None:
                 raise worth_waiting_for([others_error, exc]) from exc
             logger.warning(
                 "ResilientClient.generate_stream: primary failed (%s); "
@@ -548,11 +624,6 @@ class ResilientClient(BaseLLMClient):
         """
         clients = [self._inner, *(client for client, _recorder in self._fallbacks)]
         return max(int(getattr(client, "max_tokens", 0) or 0) for client in clients)
-
-    @property
-    def first_model(self) -> str:
-        """Return the model that the next call asks first, also after a fallback answered."""
-        return str(getattr(self._inner, "model", "unknown"))
 
     @property
     def base_url(self) -> str:

@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from hachi.core.agent import (
@@ -44,7 +45,6 @@ from hachi.core.config import (
     get_hachi_paths,
     permissions_in_force,
     resolve_enforced_caps,
-    write_missing_permissions,
 )
 from hachi.core.events import (
     BOOT_COMPLETE,
@@ -122,6 +122,7 @@ from hachi.core.runtime.state import ScheduledRun
 from hachi.core.security import (
     APPROVAL_TIMEOUT_SECONDS,
     ActionApprover,
+    AskBeforePolicy,
     CredentialVault,
     PermissionDecision,
     PermissionGate,
@@ -134,24 +135,21 @@ from hachi.core.security import (
 )
 from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
-from hachi.gateway._running_turns import report_failure
+from hachi.gateway._running_turns import report_failure, start_turn
 from hachi.gateway._session_conversation import open_conversation
 from hachi.gateway._turn_log import FinishedTurn, is_kept, log_turn, note_unsaved
 from hachi.gateway._turn_totals import read_totals
 from hachi.gateway._waiting_runs import note_turn
 from hachi.gateway.job_registry import build_job_registry
-from hachi.gateway.mcp_boot import (
-    ServerPool,
-    ServerStart,
-    config_start,
-    find_disabled,
-    node_start,
-    start_side_by_side,
-)
+from hachi.gateway.mcp_boot import ServerStart, reconcile_mcp_servers, start_side_by_side
 from hachi.gateway.run_wakes import save_wait
 from hachi.gateway.schedule_runs import run_in_chat
-from hachi.gateway.session_resources import open_run_state_store, shutdown_session_resources
-from hachi.gateway.shared_services import ProcessSharedServices, resolve_session_store
+from hachi.gateway.shared_services import (
+    ProcessSharedServices,
+    open_run_state_store,
+    resolve_session_store,
+    shutdown_session_resources,
+)
 from hachi.gateway.skill_library import list_skills, reload_tool_servers
 from hachi.gateway.turn_endings import ending_fields
 from hachi.gateway.turn_rewind import TurnLog, TurnRewindMixin
@@ -178,7 +176,6 @@ from hachi.jobs import (
 )
 from hachi.jobs.scheduler import Scheduler, ScheduleRunner, ScheduleStore
 from hachi.og_engine.engine import SkillEngine
-from hachi.og_engine.parser import OGNode
 from hachi.tools.catalog import TOOL_SPECS
 from hachi.tools.google_tools import GOOGLE_TOOL_NAMES
 from hachi.tools.registration import (
@@ -462,9 +459,6 @@ class AgentSession(TurnRewindMixin):
     surface: str = "cli"  # Where the session's messages are typed.
     _ending_since: float | None = None  # When the session was first told to end.
     scheduled_run: ScheduledRun | None = None  # The run of a schedule that it does.
-    _shared_services: ProcessSharedServices | None = None
-    _run: int | None = None  # How many agents have run its conversation, including this one.
-    _release_conversation: Callable[[], None] | None = None  # Tells others that it is free.
 
     def __init__(
         self,
@@ -517,6 +511,9 @@ class AgentSession(TurnRewindMixin):
         # Session persistence
         self._session_store: SessionStore | None = None
         self._session_id: str | None = None
+        self._run: int | None = None
+        self._release_conversation: Callable[[], None] | None = None
+        self.surface = "cli"  # Where the session's messages are typed.
         # Auto-title is generated once, from the first turn's exchange.
         self._title_generated: bool = False
         # Tracks the cumulative cost after the previous turn so we can compute the
@@ -537,6 +534,7 @@ class AgentSession(TurnRewindMixin):
 
         # Scheduler reference, set by boot_agent.
         self._scheduler: Any = None
+        self._shared_services: ProcessSharedServices | None = None
 
         # When True, _enqueue_title_job uses handler_name= instead of
         # func= so the job survives a restart.  Set by boot_agent when
@@ -924,10 +922,8 @@ class AgentSession(TurnRewindMixin):
         _emit(MCP_SERVER_STARTING, {"server": cfg.name})
         # A server that is added again gets a new connection, so the old one ends.
         self.mcp_manager.unregister_server_tools(cfg.name, registry)
-        shared = self._shared_services
-        pool = shared.mcp_pool if shared is not None else ServerPool(self.mcp_manager)
         try:
-            started = pool.start(cfg)
+            started = self.mcp_manager.setup_from_config(cfg)
         except Exception as exc:
             logger.warning("[mcp] hot-reload of '%s' failed: %s", cfg.name, exc)
             _emit(MCP_SERVER_FAILED, {"server": cfg.name, "reason": str(exc)})
@@ -968,7 +964,6 @@ class AgentSession(TurnRewindMixin):
         Returns:
             Dict with ``ok`` and ``removed_live`` (whether a live server existed).
         """
-        self.mcp_manager.unregister_server_tools(name, self.loop.registry)
         removed = self.mcp_manager.remove_server(name, self.loop.registry)
         return {"ok": True, "name": name, "removed_live": removed}
 
@@ -1194,6 +1189,10 @@ class AgentSession(TurnRewindMixin):
         fallback baked into :func:`generate_title`. Persisting is guarded so a
         store hiccup never surfaces as a turn error.
         """
+        if self._session_store:
+            existing = self._session_store.get_session(session_id)
+            if existing and existing.get("title"):
+                return str(existing["title"])
         client = getattr(self, "_title_client", None) or getattr(self.loop, "llm_client", None)
         # Pass cost_tracker so title-generation tokens are counted in the session's
         # cumulative spend.  The ``cost_tracker`` kwarg on generate_title is optional;
@@ -1298,7 +1297,9 @@ class AgentSession(TurnRewindMixin):
     # Chat Entry Point
     # ==========================================
 
-    def chat(self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None) -> str:
+    def chat(
+        self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None
+    ) -> str:
         """Send a message to the agent and trigger the autonomous loop.
 
         Architecture:
@@ -1403,12 +1404,7 @@ class AgentSession(TurnRewindMixin):
             report_failure(self._emit_event, turn_id, lambda: read_totals(self.loop)),
         ):
             try:
-                return self._chat_impl_inner(
-                    user_input,
-                    turn_id=turn_id,
-                    surface=surface,
-                    request_id=turn.request_id if turn is not None else None,
-                )
+                return self._chat_impl_inner(user_input, turn_id=turn_id, surface=surface)
             except BaseException:
                 # The model calls before the error cost money too (BB-600).
                 self._record_last_spend()
@@ -1495,16 +1491,14 @@ class AgentSession(TurnRewindMixin):
             )
         return None
 
-    def _chat_impl_inner(
-        self, user_input: str, *, turn_id: str, surface: str, request_id: str | None = None
-    ) -> str:
+    def _chat_impl_inner(self, user_input: str, *, turn_id: str, surface: str) -> str:
         """Inner implementation body (runs inside the agent.turn root span)."""
         self._emit_event(
             SESSION_CHAT_STARTED,
             {
                 "turn_id": turn_id,
                 "session_id": self._session_id,
-                "request_id": request_id,
+                "request_id": start_turn(turn_id),
                 "user_input": user_input,
                 "prompt_preview": user_input[:140],
                 **read_totals(self.loop),
@@ -1715,7 +1709,7 @@ class AgentSession(TurnRewindMixin):
             shared.release_schedule_runner(runner)
 
     def shutdown(self) -> None:
-        """Stop the running turn, save the session, and close everything that it owns."""
+        """Stop the running turn, save the session, and close everything that it holds."""
         self.end_turns()
         self._wait_for_last_turn()
         self._stop_schedule_runner()
@@ -1733,6 +1727,9 @@ class AgentSession(TurnRewindMixin):
                 logger.warning("shutdown: failed to capture episodic summary", exc_info=True)
 
         self._record_last_spend()
+        queue = getattr(self, "_job_queue", None)
+        if queue is not None and self._session_id:
+            queue.discard_pending_func_jobs(self._session_id)
         # End persistent session, owned job queue, and owned MCP pool (skipping shared singletons).
         has_ended = shutdown_session_resources(
             self,
@@ -1754,7 +1751,7 @@ class AgentSession(TurnRewindMixin):
             getattr(self.loop, "llm_client", None),
             getattr(self, "_sub_agent_client", None),
             getattr(self, "_title_client", None),
-            getattr(self.memory, "_llm_client", None),
+            getattr(getattr(self, "memory", None), "_llm_client", None),
         ):
             close = getattr(client, "close", None)
             if callable(close):
@@ -1814,40 +1811,19 @@ def _configure_mcp_servers(
     gate: PermissionGate,
     emit: Callable[[str, dict[str, Any]], None],
     config: dict[str, Any] | None = None,
-) -> None:
-    """Start the MCP servers that :func:`_find_mcp_servers` returns for the same arguments."""
-    starts = _find_mcp_servers(skill_engine, mcp_manager, gate, emit, config)
-    _report_mcp_servers(mcp_manager, emit, start_side_by_side(starts))
+    definitions: dict[str, str] | None = None,
+):
+    """Start MCP servers with permissions-aware configuration.
 
-
-def _report_mcp_servers(
-    mcp_manager: MCPManager,
-    emit: Callable[[str, dict[str, Any]], None],
-    results: Iterable[tuple[str, bool]],
-) -> None:
-    """Emit an event for each server that starts, or doesn't, as soon as *results* says so."""
-    for name, started in results:
-        if started:
-            tool_count = mcp_manager.get_server_tool_count(name)
-            emit(MCP_SERVER_READY, {"server": name, "tool_count": tool_count})
-        else:
-            emit(MCP_SERVER_FAILED, {"server": name, "reason": "startup failed"})
-
-
-def _find_mcp_servers(
-    skill_engine: SkillEngine,
-    mcp_manager: MCPManager,
-    gate: PermissionGate,
-    emit: Callable[[str, dict[str, Any]], None],
-    config: dict[str, Any] | None = None,
-) -> list[ServerStart]:
-    """Return the MCP servers to start, with permissions-aware configuration.
-
-    In addition to ``.og`` nodes with ``role=mcp``, also returns servers
+    In addition to ``.og`` nodes with ``role=mcp``, also boots servers
     declared under ``[mcp_servers]`` in ``settings.toml`` so API-registered
     servers (written by ``POST /runtime/mcp/register``) survive a gateway restart.
     Duplicate names (declared in both sources) are de-duped: the ``.og`` definition
     takes precedence and the TOML entry is skipped.
+
+    The filesystem MCP server's allowed directories are pulled dynamically from
+    the PermissionGate instead of being hardcoded in mcp-services.og.
+    Non-filesystem MCP servers (Gmail, Calendar, etc.) are started as-is.
 
     Args:
         skill_engine: The loaded skill engine containing MCP node definitions.
@@ -1856,36 +1832,86 @@ def _find_mcp_servers(
         emit: Event emitter callback for boot-progress events.
         config: Optional raw config dict (the same dict returned by
             :func:`~hachi.gateway.workspace.load_config`).  When provided,
-            ``config.get("mcp_servers", {})`` entries are parsed and returned
+            ``config.get("mcp_servers", {})`` entries are parsed and started
             after the ``.og`` pass, subject to the same permission gate.
     """
+    packs_root = str(get_hachi_paths().skills_dir / "packs")
+
     # An ``enabled = false`` flag under ``[mcp_servers.NAME]`` in settings.toml acts
     # as a per-server kill switch / deletion tombstone (written by the disable and
     # delete control-plane paths). It is honored for BOTH .og-declared servers and
     # API-registered TOML servers so a disabled/deleted server does not silently come
     # back on the next gateway boot.
-    disabled = find_disabled(config or {})
+    _mcp_enabled_map: dict[str, bool] = {}
+    if config is not None:
+        _raw_for_enabled = config.get("mcp_servers")
+        if isinstance(_raw_for_enabled, dict):
+            for _sname, _sentry in _raw_for_enabled.items():
+                if isinstance(_sentry, dict):
+                    _mcp_enabled_map[str(_sname)] = bool(_sentry.get("enabled", True))
+
+    # Track which server names were launched from .og nodes so TOML entries for
+    # the same name are skipped (de-dup: .og wins).
+    og_server_names: set[str] = set()
     starts: list[ServerStart] = []
     for node in skill_engine.get_nodes_by_role("mcp"):
-        if node.name in disabled:
+        if not _mcp_enabled_map.get(node.name, True):
             logger.info("_configure_mcp_servers: skipping disabled MCP server %r", node.name)
             emit(MCP_SERVER_FAILED, {"server": node.name, "reason": "disabled by operator"})
             continue
         emit(MCP_SERVER_STARTING, {"server": node.name})
-        refusal = _prepare_mcp_node(node, gate)
-        if refusal is not None:
-            emit(MCP_SERVER_FAILED, {"server": node.name, "reason": refusal})
-            continue
-        starts.append(node_start(mcp_manager, node))
+        if node.name == "filesystem_mcp":
+            # Skip entirely if user disabled MCP filesystem
+            if not gate.is_mcp_filesystem_enabled():
+                emit(
+                    MCP_SERVER_FAILED,
+                    {
+                        "server": node.name,
+                        "reason": "filesystem MCP disabled by permissions",
+                    },
+                )
+                continue
+
+            # Override the hardcoded args with resolved paths from device-permissions.og
+            allowed = gate.get_allowed_paths()
+            if allowed:
+                server = ("-y", "@modelcontextprotocol/server-filesystem")
+                node.config["args"] = [*server, *(str(p) for p in allowed)]
+        else:
+            # A non-filesystem MCP server runs an arbitrary command at boot.
+            # Community-pack-sourced and agent-authored servers must be tier-gated /
+            # explicitly approved so unapproved code cannot execute on next launch.
+            agent_authored = (node.config or {}).get("authored_by") == "agent"
+            trusted = (
+                not _node_is_community_pack(node.source_file, packs_root) and not agent_authored
+            )
+            decision = gate.is_mcp_server_allowed(node.name, trusted=trusted)
+            if not decision.allowed:
+                emit(
+                    MCP_SERVER_FAILED,
+                    {"server": node.name, "reason": decision.reason},
+                )
+                continue
+
+        # Start the server (filesystem with dynamic paths, or other MCP servers unchanged)
+        definition = repr(sorted((node.config or {}).items()))
+        starts.append(
+            ServerStart(node.name, partial(mcp_manager.setup_from_node, node), definition)
+        )
+        og_server_names.add(node.name)
 
     # Load TOML [mcp_servers] entries so servers registered via the API
     # (written to settings.toml by POST /runtime/mcp/register) survive a restart.
-    entries = (config or {}).get("mcp_servers")
-    og_server_names = {start.name for start in starts}
-    for server_name, entry in entries.items() if isinstance(entries, dict) else ():
+    toml_mcp_entries: dict[str, Any] = {}
+    if config is not None:
+        _raw = config.get("mcp_servers")
+        if isinstance(_raw, dict):
+            toml_mcp_entries = _raw
+
+    for server_name, entry in toml_mcp_entries.items():
         if not isinstance(entry, dict):
             continue
-        if server_name in disabled:
+        if not entry.get("enabled", True):
             # Disabled / deleted (tombstone): do not boot it.
             logger.info("_configure_mcp_servers: skipping disabled MCP server %r", server_name)
             continue
@@ -1897,63 +1923,47 @@ def _find_mcp_servers(
             )
             continue
         emit(MCP_SERVER_STARTING, {"server": server_name})
-        found = _read_mcp_entry(server_name, entry, gate)
-        if not isinstance(found, MCPServerConfig):
-            emit(MCP_SERVER_FAILED, {"server": server_name, "reason": found})
-            mcp_manager.register_boot_failure(server_name, found)
+        try:
+            cfg = MCPServerConfig.from_toml_entry(server_name, entry)
+        except Exception:
+            _reason = "invalid TOML config"
+            emit(MCP_SERVER_FAILED, {"server": server_name, "reason": _reason})
+            mcp_manager.register_boot_failure(server_name, _reason)
+            logger.warning(
+                "_configure_mcp_servers: failed to parse TOML entry for %r",
+                server_name,
+                exc_info=True,
+            )
             continue
-        starts.append(config_start(mcp_manager, found))
-    return starts
 
+        # TOML [mcp_servers] entries are USER-authored config (added by the user via the
+        # UI/CLI or by editing settings.toml directly), so they are trusted by definition,
+        # unlike community-pack .og servers (which are web-installed code and must be
+        # tier-gated). Without trusted=True, a UI-registered server is silently DENIED under
+        # the default "guided" tier and never appears in the conversation.
+        decision = gate.is_mcp_server_allowed(server_name, trusted=True)
+        if not decision.allowed:
+            emit(MCP_SERVER_FAILED, {"server": server_name, "reason": decision.reason})
+            mcp_manager.register_boot_failure(server_name, decision.reason)
+            continue
 
-def _prepare_mcp_node(node: OGNode, gate: PermissionGate) -> str | None:
-    """Give the filesystem server its folders, and return why a server may not start, if so.
-
-    The filesystem MCP server's allowed directories are pulled dynamically from
-    the PermissionGate instead of being hardcoded in mcp-services.og.
-    Non-filesystem MCP servers (Gmail, Calendar, etc.) are started as-is.
-    """
-    if node.name == "filesystem_mcp":
-        # Skip entirely if user disabled MCP filesystem
-        if not gate.is_mcp_filesystem_enabled():
-            return "filesystem MCP disabled by permissions"
-        # Override the hardcoded args with resolved paths from device-permissions.og
-        allowed = gate.get_allowed_paths()
-        if allowed:
-            server = ("-y", "@modelcontextprotocol/server-filesystem")
-            node.config["args"] = [*server, *(str(p) for p in allowed)]
-        return None
-    # A non-filesystem MCP server runs an arbitrary command at boot.
-    # Community-pack-sourced and agent-authored servers must be tier-gated /
-    # explicitly approved so unapproved code cannot execute on next launch.
-    packs_root = str(get_hachi_paths().skills_dir / "packs")
-    agent_authored = (node.config or {}).get("authored_by") == "agent"
-    trusted = not _node_is_community_pack(node.source_file, packs_root) and not agent_authored
-    decision = gate.is_mcp_server_allowed(node.name, trusted=trusted)
-    return None if decision.allowed else decision.reason
-
-
-def _read_mcp_entry(
-    server_name: str, entry: dict[str, Any], gate: PermissionGate
-) -> MCPServerConfig | str:
-    """Return the server that a TOML entry declares, or why it can't start."""
-    try:
-        cfg = MCPServerConfig.from_toml_entry(server_name, entry)
-    except Exception:
-        logger.warning(
-            "_configure_mcp_servers: failed to parse TOML entry for %r",
-            server_name,
-            exc_info=True,
+        starts.append(
+            ServerStart(server_name, partial(mcp_manager.setup_from_config, cfg), repr(cfg))
         )
-        return "invalid TOML config"
 
-    # TOML [mcp_servers] entries are USER-authored config (added by the user via the
-    # UI/CLI or by editing settings.toml directly), so they are trusted by definition,
-    # unlike community-pack .og servers (which are web-installed code and must be
-    # tier-gated). Without trusted=True, a UI-registered server is silently DENIED under
-    # the default "guided" tier and never appears in the conversation.
-    decision = gate.is_mcp_server_allowed(server_name, trusted=True)
-    return cfg if decision.allowed else decision.reason
+    running: list[str] = []
+    if definitions is not None:
+        disabled = {name for name, enabled in _mcp_enabled_map.items() if not enabled}
+        starts, running = reconcile_mcp_servers(mcp_manager, starts, definitions, disabled)
+    for name in running:
+        tool_count = mcp_manager.get_server_tool_count(name)
+        emit(MCP_SERVER_READY, {"server": name, "tool_count": tool_count})
+    for name, started in start_side_by_side(starts):
+        if started:
+            tool_count = mcp_manager.get_server_tool_count(name)
+            emit(MCP_SERVER_READY, {"server": name, "tool_count": tool_count})
+        else:
+            emit(MCP_SERVER_FAILED, {"server": name, "reason": "startup failed"})
 
 
 # ==========================================
@@ -1965,7 +1975,7 @@ _SWEEP_INTERVAL_SECONDS = 30  # how often to check for timed-out WAITING runs
 
 def _boot_recover_runs(
     job_queue: "JobQueue",
-    registry: "JobRegistry | None",
+    registry: "JobRegistry",
     wait_registry: Any,
     emit: Any,
 ) -> None:
@@ -2045,6 +2055,15 @@ def _start_timeout_sweep(
 # ==========================================
 # Weekly failure-report scheduler
 # ==========================================
+
+
+def _read_interactions(*, limit: int) -> list[dict[str, Any]]:
+    """Return the newest rows of the interaction log, from a store opened for this call."""
+    store = SessionStore()
+    try:
+        return store.get_interactions(limit=limit)
+    finally:
+        store.shutdown()
 
 
 def _start_eval_report_scheduler(
@@ -2481,6 +2500,8 @@ def boot_agent(
     # 0. Inspect pre-boot settings.toml / device-permissions.og before ensure_workspace()
     # writes default settings.toml so an existing .og file is never silently escalated.
     permissions_file = get_workspace_dir() / "device-permissions.og"
+    from hachi.core.config._permission_tier import write_missing_permissions
+
     write_missing_permissions(permissions_file)
     permissions = permissions_in_force(permissions_file)
     gate = permissions.gate
@@ -2501,11 +2522,17 @@ def boot_agent(
         },
     )
 
-    # 1. Load Local Configuration and Brain. The version comes first, so the session also
-    # adopts a routing that is saved while it starts.
+    # 1. Load Local Configuration and Brain, then reconcile PermissionGate + ActionApprover.
+    # The routing version comes first, so the session also adopts a routing that is saved
+    # while it starts.
     routing_version = ProcessSharedServices.routing_version()
     config = load_config()
     brain_prompt = load_brain()
+
+    _perms_cfg = (
+        config.get("permissions", {}) if isinstance(config.get("permissions"), dict) else {}
+    )
+    _ask_before_policy = AskBeforePolicy.from_config(_perms_cfg.get("ask_before"))
 
     provider_config = config.get("provider", {})
     model_name = provider_config.get("model") or config.get("agent", {}).get("model", DEFAULT_MODEL)
@@ -2634,16 +2661,19 @@ def boot_agent(
         },
     )
 
-    # 4. Bring the process-shared MCP Manager up to date with the settings (BB-363).
+    # 4. Reuse the process-shared MCP Manager (configured once per process, BB-363).
     # Pass the raw config dict so TOML [mcp_servers] entries are also started.
     tool_servers = reload_tool_servers(skill_engine)
-    disabled_servers = find_disabled(config)
-
-    def _bring_up_servers(manager: MCPManager) -> None:
-        starts = _find_mcp_servers(tool_servers, manager, gate, emit_runtime_event, config)
-        _report_mcp_servers(manager, emit_runtime_event, _shared.mcp_pool.bring_up(starts))
-
-    mcp_manager = _shared.ensure_mcp_configured(_bring_up_servers, disabled_servers)
+    mcp_manager = _shared.ensure_mcp_configured(
+        lambda mgr: _configure_mcp_servers(
+            tool_servers,
+            mgr,
+            gate,
+            emit_runtime_event,
+            config=config,
+            definitions=_shared.mcp_definitions,
+        )
+    )
     mcp_tool_count = mcp_manager.total_tool_count
 
     emit_runtime_event(
@@ -2780,7 +2810,7 @@ def boot_agent(
 
     # 7. Initialize the Memory Manager.
     # Background calls go to the user's own provider, unless the settings name another
-    # model for them (BB-1350).
+    # model for them (BB-1420).
     settings = ResolvedConfig.model_validate(config)
     summary_client = session_background_client(settings, Capability.COMPACTION, client)
     known = _registry_for_cost and _registry_for_cost.context_window_of(model_name)
@@ -2883,7 +2913,13 @@ def boot_agent(
     deps = _make_deps()
     registrar = ToolRegistrar()
     registration_results = registrar.install(TOOL_SPECS, deps)
-    for name in disabled_servers:  # One can still run for the chats that had it before.
+    raw_mcp = config.get("mcp_servers")
+    disabled_mcp = {
+        str(name)
+        for name, entry in (raw_mcp.items() if isinstance(raw_mcp, dict) else ())
+        if isinstance(entry, dict) and not entry.get("enabled", True)
+    }
+    for name in disabled_mcp:  # One can still run for the chats that had it before.
         mcp_manager.unregister_server_tools(name, tool_registry)
     browser_controller = registration_results.get("browser")
 
@@ -3002,8 +3038,14 @@ def boot_agent(
         router=_model_router,
         routing_store=getattr(_shared, "routing_store", None),
     )
-    # The other switches ask through ``tool_registry.access``.
-    loop.configure_ask_before(gate.ask_before.only_spending(), action_approver)
+    loop.configure_ask_before(
+        AskBeforePolicy(
+            spend_over_threshold=_ask_before_policy.spend_over_threshold,
+            network_egress=False,
+            delete_files=False,
+        ),
+        action_approver,
+    )
 
     loop._applied_routing_version = routing_version
 
@@ -3026,16 +3068,15 @@ def boot_agent(
         read_models=read_models,
         job_queue=job_queue,
     )
-    _shared.attach_session(session)
-    session._shared_services = _shared
     session.action_approver = action_approver
+    _shared.attach_session(session)
     open_conversation(session, session_store, gateway_id=session_id, saved_id=resume_session_id)
     if session._session_id is not None:
         save_each_call(cost_tracker, session_store, session._session_id)
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
         session._max_daily_cost_usd = max_daily_cost_usd
-        # The loop and its sub-agents check the cap again before each call (BB-1348).
+        # The loop and its sub-agents check the cap again before each call (BB-1402).
         cost_tracker.spend_scope.daily_budget = DailyBudget(
             limit_usd=max_daily_cost_usd,
             read_ledger=lambda: session_store.get_daily_spend(today_utc_str()),
@@ -3208,8 +3249,10 @@ def boot_agent(
     # ------------------------------------------------------------------
     _eval_cfg = EvalReportSettings.model_validate(config.get("eval_reports", {}))
     if _eval_cfg.enabled:
+        # The thread outlives this session, whose store closes with it.
+        _interactions = SimpleNamespace(get_interactions=_read_interactions)
         _start_eval_report_scheduler(
-            session_store, get_hachi_paths(), _eval_cfg, emit_runtime_event, shared=_shared
+            _interactions, get_hachi_paths(), _eval_cfg, emit_runtime_event, shared=_shared
         )
 
     emit_runtime_event(

@@ -99,7 +99,7 @@ const RUN_LINES_MAX = 400;
 // start:
 //   _costCumAtTurnStart:  the last cumulative value seen before this turn's
 //                         first `usage.updated` event. Starts at 0 for the
-//                         first turn; carries forward across turns.
+//                         first turn; carries forward across transcript.
 //   _spentAtTurnStart:    the `spent` field in the store at the moment we
 //                         open the SSE stream, so we can reconstruct the
 //                         absolute `spent` as turns accumulate.
@@ -468,7 +468,7 @@ function showUsage(payload: Record<string, unknown>): void {
     const turnDelta = Math.max(0, cumCost - _costCumAtTurnStart);
     store.hydrate({
       taskSpent: Math.round(turnDelta * 1000) / 1000,
-      // Without the day's total, one turn's cost would pass for today's spend (BB-1349).
+      // Without the day's total, one turn's cost would pass for today's spend (BB-349).
       ...(_spentAtTurnStart === undefined
         ? {}
         : { spent: Math.round((_spentAtTurnStart + turnDelta) * 1000) / 1000 }),
@@ -504,7 +504,8 @@ function isOfRun({ turn_id: turnId }: transcript.TurnEvent): boolean {
   const { dataMode, messages } = useStore.getState();
   if (dataMode !== 'live') return false;
   return (
-    !turnId || messages.some((m) => m.replyTurn?.id === turnId && m.replyTurn.requestId === _runKey)
+    !turnId ||
+    messages.some((m) => m.replyTurn?.id === turnId && m.replyTurn.requestId === _runKey)
   );
 }
 
@@ -819,6 +820,11 @@ export async function switchSessionLive(sessionId: string): Promise<void> {
     sessions: sessions.map((s) => ({ ...s, active: s.id === sessionId })),
   });
   await _conversation.readHistory();
+}
+
+/** Return the id that messages go to, a gateway id or a saved one, or null before the first. */
+export function readLiveSessionId(): string | null {
+  return _conversation.id;
 }
 
 /** The session this tab sends to, by its gateway id or its saved one, or null before its first send. */

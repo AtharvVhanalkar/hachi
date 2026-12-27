@@ -222,7 +222,7 @@ def _read_local_image(path: str, gate: Any | None) -> tuple[bytes, str, str] | s
     return _check_image(raw, target, gate)
 
 
-def _check_image(raw: bytes, target: Path, gate: object) -> tuple[bytes, str, str] | str:
+def _check_image(raw: bytes, target: Path, gate: Any | None) -> tuple[bytes, str, str] | str:
     """Return an image with its type and its path, or why the model can't look at it."""
     # Prefer the file extension; fall back to magic-byte sniffing for
     # extension-less files (e.g. content-addressed attachment blobs).

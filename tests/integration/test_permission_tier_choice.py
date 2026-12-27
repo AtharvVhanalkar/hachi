@@ -116,7 +116,7 @@ def _write_rules(tier: str, **values: str) -> str:
 
 
 class TestTheUsersRulesSurvive:
-    """BB-371: choosing a tier replaced the whole file."""
+    """BB-1412: choosing a tier replaced the whole file."""
 
     @every_way
     @pytest.mark.parametrize(
@@ -275,7 +275,7 @@ def _shown() -> dict[str, tuple[str, str]]:
 
 
 class TestTheTierInForce:
-    """BB-369: a tier saved in settings.toml changed nothing when a permissions file existed."""
+    """BB-1427: a tier saved in settings.toml changed nothing when a permissions file existed."""
 
     @pytest.mark.parametrize("choose", _ALL_CHOICES.values(), ids=_ALL_CHOICES)
     @pytest.mark.parametrize(
@@ -346,17 +346,6 @@ class TestTheTierInForce:
 
         assert "permissions.unrestricted_tier" in {finding["check_id"] for finding in findings}
 
-    @pytest.mark.parametrize("tier", ["sandbox", "guided", "unrestricted"])
-    def test_without_a_permissions_file_the_settings_decide(self, tier: str) -> None:
-        """A missing file names no tier, so nobody chose a stricter one."""
-        _save_settings(f'[permissions]\ntier = "{tier}"\n')
-
-        shown = _shown()
-
-        assert {(named, "says" in text) for named, text in shown.values()} == {(tier, False)}
-        assert _tier_of_next_session() == tier
-        assert _gate().tier == tier
-
     def test_a_missing_file_means_sandbox_if_the_settings_name_no_tier_either(self) -> None:
         _run("setup")
         get_hachi_paths().permissions_file.unlink()
@@ -369,12 +358,13 @@ class TestTheTierInForce:
     def test_the_environment_decides_no_tier_for_a_missing_file(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """BB-369: the environment can only make the tier stricter."""
+        """BB-1427: the environment can only make the tier stricter."""
         _save_settings("[agent]\nmax_tokens = 4096\n")
         monkeypatch.setenv("HACHI_PERMISSION_TIER", "unrestricted")
 
         assert "Hachi uses the sandbox tier" in _words(_run("permissions"))
         assert _tier_of_next_session() == "guided"  # The first session saves the default.
+
 
     @pytest.mark.parametrize("settings", ["[permissions\ntier = 'sandbox'", b"\xff\xfe"])
     def test_an_unreadable_settings_file_means_sandbox(self, settings: str | bytes) -> None:

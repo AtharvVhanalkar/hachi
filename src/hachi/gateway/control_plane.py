@@ -426,7 +426,6 @@ class GatewayControlPlane:
                 "owner_token_hash": None,
             }
             self._lifecycle.touch(session_id)
-
         if self._on_connect is not None:
             try:
                 self._on_connect(session_id, req)
@@ -535,8 +534,10 @@ class GatewayControlPlane:
                 used = self._connections.pop(normalized_session_id)
                 self._connections[normalized_session_id] = used
         if not known_live:
-            # The messages route resumes a session that can carry on before it gets here,
-            # so a known one can't: the caller has to create a new session.
+            # Distinguish a known-but-expired session (has history in SQLite)
+            # from a garbage id so the frontend can recover gracefully.
+            # The messages route resumes a session that can carry on before it gets
+            # here, so this one can't: the caller has to create a new session.
             _known_in_db = self._is_session_in_store(normalized_session_id)
             raise (
                 SessionExpiredError(normalized_session_id)
@@ -585,10 +586,33 @@ class GatewayControlPlane:
                 session_id = self._api_sessions.get(session_key)
                 known = bool(session_id and session_id in self._connections)
             if session_id and not known and self.saved_sessions is not None:
-                self.saved_sessions.resume(session_id, owner_token_hash)  # It can rest (BB-702).
+                # It can rest (BB-702).
+                self.saved_sessions.resume(session_id, owner_token_hash)
                 known = self.saved_sessions.is_live(session_id)
             if not known:
-                created = self.create_session(client_id=f"api:{session_key}", surface="api")
+                created = self.create_session(
+                    client_id=f"api:{session_key}",
+                    surface="api",
+                    protocol_version=PROTOCOL_VERSION,
+                    capabilities=[],
+                )
+                session_id = created["session_id"]
+                with self._connections_lock:
+                    self._api_sessions[session_key] = session_id
+                # Stamp ownership immediately, mirroring the /sessions create route;
+                # the sessions of channel senders must not be ownerless.
+                if owner_token_hash is not None:
+                    self.set_session_owner(session_id, owner_token_hash)
+            with self._connections_lock:
+                session_id = self._api_sessions.get(session_key)
+                known = bool(session_id and session_id in self._connections)
+            if not known:
+                created = self.create_session(
+                    client_id=f"api:{session_key}",
+                    surface="api",
+                    protocol_version=PROTOCOL_VERSION,
+                    capabilities=[],
+                )
                 session_id = created["session_id"]
                 with self._connections_lock:
                     self._api_sessions[session_key] = session_id
@@ -620,7 +644,7 @@ class GatewayControlPlane:
                 identity instead of staying ownerless.
         """
         session_id = self.get_or_create_session(session_key, owner_token_hash=owner_token_hash)
-        with self.running_turns.answer({session_id}):  # A chat that answers doesn't rest.
+        with self.running_turns.answer({session_id}, None):  # A chat that answers doesn't rest.
             if self.saved_sessions is not None:
                 self.saved_sessions.resume(session_id, owner_token_hash)
             return self.send_message(session_id=session_id, prompt=prompt)

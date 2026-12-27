@@ -3,8 +3,7 @@
 A gateway session can run turns that nobody watches: a schedule, a resumed run, or an API
 client without an approval screen. So a turn has nobody to ask unless whoever starts it
 says otherwise with :func:`person_attached`. Sub-agents run their own loop without the
-turn's approvals, so they are refused at once as well. A request from outside of a turn
-waits for an answer in the approval registry.
+turn's approvals, so they are refused at once as well.
 """
 
 from __future__ import annotations
@@ -134,8 +133,8 @@ class SessionApprover(RegistryApprover):
         """Create the approver of a gateway session.
 
         Args:
-            emit: Receives the ``permission.requested`` and ``permission.decided`` events.
-            timeout: Seconds a request waits in the registry before it counts as denied.
+            emit: Receives the permission request and decision events.
+            timeout: Seconds a request waits before it counts as denied.
             session_id: The gateway session that the requests belong to.
             policy: Decides what needs no approval, and when there is nobody to ask.
         """
@@ -155,9 +154,12 @@ class SessionApprover(RegistryApprover):
 
     def require(self, action: str, summary: str, detail: str = "") -> tuple[bool, str]:
         """Ask for a destructive action, as :class:`ActionApprover` describes."""
-        if self._policy.is_final(action) or _active.get() is None:
+        if self._policy.allows(action):
             return self._policy.require(action, summary, detail)
         if not self.can_ask():
+            state = _active.get()
+            if state is None or _person_attached.get():
+                return self._policy.require(action, summary, detail)
             return super().require(action, summary, detail)
         decision = self.decide(action_request(action, summary, detail))
         approved = decision.action != "deny"
@@ -224,15 +226,11 @@ def build_session_permissions(
     if handler is not None:
         return InteractivePermissionGate(gate, handler, emit), HandlerApprover(handler, emit)
     switches = gate.ask_before
+    asks = gate.tier == "guided" or (gate.tier == "unrestricted" and switches.is_on)
+    if session_id is None or not asks:
+        return gate, PolicyApprover(gate.tier, switches)
     policy = PolicyApprover(gate.tier, switches)
-    if session_id is None:
-        return gate, policy
     approver = SessionApprover(emit, timeout, session_id, policy)
-    if gate.tier == "guided":
-        asking_gate = InteractivePermissionGate
-    elif gate.tier == "unrestricted" and switches.covers_actions:
-        asking_gate = SwitchGate
-    else:
-        return gate, approver
+    asking_gate = InteractivePermissionGate if gate.tier == "guided" else SwitchGate
     # The registry approver announces each request, so the gate gets no emitter of its own.
     return asking_gate(gate, approver.decide, attended=approver.can_ask), approver

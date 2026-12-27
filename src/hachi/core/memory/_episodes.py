@@ -31,7 +31,7 @@ def save_session_episode(provider: MemoryProvider, store: SessionStore, session_
     """Save the episode of a session that is ending.
 
     It holds only what the user typed, and the answers that can't repeat a file, a web page,
-    or another program's message (BB-391).
+    or another program's message (BB-1429).
 
     Args:
         provider: The session's memory provider.

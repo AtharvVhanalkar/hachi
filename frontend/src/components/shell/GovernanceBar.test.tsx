@@ -24,7 +24,7 @@ describe('GovernanceBar (BB-273)', () => {
   });
 });
 
-describe('GovernanceBar safety notice (BB-369)', () => {
+describe('GovernanceBar safety notice (BB-1427)', () => {
   it('shows why the safety level differs from the saved one', () => {
     useStore.setState({ safety: 'guarded', safetyNotice: 'Two files name different tiers.' });
     render(<GovernanceBar />);

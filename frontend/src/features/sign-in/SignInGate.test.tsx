@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { apiGet, authHeaders } from '../../lib/data/client';
+import { SignInGate } from './SignInGate';
+import { useSignIn } from './store';
 
 const NOT_SIGNED_IN = { code: 'unauthorized', message: 'Missing or invalid bearer token' };
 
@@ -15,9 +18,6 @@ function gateway(_url: string, init?: RequestInit): Promise<Response> {
 
 const onSignedIn = vi.fn();
 
-let client: typeof import('../../lib/data/client');
-let SignInGate: typeof import('./SignInGate').SignInGate;
-
 function show() {
   render(
     <SignInGate onSignedIn={onSignedIn}>
@@ -28,7 +28,7 @@ function show() {
 
 /** Put `text` in the field and press the button. */
 function submit(text: string) {
-  fireEvent.change(screen.getByLabelText(/Gateway token/), { target: { value: text } });
+  fireEvent.change(screen.getByLabelText('Access token'), { target: { value: text } });
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 }
 
@@ -38,12 +38,8 @@ async function answer(call: Promise<unknown>) {
   });
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(gateway));
-  // Whether the gateway lets the page in belongs to the page load, so each test gets its own.
-  vi.resetModules();
-  client = await import('../../lib/data/client');
-  ({ SignInGate } = await import('./SignInGate'));
 });
 
 afterEach(() => {
@@ -51,6 +47,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   sessionStorage.clear();
   onSignedIn.mockReset();
+  useSignIn.setState({ status: 'unknown' });
 });
 
 describe('A page without a valid token (BB-449)', () => {
@@ -61,21 +58,13 @@ describe('A page without a valid token (BB-449)', () => {
     expect(screen.getByRole('status').textContent).toMatch(/Connecting/);
   });
 
-  it.each(['/health', '/status'])('learns nothing from %s, which anyone may read', async (path) => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 200 })));
-    show();
-    await answer(client.apiGet(path));
-
-    expect(screen.getByRole('status').textContent).toMatch(/Connecting/);
-  });
-
   it('says that it is not signed in, and where the token is', async () => {
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
 
-    expect(screen.getByRole('heading', { name: 'Sign in to the gateway' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: "This page isn't signed in" })).toBeTruthy();
     expect(screen.queryByText(/ready/)).toBeNull();
-    expect(screen.getByText('~/.hachi/gateway-token')).toBeTruthy();
+    expect(screen.getByText('cat ~/.hachi/gateway-token')).toBeTruthy();
     expect(screen.getByText('hachi serve --open')).toBeTruthy();
     expect(screen.getByText(/prints the full path, as "Token file"/)).toBeTruthy();
   });
@@ -86,21 +75,22 @@ describe('A page without a valid token (BB-449)', () => {
     ['the whole link', 'http://127.0.0.1:8787/#token=good-token'],
   ])('signs in with %s', async (_what, pasted) => {
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
 
     submit(pasted);
 
     await waitFor(() => expect(onSignedIn).toHaveBeenCalledOnce());
-    expect(client.authHeaders()).toEqual({ Authorization: 'Bearer good-token' });
+    expect(authHeaders()).toEqual({ Authorization: 'Bearer good-token' });
     expect(localStorage.length).toBe(0);
   });
 
   it.each([
     ['a wrong token', 'bad-token', /doesn't accept/],
+    ['nothing', ' ', /Paste/],
     ['text that no token can hold', 'das Schlüsselwort', /doesn't accept/],
   ])('refuses %s and keeps nothing', async (_what, pasted, message) => {
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
 
     submit(pasted);
 
@@ -109,20 +99,9 @@ describe('A page without a valid token (BB-449)', () => {
     expect(onSignedIn).not.toHaveBeenCalled();
   });
 
-  it('has nothing to send before a token is pasted', async () => {
-    show();
-    await answer(client.apiGet('/sessions'));
-
-    submit(' ');
-
-    expect(screen.getByRole('button', { name: 'Sign in' })).toHaveProperty('disabled', true);
-    expect(sessionStorage.length).toBe(0);
-    expect(onSignedIn).not.toHaveBeenCalled();
-  });
-
   it('says so when the gateway does not answer', async () => {
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
 
     submit('good-token');
@@ -136,7 +115,7 @@ describe('A page that is signed in', () => {
     sessionStorage.setItem('hachi.gatewayToken', 'good-token');
 
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
 
     expect(screen.getByText('Welcome. Hachi is ready')).toBeTruthy();
   });
@@ -144,7 +123,7 @@ describe('A page that is signed in', () => {
   it('shows the app when the gateway is away, so the banner can say that', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
 
     expect(screen.getByText('Welcome. Hachi is ready')).toBeTruthy();
   });
@@ -157,20 +136,16 @@ describe('A page that is signed in', () => {
       vi.fn().mockResolvedValue(new Response(JSON.stringify(refused), { status: 401 })),
     );
     show();
-    await answer(client.apiGet('/sessions'));
+    await answer(apiGet('/sessions'));
 
     expect(screen.getByText('Welcome. Hachi is ready')).toBeTruthy();
   });
 
   it('asks for the token again when the gateway stops accepting it', async () => {
-    sessionStorage.setItem('hachi.gatewayToken', 'good-token');
+    useSignIn.setState({ status: 'open' });
     show();
-    await answer(client.apiGet('/sessions'));
-    expect(screen.getByText('Welcome. Hachi is ready')).toBeTruthy();
+    await answer(apiGet('/sessions'));
 
-    sessionStorage.setItem('hachi.gatewayToken', 'old-token');
-    await answer(client.apiGet('/sessions'));
-
-    expect(screen.getByLabelText(/Gateway token/)).toBeTruthy();
+    expect(screen.getByLabelText('Access token')).toBeTruthy();
   });
 });

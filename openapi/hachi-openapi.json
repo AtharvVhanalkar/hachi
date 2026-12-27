@@ -5556,16 +5556,6 @@
             "title": "Status",
             "default": "received"
           },
-          "scan_status": {
-            "type": "string",
-            "enum": [
-              "unscanned",
-              "clean",
-              "quarantined"
-            ],
-            "title": "Scan Status",
-            "default": "unscanned"
-          },
           "created_at": {
             "type": "string",
             "title": "Created At"

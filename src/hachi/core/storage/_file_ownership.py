@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import secrets
-import sqlite3
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from hachi.core.storage._files import FileMeta
 
@@ -39,16 +38,6 @@ _META_COLUMNS = (
     "extracted_text_ref",
     "problem",
 )
-
-
-def open_files_database(path: Path) -> sqlite3.Connection:
-    """Open the database of uploaded files, whose rows can be read by column name."""
-    conn = sqlite3.connect(str(path), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    return conn
 
 
 def ensure_owner_table(conn: sqlite3.Connection) -> None:

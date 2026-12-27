@@ -1,4 +1,4 @@
-"""BB-379: a provider change keeps the conversation of every live session.
+"""BB-1441: a provider change keeps the conversation of every live session.
 
 The change starts a new agent for each live session, because an agent's model client is
 fixed when it starts. The new agent used to start with an empty conversation of its own.

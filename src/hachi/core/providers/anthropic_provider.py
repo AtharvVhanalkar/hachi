@@ -96,14 +96,14 @@ class AnthropicProvider:
 
         Args:
             model_id: The Anthropic model identifier.
-            **opts: ``max_tokens`` is forwarded to ``create_llm_client``. A ``timeout`` isn't,
-                because it would cut off a long answer that is already paid for.
-                ``ResilientClient`` limits how long the server may take to open one.
+            **opts: Forwarded to ``create_llm_client`` (e.g. ``max_tokens``).
         """
         config = dict(self._provider_config)
         config["model"] = model_id
         config.setdefault("kind", "anthropic")
         max_tokens: int = int(opts.pop("max_tokens", 4096))
+        if "timeout" in opts and opts["timeout"] is not None:
+            config["timeout"] = float(opts.pop("timeout"))
         return create_llm_client(config, secret_store=self._secret_store, max_tokens=max_tokens)
 
     def health(self) -> ProviderHealth:

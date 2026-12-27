@@ -136,7 +136,7 @@ class MemoryIndex:
             conn.close()
 
     def _init_db(self) -> None:
-        with file_lock(self._db_path):  # Another process may be creating it now (BB-394).
+        with file_lock(self._db_path):  # Another process may be creating it now (BB-1428).
             self._create_or_replace_tables()
 
     def _create_or_replace_tables(self) -> None:
@@ -145,7 +145,7 @@ class MemoryIndex:
         except sqlite3.DatabaseError as exc:
             if not is_damage(exc):
                 raise
-            # BB-1355: the memory files hold everything that is in the index.
+            # BB-1407: the memory files hold everything that is in the index.
             kept = set_aside_database(self._db_path)
             logger.warning(
                 "The memory index was damaged, so Hachi is building a new one from your "

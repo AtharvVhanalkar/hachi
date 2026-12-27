@@ -206,21 +206,6 @@ describe('a turn from another tab (BB-461)', () => {
     await isWorking();
     await reads('Q: before', 'A: Saved.', 'Q: from a phone', 'A: Hello');
   });
-
-  it('takes the place of the message that was edited there, and of what followed', async () => {
-    gateway.save('live-1', 't0', 'before', 'Saved.');
-    gateway.save('live-1', 't1', 'a typo', 'What?');
-    gateway.listed = [{ id: 'live-1', title: 'Chat' }];
-    await openPage();
-    await reads('Q: before', 'A: Saved.', 'Q: a typo', 'A: What?');
-
-    await waitFor(() => expect(gateway.streams('live-1')).toBe(1));
-    gateway.emit('live-1', null, 'session.rewound', { turn_id: 't1' });
-    gateway.start('live-1', 't2', 'no typo');
-    gateway.say('live-1', 't2', 'Yes.');
-
-    await reads('Q: before', 'A: Saved.', 'Q: no typo', 'A: Yes.');
-  });
 });
 
 describe('switching to another conversation during an answer (BB-462)', () => {

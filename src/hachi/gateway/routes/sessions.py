@@ -31,7 +31,7 @@ from hachi.gateway.schemas.sessions import (
 )
 from hachi.gateway.session_stream import StreamWindow, session_event_stream
 from hachi.gateway.session_view import SessionView
-from hachi.gateway.shared_services import ProcessSharedServices, resolve_session_store
+from hachi.gateway.shared_services import resolve_session_store
 from hachi.gateway.slash_commands import handle_slash_command
 from hachi.gateway.turns import TurnRequest, new_turn_id
 
@@ -155,10 +155,10 @@ def _add_message_routes(
     _check_session_ownership: Callable[[str, str | None], None],
 ) -> None:
     """Add the route that sends a message, or answers a slash command, in a session."""
+    inflight_gate = InFlightIdempotencyGate()
     # A turn holds its thread while it waits for a person to answer an approval request.
     # Turns get threads of their own, so the routes that deliver the answer keep theirs.
     turn_threads = anyio.CapacityLimiter(resolve_thread_limiter())
-    inflight_gate = InFlightIdempotencyGate()
 
     @sessions.post(
         "/{session_id}/messages",
@@ -179,21 +179,35 @@ def _add_message_routes(
         sessions = control_plane.saved_sessions
         target = sessions.message_target(session_id, caller_hash) if sessions else session_id
         _check_session_ownership(target, caller_hash)
-        # Ingress idempotency: a duplicate POST (client retry, reconnect, or double-click)
-        # carrying the same key gets the prior turn's response instead of re-running the
-        # turn (no double spend, no duplicate side effects). The header wins over the body
-        # field; an absent key disables it. One that arrives while the first still runs
-        # waits for its response (BB-364).
+        # Ingress idempotency: a duplicate POST (client retry, reconnect, or
+        # double-click) carrying the same key replays the prior turn's
+        # response instead of re-running the whole turn (no double spend, no duplicate
+        # side effects). The header wins over the body field; an absent key disables it.
+        # One that arrives while the first still runs waits for its response (BB-432).
         idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
+        return _answer_once(session_id, target, payload, idem_key, caller_hash)
+
+    def _answer_once(
+        session_id: str,
+        target: str,
+        payload: SessionMessageRequest,
+        idem_key: str,
+        caller_hash: str | None,
+    ) -> dict[str, Any]:
         store = resolve_session_store() if idem_key else None
+        sessions = control_plane.saved_sessions
 
         def _execute_turn() -> dict[str, Any]:
+            # Intercept slash commands before the LLM.
             slash_result: dict[str, Any] | None = handle_slash_command(
                 control_plane, payload.prompt
             )
             if slash_result is not None:
                 return slash_result
-            answering = control_plane.running_turns.answer({target, session_id})
+            request_turn = TurnRequest(
+                turn_id=new_turn_id(), rewind_to=payload.rewind_to_turn_id
+            )
+            answering = control_plane.running_turns.answer({target, session_id}, idem_key or None)
             with person_attached(), answering:  # A chat that answers doesn't rest.
                 if sessions is not None:
                     sessions.resume(target, caller_hash)
@@ -203,9 +217,10 @@ def _add_message_routes(
                     control_plane.max_prompt_chars,
                     caller_hash=caller_hash,
                 )
-                turn = TurnRequest(new_turn_id(), payload.rewind_to_turn_id, idem_key or None)
-                result = control_plane.send_message(session_id=target, prompt=augmented, turn=turn)
-            result.update(session_id=session_id, turn_id=turn.turn_id)
+                result = control_plane.send_message(
+                    session_id=target, prompt=augmented, turn=request_turn
+                )
+            result.update(session_id=session_id, turn_id=request_turn.turn_id)
             return result
 
         def _is_kept() -> bool:
@@ -310,11 +325,18 @@ def _add_control_routes(
 
         def _delete_empty() -> int:
             try:
-                shared = ProcessSharedServices.instance()
-                store = shared.session_store if shared is not None else None
-                if store is None:  # No chat was opened yet.
-                    store = resolve_session_store()
-                return int(store.delete_empty_sessions()) if store is not None else 0
+                from hachi.gateway.shared_services import ProcessSharedServices
+
+                _shared = ProcessSharedServices.instance()
+                if _shared is not None and hasattr(_shared, "session_store"):
+                    _store = _shared.session_store
+                    if _store is not None and hasattr(_store, "delete_empty_sessions"):
+                        return int(_store.delete_empty_sessions())
+                    return 0
+                # Fallback: instantiate a fresh store (same DB file).
+                from hachi.core.sessions import SessionStore
+
+                return int(SessionStore().delete_empty_sessions())
             except Exception:
                 _log.warning(
                     "cleanup_empty_sessions: failed to delete empty sessions", exc_info=True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict
 from typing import Any
 
@@ -32,6 +33,8 @@ from hachi.gateway.provider_routing import (
 )
 from hachi.gateway.spend_caps import find_caps_in_force
 from hachi.gateway.workspace import get_permissions_file
+
+_logger = logging.getLogger(__name__)
 
 
 def _set_switches(config: ResolvedConfig, switches: dict[str, object]) -> None:

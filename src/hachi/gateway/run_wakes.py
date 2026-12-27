@@ -9,11 +9,11 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.events import RUN_SUSPENDED, now_iso
-from hachi.core.runtime import waits
+from hachi.core.runtime import store, waits
 from hachi.core.runtime.resume import can_resume
 from hachi.core.runtime.state import RunState, RunStatus, WaitCondition, WaitKind
 from hachi.gateway._waiting_runs import run_so_far
-from hachi.gateway.session_resources import open_run_state_store
+from hachi.gateway.shared_services import open_run_state_store
 from hachi.jobs import Job
 
 if TYPE_CHECKING:
@@ -153,8 +153,11 @@ def queue_missing_wakes(queue: JobQueue) -> None:
     Args:
         queue: The queue whose worker carries on tasks.
     """
-    with open_run_state_store() as runs:
+    runs = store.RunStateStore()
+    try:
         waiting = [run for run in runs.waiting() if run.turn_id and not run.detail]
+    finally:
+        runs.close()
     queued = {job.payload.get("run_id") for job in queue.find_unfinished(_WAKE)}
     for run in waiting:
         if run.wait and run.wait.kind is WaitKind.TIME and run.run_id not in queued:

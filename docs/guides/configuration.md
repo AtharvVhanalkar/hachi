@@ -175,8 +175,7 @@ A folder that you allow or block with `hachi permissions` in a terminal reaches 
 If you edit one of the two files by hand and they name different tiers, Hachi uses the stricter one, because it can't tell which one you meant.
 `hachi doctor`, `hachi permissions`, and both UIs show the tier in force and which file says what.
 To settle it, choose a tier again in one of the ways above.
-If `device-permissions.og` is missing, the tier in `settings.toml` counts, and the next session writes the file again without your own rules.
-If `settings.toml` names no tier either, or if Hachi can't read a file or a tier name, that counts as `"sandbox"`.
+A missing `device-permissions.og` counts as `"sandbox"`, and so does a file or a tier name that Hachi can't read.
 
 When you change the tier, Hachi keeps the rules you set in `device-permissions.og`, such as your folders, commands, and comments.
 Rules you didn't change get the new tier's defaults.
@@ -192,7 +191,7 @@ A command or a page that has to save something there says that it can't.
 
 In the `"guided"` tier, the web UI and the terminal UI ask you before Hachi runs a command that isn't on the allowed list, uses a path outside the allowed folders, deletes a file, or does something like sending an email.
 They also ask about a command on the allowed list when this form of it isn't known to be safe.
-For example, `git status` and `git commit` run right away, but Hachi asks about `npm run`, `npx`, `pip download`, `git clone`, `git push`, and `find -delete`, because they can run arbitrary code, delete files, or send data out.
+For example, `git status`, `git commit`, and `npm ls` run right away, but Hachi asks about `npm run`, `npx`, `pip download`, `git clone`, `git push`, and `find -delete`, because they can run arbitrary code, delete files, or send data out.
 It asks about `git commit` too when the repository has commit hooks.
 
 You can allow the request once, allow it for the rest of the session, or deny it.
@@ -224,11 +223,10 @@ In the `"unrestricted"` tier, these rules for Git don't apply.
 These settings add to what the tier asks about, in the `"guided"` and the `"unrestricted"` tier.
 The `"sandbox"` tier refuses these actions anyway.
 Turning one off allows nothing that the tier asks about or refuses.
-The question about the cost cap comes in every tier, and the caps for a conversation and for a day always end a task.
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
-| `spend_over_threshold` | bool | `true` | Hachi asks before a task goes on over its [per-task cost cap](#limits). If you turn it off, the task goes on without asking |
+| `spend_over_threshold` | bool | `true` | None yet. A task always stops at its [per-task cost cap](#limits). |
 | `network_egress` | bool | `true` | Hachi asks before it sends something off your machine |
 | `delete_files` | bool | `true` | Hachi asks before it deletes files |
 
@@ -338,7 +336,7 @@ Chats and sub-agents that work at the same time can therefore pass a cap togethe
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
-| `provider` | str\|null | `null` | Search provider (`"tavily"` to enable web search) |
+| `provider` | str\|null | `null` | Search provider (`"tavily"` for Tavily, or `"webrouter"` for keyless search with the `hachi-og[webrouter]` extra) |
 | `max_calls_per_turn` | int | `10` | Max search/extract calls per turn |
 | `cache_ttl_seconds` | float | `300.0` | In-session cache TTL in seconds |
 | `window_max_calls` | int | `60` | Sliding-window rate limit call count |

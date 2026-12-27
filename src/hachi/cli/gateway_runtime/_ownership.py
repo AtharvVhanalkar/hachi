@@ -7,7 +7,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar
 
 from hachi.core.sessions import SessionStore
-from hachi.gateway.shared_services import identify_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -50,13 +49,13 @@ class SavedChats:
         """
         with self._lock:
             path = self._find_path()
-            file = identify_file(path)
+            file = _identify(path)
             if file is None and not create_if_missing:
                 return None
             if self._store is None or file != self._file:  # `hachi restore` replaces it (BB-733).
                 self._close()
                 self._store = SessionStore(db_path=str(path))
-                self._file = identify_file(path)
+                self._file = _identify(path)
             store = self._store
         return read(store)
 
@@ -69,6 +68,15 @@ class SavedChats:
         if self._store is not None:
             self._store.shutdown()
             self._store = None
+
+
+def _identify(path: Path) -> tuple[int, int] | None:
+    """Return what tells a file from another one with the same path, or None if there is none."""
+    try:
+        found = path.stat()
+    except FileNotFoundError:
+        return None
+    return found.st_dev, found.st_ino
 
 
 class _OwnershipMixin:

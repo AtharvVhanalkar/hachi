@@ -6,13 +6,14 @@ import json
 import logging
 import threading
 from typing import TYPE_CHECKING, Any, TypeAlias
-from weakref import WeakSet
 
 from hachi.core.errors import MCPError
-from hachi.core.mcp._tool_guard import build_mcp_tool_handler, sanitize_mcp_schema
+from hachi.core.mcp._tool_call import ToolFailedError
+from hachi.core.mcp._tool_guard import is_destructive_mcp_tool, sanitize_mcp_schema
+from hachi.core.security import guard_untrusted
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Mapping
 
     from hachi.core.agent import ToolRegistry
     from hachi.core.mcp._client import MCPServerConnection
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
 
     # A tool as its server describes it, by the name that the model sees.
     Definitions: TypeAlias = dict[str, dict[str, Any]]
-    FindServer: TypeAlias = Callable[[str], MCPServerConnection | None]
 
 logger = logging.getLogger(__name__)
 
@@ -45,24 +45,12 @@ def note_tool_change_in(body: str, changed: threading.Event) -> None:
 
 
 class OfferedTools:
-    """The tools that one registry, so one chat, holds from each MCP server.
+    """The tools that a session's registry holds from each of its MCP servers."""
 
-    Attributes:
-        approver: Is asked before a destructive tool runs, when none is named for its server.
-        by_server: The tools of each server, by the names that the model sees.
-    """
-
-    def __init__(self, find_server: FindServer, registry: ToolRegistry) -> None:
-        """Offer nothing yet.
-
-        Args:
-            find_server: Returns the connection that a server's name stands for now, if any.
-            registry: Gets the tools.
-        """
-        self.approver: ActionApprover | None = None
-        self.by_server: dict[str, Definitions] = {}
-        self._find_server = find_server
-        self._registry = registry
+    def __init__(self, servers: Mapping[str, MCPServerConnection]) -> None:
+        """Keep the tools of *servers*, which may gain and lose servers later."""
+        self._servers = servers
+        self._offered: dict[str, Definitions] = {}
         # What was registered under each name. Hachi can register a tool of its own after it.
         self._schemas: dict[str, dict[str, Any]] = {}
         self._approvers: dict[str, ActionApprover | None] = {}
@@ -72,151 +60,146 @@ class OfferedTools:
         self,
         server_name: str,
         server: MCPServerConnection,
+        registry: ToolRegistry,
+        *,
         approver: ActionApprover | None = None,
     ) -> None:
         """Register the tools of *server* as ``{server_name}_{tool}``.
 
-        A tool with the name of one that is there already is left out (BB-534). A tool that
-        is destructive asks *approver* before each call, also one that the server adds later.
+        A tool with the name of one that is there already is left out (BB-534).
         """
         with self._lock:
-            self._approvers[server_name] = approver or self.approver
-            self._registry.unregister(self._registered(server_name))
+            registry.unregister(self._registered(server_name, registry))
+            self._approvers[server_name] = approver
             listed = _definitions(server_name, server)
-            tools = _without_taken(listed, self._registry)
-            self.by_server[server_name] = tools
+            tools = _without_taken(listed, registry)
+            self._offered[server_name] = tools
             _note_left_out(server_name, listed, tools)
             for name, tool in tools.items():
-                self._register(server_name, name, tool)
+                self._register(server_name, name, tool, server, registry)
 
-    def withdraw(self, server_name: str) -> int:
-        """Remove the server's tools from the registry, and return how many there were."""
+    def tool_names(self, server_name: str) -> list[str]:
+        """Return the names that are registered for *server_name*."""
         with self._lock:
-            tools = self._registered(server_name)
-            self.by_server.pop(server_name, None)
-            return self._registry.unregister(tools)
+            return list(self._offered.get(server_name, {}))
 
-    def follow(self) -> None:
-        """Bring the registry up to date with the servers whose tools changed.
+    def withdraw(self, server_name: str, registry: ToolRegistry) -> int:
+        """Remove the server's tools from *registry*, and return how many there were."""
+        with self._lock:
+            tools = self._registered(server_name, registry)
+            self._approvers.pop(server_name, None)
+            self._offered.pop(server_name, None)
+            return registry.unregister(tools)
+
+    def follow(self, registry: ToolRegistry) -> None:
+        """Bring *registry* up to date with the servers whose tools changed.
 
         A server whose tools were withdrawn stays out.
         """
-        for server_name in list(self.by_server):
-            server = self._find_server(server_name)
-            if server is None or getattr(server, "_loading", False) is True:
+        for server_name in list(self._offered):
+            server = self._servers.get(server_name)
+            if server is None:
                 continue
-            try:
-                server.reload_tools()
-            except MCPError as exc:
-                logger.warning("[mcp] %s: can't list its changed tools: %s", server_name, exc)
-            with self._lock:
-                if server_name in self.by_server:
-                    self._replace(server_name, server)
+            reload_tools = getattr(server, "reload_tools", None)
+            if reload_tools is not None:
+                try:
+                    reload_tools()
+                except MCPError as exc:
+                    logger.warning("[mcp] %s: can't list its changed tools: %s", server_name, exc)
+                with self._lock:
+                    if server_name in self._offered:
+                        self._replace(server_name, server, registry)
 
-    def _registered(self, server_name: str) -> Definitions:
-        """Return the server's tools that are still in the registry."""
-        schemas = {schema["name"]: schema for schema in self._registry.get_schemas()}
+    def _registered(self, server_name: str, registry: ToolRegistry) -> Definitions:
+        """Return the server's tools that are still in *registry*."""
+        schemas = {schema["name"]: schema for schema in registry.get_schemas()}
         return {
             name: tool
-            for name, tool in self.by_server.get(server_name, {}).items()
+            for name, tool in self._offered.get(server_name, {}).items()
             if name in schemas and schemas[name] is self._schemas.get(name)
         }
 
-    def _replace(self, server_name: str, server: MCPServerConnection) -> None:
+    def _replace(
+        self, server_name: str, server: MCPServerConnection, registry: ToolRegistry
+    ) -> None:
         """Register what is new or different, and remove what is gone or different."""
-        before = self._registered(server_name)
+        before = self._registered(server_name, registry)
         listed = _definitions(server_name, server)
-        now = _without_taken(listed, self._registry, own=before)
+        now = _without_taken(listed, registry, own=before)
         if now == before:
             return
-        self._registry.unregister([name for name in before if now.get(name) != before[name]])
+        registry.unregister([name for name in before if now.get(name) != before[name]])
         for name, tool in now.items():
             if before.get(name) != tool:
-                self._register(server_name, name, tool, group="mcp")
-        self.by_server[server_name] = now
+                self._register(server_name, name, tool, server, registry, group="mcp")
+        self._offered[server_name] = now
         logger.info("[mcp] %s: now offers %d tools", server_name, len(now))
         _note_left_out(server_name, listed, now)
 
     def _register(
-        self, server_name: str, name: str, tool: dict[str, Any], group: str = "core"
+        self,
+        server_name: str,
+        name: str,
+        tool: dict[str, Any],
+        server: MCPServerConnection,
+        registry: ToolRegistry,
+        group: str = "core",
     ) -> None:
         schema = sanitize_mcp_schema(server_name, tool, name)
         hints = tool.get("annotations")
-        reads_only = isinstance(hints, dict) and hints.get("readOnlyHint") is True
-        run_tool = self._handler(server_name, name, tool)
-        self._registry.access.declare(
-            run_tool, reads_only=False, sends=lambda _input: not reads_only
-        )
-        self._registry.register(schema, run_tool, group, is_replaceable=True)
-        self._schemas[name] = schema
+        sends = not (isinstance(hints, dict) and hints.get("readOnlyHint") is True)
+        run_tool = self._handler(server_name, name, tool, server, registry)
+        registry.access.declare(run_tool, reads_only=False, sends=lambda _input: sends)
+        if registry.register(schema, run_tool, group, is_replaceable=True):
+            self._schemas[name] = schema
+        else:
+            logger.warning(
+                "[mcp] skipping tool '%s' from server '%s': name collides with an existing tool",
+                name,
+                server_name,
+            )
 
-    def _handler(self, server_name: str, name: str, tool: dict[str, Any]) -> Callable[..., str]:
-        """Return the function that runs one tool, and then keeps up with the server."""
-        access, approver = self._registry.access, self._approvers[server_name]
+    def _handler(
+        self,
+        server_name: str,
+        name: str,
+        tool: dict[str, Any],
+        server: MCPServerConnection,
+        registry: ToolRegistry,
+    ) -> Callable[..., str]:
+        """Return the function that runs one tool, and labels what the server says."""
+        original_name = str(tool.get("name") or "")
+        source = f"MCP tool '{original_name}' (server '{server.name}')"
+        approver = self._approvers.get(server_name)
 
         def run_tool(**arguments: Any) -> str:
-            try:
-                # The server may have a new connection, because the chats share it.
-                server = self._find_server(server_name)
-                if server is None or tool not in server.tools:
-                    raise MCPError(
-                        f"MCP server '{server_name}' changed or removed '{tool['name']}'. "
-                        "Look at your tools again before you repeat the call."
-                    )
-                # ``ToolAccess`` has already asked, if one of its switches covers the call.
-                has_asked = access.asks_before(name, run_tool, arguments)
-                call = build_mcp_tool_handler(
-                    server, tool, approver=None if has_asked else approver
+            if is_destructive_mcp_tool(tool) and approver is not None:
+                action = f"mcp:{server.name}:{original_name}"
+                summary = (
+                    f"Run destructive MCP tool '{original_name}' on server '{server.name}'"
                 )
-                return call(**arguments)
+                args_preview = json.dumps(arguments, default=str)[:300]
+                detail = f"server={server.name} tool={original_name} args={args_preview}"
+                approved, reason = approver.require(action, summary, detail)
+                if not approved:
+                    return f"Permission Denied: {reason}"
+            try:
+                answer = server.call_tool(original_name, arguments)
+            except ToolFailedError as failure:
+                text, _flagged = guard_untrusted(failure.detail, source=source)
+                raise ToolFailedError(f"{source} reported a failure:\n{text}") from failure
+            except MCPError as error:
+                if "rpc_error" not in error.context:  # Hachi's own words
+                    raise
+                text, _flagged = guard_untrusted(error.detail, source=source)
+                refusal = f"{source} refused the call:\n{text}"
+                raise MCPError(refusal, context=error.context) from error
             finally:
-                self.follow()
+                self.follow(registry)
+            text, _flagged = guard_untrusted(answer, source=source)
+            return str(text)
 
         return run_tool
-
-
-class ToolOffers:
-    """What every chat of a process holds from the MCP servers that the chats share (BB-363).
-
-    Each chat has a registry and an approver of its own.
-    """
-
-    def __init__(self, find_server: FindServer) -> None:
-        """Offer nothing yet.
-
-        Args:
-            find_server: Returns the connection that a server's name stands for now, if any.
-        """
-        self._find_server = find_server
-        self._registries: WeakSet[ToolRegistry] = WeakSet()
-        self._lock = threading.Lock()
-
-    def in_registry(self, registry: ToolRegistry) -> OfferedTools:
-        """Return what *registry* holds. The registry keeps it, so both end together."""
-        with self._lock:
-            offered = registry.server_tools
-            if registry not in self._registries or not isinstance(offered, OfferedTools):
-                offered = registry.server_tools = OfferedTools(self._find_server, registry)
-                self._registries.add(registry)
-            return offered
-
-    def withdraw(self, server_name: str) -> None:
-        """Remove the server's tools from every chat."""
-        for offered in self._all():
-            offered.withdraw(server_name)
-
-    def names(self) -> dict[str, list[str]]:
-        """Return the names of each server's tools, in any chat."""
-        found: dict[str, dict[str, None]] = {}
-        for offered in self._all():
-            for server_name, tools in list(offered.by_server.items()):
-                found.setdefault(server_name, {}).update(dict.fromkeys(tools))
-        return {server_name: list(tools) for server_name, tools in found.items()}
-
-    def _all(self) -> list[OfferedTools]:
-        with self._lock:
-            held = [registry.server_tools for registry in self._registries]
-        return [offered for offered in held if isinstance(offered, OfferedTools)]
 
 
 def _definitions(server_name: str, server: MCPServerConnection) -> Definitions:

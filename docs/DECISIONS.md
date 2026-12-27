@@ -2590,7 +2590,7 @@ Search the original messages and the saved facts for the current message, and sh
 ## Tell page loads from API calls in the gateway (2026-12-23)
 
 Found.
-Four web UI pages share their URL with a `GET` API route, so a refresh showed the route's JSON (BB-1351).
+Four web UI pages share their URL with a `GET` API route, so a refresh showed the route's JSON (BB-1413).
 A test had recorded the clash and suggested moving the pages under `/app/*` or the API under `/api/*`.
 
 Decided.
@@ -2604,7 +2604,7 @@ The request already says which of the two it wants: a browser marks a page load 
 ## Replace lone surrogates instead of rejecting them (2026-12-23)
 
 Found.
-A string with half of a surrogate pair can't be encoded as UTF-8, and one such message broke its session for good (BB-1352).
+A string with half of a surrogate pair can't be encoded as UTF-8, and one such message broke its session for good (BB-1414).
 Such text can come from a JSON request, a channel, a command-line argument, a file, a tool, or the model.
 
 Decided.
@@ -2619,7 +2619,7 @@ The character carries no meaning on its own, so replacing it loses nothing the s
 
 Found.
 A session has two ids: the UUID that `POST /sessions` returns, and the id of its row in `sessions.db`.
-Issue 1 kept both and left the full resume for later, so after a restart neither id could take a message (BB-1353).
+Issue 1 kept both and left the full resume for later, so after a restart neither id could take a message (BB-1439).
 
 Decided.
 Both ids stay, and the row now holds the UUID.
@@ -2632,7 +2632,7 @@ A message for either one starts an agent that carries on in the same row, and no
   Approvals and grants live in memory and end with the process.
 - `DELETE` with the UUID closes a session for good and keeps its history.
   `DELETE` with the saved id removes both.
-- An agent that replaces a live one, for example after a provider change, carries on in the same row too (BB-379).
+- An agent that replaces a live one, for example after a provider change, carries on in the same row too (BB-1441).
 - Channel senders and OpenAI-style clients have no session id to come back with, so after a restart they start a new conversation, as before.
 - Each run of a session numbers its events from its run number times 10,000,000, so an old cursor is always below the new events.
 - The session's surface is saved too.
@@ -2645,7 +2645,7 @@ A counter in the row gives event numbers that never go back, also when the clock
 ## Send the user's text only to a provider that the settings name (2026-12-23)
 
 Found.
-The router built a client for any model in its bundled list, with whatever key the environment held, so a chat for a local server could go to OpenAI or Anthropic (BB-1366).
+The router built a client for any model in its bundled list, with whatever key the environment held, so a chat for a local server could go to OpenAI or Anthropic (BB-1421).
 
 Decided.
 Once a provider is set, only `[provider]` and the entries in `[providers]` can receive chat, images, sub-agent tasks, or background calls.
@@ -2677,41 +2677,22 @@ A person who asks Hachi to remember something expects that to work, whatever it 
 ## Use the strictest tier when settings.toml and the permissions file disagree (2026-12-23)
 
 Found.
-The permission gate read its tier only from `device-permissions.og`, and `hachi config-set`, a hand edit, and `HACHI_PERMISSION_TIER` changed only `settings.toml` or the environment (BB-369).
+The permission gate read its tier only from `device-permissions.og`, and `hachi config-set`, a hand edit, and `HACHI_PERMISSION_TIER` changed only `settings.toml` or the environment (BB-1427).
 A user who chose `sandbox` kept the looser tier, and `hachi doctor` and both UIs showed the setting instead of the tier in force.
 
 Decided.
 `save_permission_tier` (`src/hachi/core/config/_permission_tier.py`) writes a chosen tier to both files.
 `permissions_in_force` in the same module uses the strictest tier that `settings.toml`, `HACHI_PERMISSION_TIER`, and the permissions file name, and returns a notice when they disagree.
-A `settings.toml` without a tier has no say, and an unreadable source counts as `sandbox`.
+A `settings.toml` without a tier has no say, and a missing or unreadable source counts as `sandbox`.
 
 Why.
 Both files are meant to be edited by hand, and nothing records which edit came last, so Hachi can't know which tier the user meant.
 The stricter one can cost the user a refused action and a notice, and the looser one can cost them files.
 
-Confirmed on 2026-12-26, after 0.4.1.
-Version 0.4.1 rewrote `device-permissions.og` for the tier in `settings.toml` at each start (BB-357), also when that tier was looser.
-Version 0.4.0 wrote `guided` into `settings.toml` when somebody saved any setting, so a user who had chosen `sandbox` with `hachi permissions` could lose it that way.
-The maintainer chose the strictest tier.
-A missing permissions file names no tier, so `settings.toml` decides then, as in 0.4.1.
-
-## Ask before a turn goes over its own cost cap (2026-12-26)
-
-Found.
-Our loop always stopped at `limits.max_turn_cost_usd`, and version 0.4.1 asks first while `spend_over_threshold` is on, and goes on without a question while it is off (BB-357).
-
-Decided.
-The behavior of 0.4.1 stays, in every permission tier.
-A turn that nobody watches, such as a schedule or a sub-agent, stops at the cap while the switch is on.
-The caps for a conversation and for a day always end a turn, and no approval lifts them.
-
-Why.
-The maintainer chose it: the person at the screen can judge best whether a task is worth more, and the two other caps still limit the damage.
-
 ## Enforce the ask-before switches in every tier, and let unknown tools count as sending (2026-12-23)
 
 Found.
-The web UI saved `permissions.ask_before`, and nothing read it (BB-386).
+The web UI saved `permissions.ask_before`, and nothing read it (BB-1438).
 
 Decided.
 `network_egress` and `delete_files` make Hachi ask in the `guided` and the `unrestricted` tier, and Hachi refuses the action when nobody can answer.

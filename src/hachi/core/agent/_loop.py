@@ -34,7 +34,7 @@ from typing import Any
 from hachi.core.agent import _safety_guards, _spend_guard, _turn_outcome
 from hachi.core.agent._answer_room import AnswerRoom
 from hachi.core.agent._retry_wait import describe_retry, plan_retry
-from hachi.core.agent._tool_arguments import prepare_arguments
+from hachi.core.agent._tool_arguments import prepare_arguments, without_nulls
 from hachi.core.agent._tool_results import TOOL_RESULT_CHARS, TOOL_THREAD_PREFIX, ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
 from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, unfinished_note
@@ -159,7 +159,6 @@ class ToolRegistry:
         # tool fails safe (visible/callable) rather than silently hidden.
         self._groups: dict[str, str] = {}
         self._replaceable: dict[str, bool] = {}
-        self.server_tools: object = None  # What ``hachi.core.mcp`` registered here.
 
     def register(
         self,
@@ -365,16 +364,16 @@ class ToolRegistry:
             raise ValueError(f"Tool call '{tool_call.name}' rejected: {tool_call.parse_error}")
 
         if tool_call.name not in self._tools:
+            groups = {name: self._groups.get(name, "core") for name in self._tools}
             texts = {item["name"]: str(item.get("description", "")) for item in self._schemas}
-            return answer_unknown_tool(tool_call.name, self._groups, texts)
+            return answer_unknown_tool(tool_call.name, groups, texts)
 
         func = self._tools[tool_call.name]
-        if (refusal := self.access.tier_refusal(tool_call.name, func)) is not None:
-            return refusal
         schema = next((item for item in self._schemas if item["name"] == tool_call.name), {})
-        arguments = prepare_arguments(func, tool_call.input, schema)
+        arguments = without_nulls(tool_call.input, schema)
         if (refusal := self.access.refusal(tool_call.name, func, arguments)) is not None:
             return refusal
+        arguments = prepare_arguments(func, arguments, schema)
         return func(**arguments)  # The loop handles a suspension, and tells the model of an error.
 
 
@@ -741,7 +740,8 @@ class ExecutionLoop:
         used is estimated from the request that was *sent*, if any.
         """
         is_stopped = self._cancel_event.is_set() or stop_requested()
-        if not (is_stopped or self._time_is_up() or isinstance(cause, ModelCallStoppedError)):
+        is_cut = is_stopped or self._time_is_up() or isinstance(cause, ModelCallStoppedError)
+        if not is_cut:
             return
         text = "".join(arrived)
         _spend_guard.record_cut_call(self.cost_tracker, self._turn_client, sent, text)
@@ -769,34 +769,31 @@ class ExecutionLoop:
         return f"[CANCELLED] {partial}" if partial else "[CANCELLED]"
 
     def _stop_at_time_limit(self, task: str, unfinished: str = "") -> str:
-        """End the turn, and return what it has, with the text of an *unfinished* step."""
+        """End the turn, and return what it has, with the text of an *unfinished* step.
+
+        A cap without room for another try cuts a call short in the same way (BB-676).
+        """
+        if refusal := self._calls.take_refusal():
+            return self._stop_at_cap(refusal, task, unfinished)
         partial = self._keep_unfinished(unfinished, _turn_outcome.OUT_OF_TIME_HERE)
-        ending = {"elapsed_s": self.max_wall_seconds, "partial_text": partial}
-        self.on_event(SESSION_TIME_LIMIT, {**ending, "status": "time_limit"})
+        self.on_event(
+            SESSION_TIME_LIMIT,
+            {
+                "elapsed_s": self.max_wall_seconds,
+                "partial_text": partial,
+                "status": "time_limit",
+            },
+        )
         self.memory.complete_task(task, f"Partial (time limit): {partial[:80]}")
         return (
             f"[TIME LIMIT REACHED] Turn exceeded {self.max_wall_seconds:.0f}s "
             f"wall-clock limit.{' Partial: ' + partial if partial else ''}"
         )
 
-    def _end_cut_call(self, cut: _StreamCancelled | _StreamTimedOut, task: str) -> str | None:
-        """End the turn whose call was *cut* short, or return None if the step can be repeated.
-
-        A cap without room for another try cuts a call short too (BB-676). If nothing has arrived
-        by then, a person can let the turn go on.
-        """
-        if isinstance(cut, _StreamCancelled):
-            return self._stop_at_cancel(task, cut.partial_text)
-        if (refusal := self._calls.take_refusal()) is None:
-            return self._stop_at_time_limit(task, cut.partial_text)
-        if not cut.partial_text:
-            refusal = self._ask_before_guard.ask_to_go_on(self, refusal)
-        return self._stop_at_cap(refusal, task, cut.partial_text) if refusal else None
-
     def _stop_before_tools(self, response: LLMResponse, task: str) -> str | None:
         """End the turn if its budget or its time doesn't allow the tools that *response* asks for.
 
-        A finished answer is already paid for, so it is never held back (BB-1348). An answer that
+        A finished answer is already paid for, so it is never held back (BB-1402). An answer that
         the model declined to finish ends the turn too (BB-650).
         """
         if declined := _turn_outcome.declined_reply(response):
@@ -831,14 +828,9 @@ class ExecutionLoop:
     def _turn_caps(self) -> tuple[_spend_guard.Cap, ...]:
         return _spend_guard.turn_caps(
             self.cost_tracker,
-            (self.max_tokens_per_turn, self._ask_before_guard.cost_cap(self.max_cost_per_turn)),
+            (self.max_tokens_per_turn, self.max_cost_per_turn),
             (self._turn_tokens_start, self._turn_cost_start),
         )
-
-    def _all_caps(self) -> tuple[_spend_guard.Cap, ...]:
-        tracker, budget = self.cost_tracker, _spend_guard.scope_of(self.cost_tracker).daily_budget
-        daily_caps = _spend_guard.daily_caps(tracker, budget)
-        return (*self._session_caps(), *self._turn_caps(), *daily_caps)
 
     def _refuse_every_call(self) -> _spend_guard.Refusal | None:
         """Return why no call may run at all, or None while the session has room for one."""
@@ -857,22 +849,24 @@ class ExecutionLoop:
             asked: The request that is about to go out for it, if there is one already.
         """
         scope = _spend_guard.scope_of(self.cost_tracker)
-        caps = self._all_caps()
+        daily_caps = _spend_guard.daily_caps(self.cost_tracker, scope.daily_budget)
+        caps = (*self._session_caps(), *self._turn_caps(), *daily_caps)
         review = _spend_guard.review_call(self._turn_client, request, caps, scope, asked)
         if review.warning and scope.claim_warning(review.warning):
             logger.warning(review.warning)
             self.on_event(BUDGET_UNENFORCED, {"message": review.warning})
+        if (
+            review.refusal is not None
+            and "turn cost cap" in review.refusal.reason
+            and self._ask_before_guard.turn_spend_approved
+        ):
+            return None
         return review.refusal
 
     def _stop_at_cap(
         self, refusal: _spend_guard.Refusal, user_input: str, unfinished: str = ""
     ) -> str:
-        """End the turn at a spending limit, and return what it has, with an *unfinished* step.
-
-        A Stop while a person is asked to go on ends it as any other Stop does.
-        """
-        if self._cancel_event.is_set() or stop_requested():
-            return self._stop_at_cancel(user_input, unfinished)
+        """End the turn at a spending limit, and return what it has, with an *unfinished* step."""
         partial = self._keep_unfinished(unfinished, _turn_outcome.SPENDING_LIMIT_HERE)
         self.on_event(BUDGET_EXCEEDED, {"reason": refusal.reason, "status": refusal.status})
         self.memory.complete_task(user_input, f"Stopped: {refusal.reason}")
@@ -917,15 +911,16 @@ class ExecutionLoop:
         )
 
     def _turn_budget_exceeded(self) -> str | None:
-        """Return a reason string if a per-turn budget cap stops the turn, else None.
+        """Return a reason string if a per-turn budget cap is hit, else None.
 
         Compares the current cumulative snapshot against the baseline recorded at
         the start of this ``run()`` call, so only the spend incurred by the current
         user message is counted, not earlier turns in the same session.
         """
-        refusal = _spend_guard.judge_caps(self._turn_caps(), _spend_guard.reached_cap_reason)
-        refusal = self._ask_before_guard.ask_to_go_on(self, refusal)
-        return refusal.reason if refusal else None
+        reason = _spend_guard.reached_cap_reason(self._turn_caps())
+        if reason is None:
+            return None
+        return self._ask_before_guard.confirm_turn_budget(reason)
 
     @property
     def last_tool_calls(self) -> list[str]:
@@ -1101,10 +1096,8 @@ class ExecutionLoop:
                     gen_kwargs["dynamic_system"] = dynamic_system
                 room.add_note(gen_kwargs)
 
-                # BB-1348: refuse a call that could cross a cap while it is still free.
-                refusal = self._ask_before_guard.ask_to_go_on(
-                    self, self._refuse_next_call(gen_kwargs)
-                )
+                # BB-1402: refuse a call that could cross a cap while it is still free.
+                refusal = self._refuse_next_call(gen_kwargs)
                 if refusal:
                     return self._stop_at_cap(refusal, user_input_for_turn)
 
@@ -1151,10 +1144,10 @@ class ExecutionLoop:
                                 llm_cache_creation_tokens=response.usage.cache_creation_tokens,
                                 llm_model=_llm_model,
                             )
-                except (_StreamCancelled, _StreamTimedOut) as cut:
-                    if (ended := self._end_cut_call(cut, user_input_for_turn)) is not None:
-                        return ended
-                    continue
+                except _StreamCancelled as exc:
+                    return self._stop_at_cancel(user_input_for_turn, exc.partial_text)
+                except _StreamTimedOut as exc:
+                    return self._stop_at_time_limit(user_input_for_turn, exc.partial_text)
 
                 # Account for token usage / estimated cost and surface it live.
                 if self.cost_tracker is not None:
@@ -1260,7 +1253,6 @@ class ExecutionLoop:
 
                 _otel_ctx = copy_otel_context()
                 _trace_ctx = _current_trace_ctx()
-                _tool_guard.wall_deadline = self._wall_deadline
                 _futures = _tool_guard.submit_batch(
                     self._tool_pool,
                     self._execute_single_tool,

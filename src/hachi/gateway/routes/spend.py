@@ -33,7 +33,7 @@ def build_spend_router(
         """
         caller_hash = _require_auth(request)
 
-        def _read_spend() -> object:
+        def _read_spend() -> Any:
             if session_id:
                 view = SessionView(control_plane, session_id, caller_hash)
                 _check_session_ownership(view.target(), caller_hash)
