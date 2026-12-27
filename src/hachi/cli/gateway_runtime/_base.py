@@ -8,8 +8,10 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from hachi.cli.gateway_runtime._conversation import carry_session
 from hachi.cli.gateway_runtime._ownership import run_with_session_store
 from hachi.core.config import get_hachi_paths
+from hachi.core.security import get_approval_registry
 from hachi.core.sessions import SessionStore
 from hachi.gateway.control_plane import ConnectRequest, GatewayEvent, GatewayProtocolError
 from hachi.gateway.orchestrator import AgentSession, boot_agent
@@ -188,7 +190,7 @@ class _RuntimeBase:
     def register_connection(
         self,
         session_id: str,
-        _req: ConnectRequest,
+        req: ConnectRequest,
         resume_session_id: str | None = None,
     ) -> None:
         """Boot and register an agent while preserving session turn ordering.
@@ -198,7 +200,7 @@ class _RuntimeBase:
 
         Args:
             session_id: The gateway session being registered.
-            _req: The connect envelope retained for the runtime interface.
+            req: The client's request, which says where the session's messages come from.
             resume_session_id: Prior session to replay, if any.
         """
         with self._agents_lock:
@@ -222,6 +224,7 @@ class _RuntimeBase:
 
         try:
             agent = self._boot_session_agent(session_id, resume_session_id=resume_session_id)
+            agent.surface = req.surface if req else "cli"
         except Exception:
             self._remove_failed_boot_state(
                 session_id,
@@ -269,6 +272,7 @@ class _RuntimeBase:
 
         try:
             agent.loop.cancel()
+            get_approval_registry().deny_session(session_id, "the session was closed")
         except Exception:  # Retirement must still be scheduled.
             _logger.warning(
                 "Failed to signal cancellation while closing session %r",
@@ -344,11 +348,12 @@ class _RuntimeBase:
         _shutdown_agent(agent, session_id, "stale session rehydration")
         return None
 
-    def _reload_agents(self) -> None:
+    def _reload_agents(self, *, keep_conversation: bool = False) -> None:
         """Reboot cached agents so provider changes apply to live sessions.
 
         Replacements keep each session's chat lock, so queued turns use the
-        current agent. Failed boots leave the current agent in place.
+        current agent. Failed boots leave the current agent in place. With
+        *keep_conversation*, a new agent knows what was said in its session.
         """
         with self._agents_lock:
             sessions = list(self._agents.items())
@@ -369,6 +374,7 @@ class _RuntimeBase:
                 )
                 continue
 
+            carry_session(old, fresh, conversation=keep_conversation)
             with self._agents_lock:
                 replaced = self._agents.get(session_id) is old
                 if replaced:
@@ -418,11 +424,10 @@ class _RuntimeBase:
             self._finish_agent_retirement(session_lock)
 
     def interrupt_session(self, session_id: str) -> dict[str, Any]:
-        """Signal the live session's execution loop to stop at its next iteration.
+        """Stop the live session's turn within about a second.
 
-        Sets the ``threading.Event`` inside ``ExecutionLoop`` so the loop exits
-        cleanly at the top of the next iteration (after the current LLM chunk / tool call
-        finishes).  Thread-safe; safe to call even when no turn is in progress.
+        A wait for the model ends at once, and so does a wait for an approval, which is
+        denied. Thread-safe; safe to call even when no turn is in progress.
 
         Args:
             session_id: The gateway session to interrupt.
@@ -437,6 +442,7 @@ class _RuntimeBase:
             return {"interrupted": False}
         try:
             agent.loop.cancel()
+            get_approval_registry().deny_session(session_id, "the turn was interrupted")
             return {"interrupted": True}
         except Exception:  # Cancellation failures are reported as a false result.
             _logger.warning(

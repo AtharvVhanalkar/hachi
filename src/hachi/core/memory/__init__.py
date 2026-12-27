@@ -51,6 +51,14 @@ from hachi.core.memory._profiles import (
     Profile,
 )
 from hachi.core.memory._provider import MemoryCounts, MemoryProvider, MemoryUnavailableError
+from hachi.core.memory._recall import (
+    MemorySources,
+    RecalledItem,
+    message_texts,
+    recall_for_message,
+    recall_turns,
+    render_recall,
+)
 from hachi.core.memory._records import (
     Delegation,
     LoggedDelegation,
@@ -90,12 +98,14 @@ __all__ = [
     "MemoryNode",
     "MemoryProvider",
     "MemoryRecords",
+    "MemorySources",
     "MemoryUnavailableError",
     "MemoryWriter",
     "MiniLMEmbedder",
     "Profile",
     "ProposalKind",
     "QuarantinedWrite",
+    "RecalledItem",
     "SqliteMemoryProvider",
     "TurnCheckpoint",
     "VectorStore",
@@ -112,9 +122,13 @@ __all__ = [
     "file_snapshot",
     "get_llm_client",
     "ingest",
+    "message_texts",
     "open_memory",
     "parse_file",
     "parse_memory_file",
+    "recall_for_message",
+    "recall_turns",
+    "render_recall",
     "resolve_provider",
     "retrieve_and_compose",
     "rrf_merge",

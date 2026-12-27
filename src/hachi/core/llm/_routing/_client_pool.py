@@ -1,4 +1,4 @@
-"""Credential-aware HTTP client pool for ModelRouter (BB-375, BB-634)."""
+"""Credential-aware HTTP client pool for ModelRouter (BB-1437, BB-634)."""
 
 from __future__ import annotations
 

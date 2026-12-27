@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from hachi.client.gateway import GatewayError
+from hachi.core.events import BUDGET_UNENFORCED
 
 if TYPE_CHECKING:
+    from hachi.client.sse import RuntimeEvent
+    from hachi.tui.cockpit.data import CockpitData
     from hachi.tui.cockpit.views.chat import ChatView
 
 log = logging.getLogger(__name__)
@@ -27,9 +31,7 @@ class TurnGateway(Protocol):
     def start_session(self) -> str | None:
         """Create a chat session and return its id, or None when the gateway gives none."""
 
-    def send(
-        self, session_id: str, text: str, timeout: float | None = None
-    ) -> dict[str, object]:
+    def send(self, session_id: str, text: str, timeout: float | None = None) -> dict[str, object]:
         """POST one prompt and return the gateway response."""
 
 
@@ -93,26 +95,68 @@ def begin_live_turn(host: ChatView, session_id: str) -> None:
     host._reply_text_seen = False
     host._messages.append(host._msg("hachi", "", is_streaming=True))
     host._render_transcript()
+    host._stop.set()  # The last turn's stream doesn't end by itself.
     host._stop = threading.Event()
-    host._stream_worker = host.run_worker(
-        host._stream_thread_worker, thread=True, exclusive=True
-    )
+    host._stream_worker = host.run_worker(host._stream_thread_worker, thread=True, exclusive=True)
 
 
 def on_send_result(host: ChatView, result: dict[str, object]) -> None:
-    """Render the POST response when SSE produced no text deltas."""
-    text = "" if host._reply_text_seen else str(result.get("response") or "")
-    if not text:
+    """Show the answer to the POST when the stream has shown nothing of the turn."""
+    text = str(result.get("notice") or result.get("response") or "")
+    if host._reply_text_seen or not text:
         return
     host._append_to_streaming_line(text)
     host._finalize_streaming_line()
     host._stop.set()
 
 
-def show_send_error(host: ChatView, exc: GatewayError) -> None:
-    """Show a rejected prompt instead of leaving an empty reply line."""
+def end_reply(host: ChatView, payload: Mapping[str, object]) -> None:
+    """Finish the reply line, and say why when the turn ended without an answer."""
+    notice = payload.get("notice")
+    if notice and any(m.is_streaming for m in host._messages):
+        _add_paragraph(host, str(notice))
     host._finalize_streaming_line()
-    if not any(m.speaker == "hachi" and m.text for m in host._messages):
-        host._messages.append(host._msg("hachi", f"Could not send: {exc}"))
     host._stop.set()
+
+
+def show_send_error(host: ChatView, exc: GatewayError) -> None:
+    """Show why the prompt was rejected, or why its turn failed."""
+    failure = "Could not finish" if host._reply_text_seen else "Could not send"
+    _add_paragraph(host, f"{failure}: {exc}")
+    host._finalize_streaming_line()
+    host._stop.set()
+
+
+def stop_turn(host: ChatView) -> None:
+    """Stop the running turn in the gateway, which then ends it like any other (BB-375)."""
+    data, session_id = host._data, host._session_id
+    if data is None or session_id is None or not any(m.is_streaming for m in host._messages):
+        host._stop.set()
+        host._finalize_streaming_line()
+        return
+    host.run_worker(partial(_send_stop, host, data, session_id), thread=True, group="stop")
+
+
+def _send_stop(host: ChatView, data: CockpitData, session_id: str) -> None:
+    """Send the Stop on a worker thread, and say so when it didn't work."""
+    try:
+        data.interrupt(session_id)
+    except GatewayError as exc:
+        host.app.call_from_thread(_show_warning, host, f"Could not stop the task: {exc}")
+
+
+def _show_warning(host: ChatView, message: str) -> None:
+    host._messages.append(host._msg("tool", f"⚠ {message}"))
     host._render_transcript()
+
+
+def _add_paragraph(host: ChatView, text: str) -> None:
+    """Add *text* to the reply in progress, or start one with it."""
+    host._append_to_streaming_line(f"\n\n{text}" if host._reply_text_seen else text)
+
+
+def show_budget_notice(host: ChatView, event: RuntimeEvent) -> None:
+    """Warn that a dollar cap can't stop spending on this model, and ignore any other event."""
+    message = event.payload.get("message")
+    if event.event_type == BUDGET_UNENFORCED and isinstance(message, str) and message:
+        _show_warning(host, message)
