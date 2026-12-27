@@ -130,6 +130,7 @@ from hachi.gateway.shared_services import (
     open_run_state_store,
     shutdown_session_resources,
 )
+from hachi.gateway.skill_library import list_skills
 from hachi.gateway.turn_endings import ending_fields
 from hachi.gateway.turn_rewind import TurnLog, TurnRewindMixin
 from hachi.gateway.turns import TurnRequest, new_turn_id
@@ -644,17 +645,7 @@ class AgentSession(TurnRewindMixin):
         often each has been used, and when. Sorted by use_count desc (most-used
         first) by the engine.
         """
-        rows = self.skill_engine.get_skill_inventory()[:limit]
-        return tuple(
-            SkillSnapshot(
-                name=str(row.get("name", "")),
-                role=str(row.get("role", "")),
-                keyword_count=int(row.get("keyword_count", 0) or 0),
-                use_count=int(row.get("use_count", 0) or 0),
-                last_used=row.get("last_used"),
-            )
-            for row in rows
-        )
+        return list_skills(self.skill_engine, limit)
 
     def snapshot_gardener_diffs(self) -> list[dict]:
         """Return pending memory-diff proposals from the last gardener run.
@@ -1517,7 +1508,6 @@ class AgentSession(TurnRewindMixin):
             active_skill=self.memory.active_skill,
             user_profile_snapshot=self._memory_snapshot if self._memory_snapshot else None,
             recalled_context=recall_block if recall_block else None,
-            max_iterations=15,
             surface=surface,  # derived from the caller's request surface
         )
 
@@ -2776,7 +2766,8 @@ def boot_agent(
     # model for them (BB-1420).
     settings = ResolvedConfig.model_validate(config)
     summary_client = session_background_client(settings, Capability.COMPACTION, client)
-    memory = MemoryManager(max_active_messages=30, job_queue=job_queue, llm_client=summary_client)
+    window = _registry_for_cost and _registry_for_cost.context_window_of(model_name)
+    memory = MemoryManager(job_queue=job_queue, llm_client=summary_client, context_window=window)
     memory.provider_id = identify_provider(settings.provider)
 
     emit_runtime_event(

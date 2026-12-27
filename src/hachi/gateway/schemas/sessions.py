@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -87,6 +88,21 @@ class SessionEventsResponse(BaseModel):
     session_id: str
     events: list[GatewayEventPayload]
     next_sequence: int
+
+
+class ConversationMatch(BaseModel):
+    """A saved conversation, with a part of a message in it that matches a search."""
+
+    session_id: str
+    title: str | None = None
+    excerpt: str
+    said_at: datetime
+
+
+class ConversationSearchResponse(BaseModel):
+    """The conversations that a search found."""
+
+    results: list[ConversationMatch]
 
 
 class SessionCloseResponse(BaseModel):

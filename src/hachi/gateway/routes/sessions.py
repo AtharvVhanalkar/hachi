@@ -17,6 +17,7 @@ from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
 from hachi.gateway._startup import resolve_thread_limiter
 from hachi.gateway.attached_files import add_attached_files
 from hachi.gateway.control_plane import DEFAULT_MAX_PROMPT_CHARS, GatewayControlPlane
+from hachi.gateway.routes.conversation_search import add_search_route
 from hachi.gateway.schemas.memory import TaughtFactItem, TaughtFactList
 from hachi.gateway.schemas.sessions import (
     AlwaysAllowRequest,
@@ -58,6 +59,7 @@ def build_sessions_router(
 ) -> APIRouter:
     """Build the sessions router from what create_gateway_app passes in."""
     sessions = APIRouter(prefix="/sessions", tags=["sessions"], dependencies=protected_dependencies)
+    add_search_route(sessions, control_plane, _require_auth)
     _add_session_routes(sessions, control_plane, _require_auth, _check_session_ownership)
     _add_message_routes(sessions, control_plane, _require_auth, _check_session_ownership)
     _add_forget_routes(sessions, control_plane, _require_auth, _check_session_ownership)
