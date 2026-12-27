@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-from hachi.core.llm import SpendScope, UnconfiguredLLMClient, known_pricing
+from hachi.core.llm import SpendScope, TokenUsage, UnconfiguredLLMClient, known_pricing
 from hachi.core.security import ip_is_public
 
 if TYPE_CHECKING:
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         BaseLLMClient,
         CostTracker,
         DailyBudget,
+        LLMResponse,
         Message,
     )
 
@@ -187,6 +188,38 @@ def estimate_input_tokens(
     if tools:
         tool_tokens += _TOOL_USE_TOKENS
     return system_tokens + tool_tokens + sum(_content_tokens(m.content) for m in messages)
+
+
+def record_cut_call(
+    tracker: CostTracker | None, client: BaseLLMClient, request: Mapping[str, Any], arrived: str
+) -> None:
+    """Count a call that ended before the provider said what it used, with an estimate.
+
+    The provider bills the prompt, and the text it had written (BB-552).
+
+    Args:
+        tracker: Counts what the session spends, if anything does.
+        client: The client that made the call.
+        request: The keyword arguments for *client*, or nothing if it wasn't called yet.
+        arrived: The text that had arrived.
+    """
+    if tracker is None or not request:
+        return
+    model = getattr(client, "model", "unknown")
+    tracker.record(model, _estimate_usage(request, arrived), feature="chat")
+
+
+def usage_of(response: LLMResponse, request: Mapping[str, Any]) -> TokenUsage:
+    """Return what a call used, or an estimate if the reply broke off before it said so."""
+    if response.interruption and not response.usage.input_tokens:
+        return _estimate_usage(request, response.content)
+    return response.usage
+
+
+def _estimate_usage(request: Mapping[str, Any], arrived: str) -> TokenUsage:
+    return TokenUsage(
+        input_tokens=estimate_input_tokens(**request), output_tokens=_text_tokens(arrived)
+    )
 
 
 def _text_tokens(text: str) -> int:

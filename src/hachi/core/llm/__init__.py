@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         small_model,
     )
     from hachi.core.llm._broken_reply import keep_what_arrived
+    from hachi.core.llm._chat_model import chat_model
     from hachi.core.llm._client import (
         _OPENAI_COMPAT_PRESETS,
         AnthropicClient,
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from hachi.core.llm._spend_scope import DailyBudget, SpendScope
     from hachi.core.llm._stop_signal import (
         ModelCallStoppedError,
+        current_stops,
         pause,
         stop_requested,
         stoppable_by,
@@ -88,9 +90,11 @@ _EXPORTS = {
     "load_background_client": "_background",
     "session_background_client": "_background",
     "small_model": "_background",
+    "chat_model": "_chat_model",
     "keep_what_arrived": "_broken_reply",
     "ModelCallStoppedError": "_stop_signal",
     "pause": "_stop_signal",
+    "current_stops": "_stop_signal",
     "stop_requested": "_stop_signal",
     "stoppable_by": "_stop_signal",
     "AnthropicClient": "_client",
@@ -165,9 +169,11 @@ __all__ = [
     "ToolCall",
     "UnconfiguredLLMClient",
     "advise_on_refusal",
+    "chat_model",
     "clamp_nonnegative_cost_delta",
     "classify_turn_capability",
     "create_llm_client",
+    "current_stops",
     "find_provider_access",
     "identify_provider",
     "keep_what_arrived",

@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import typer
@@ -30,6 +31,12 @@ from hachi.cli.gateway_server import (
     _start_log_file,
 )
 from hachi.cli.run_status import TOOLS_RAN, RunStatus, explain, run_status
+from hachi.cli.stop_signals import (
+    finish_first,
+    ignore_repeats,
+    leave_with_the_terminal,
+    stop_as_with_ctrl_c,
+)
 from hachi.cli.waiting_notice import WaitingNotice
 from hachi.core.agent import TOOL_THREAD_PREFIX, TurnOutcome, read_ending, turn_outcome
 from hachi.core.config import permissions_in_force
@@ -183,27 +190,32 @@ def _run_repl(resume_session_id: str | None = None) -> None:
     schedules = ScheduleService(boot_agent, _render_event)
     schedules.start()
     try:
+        stop_as_with_ctrl_c()
         _talk(agent)
     finally:
+        ignore_repeats()
+        agent.shutdown()
         schedules.stop()
 
 
 def _talk(agent: AgentSession) -> None:
-    """Send what the user types to *agent* until they end the session, and shut it down."""
+    """Send what the user types to *agent* until they end the session."""
     while True:
         try:
             user_input = Prompt.ask("\n[bold cyan]You[/bold cyan]")
 
             if user_input.strip().lower() in ["exit", "quit"]:
                 console.print("[dim]Shutting down Hachi...[/dim]")
-                agent.shutdown()
                 break
 
             if not user_input.strip():
                 continue
 
             # The loop will emit events via _render_event as it executes
-            response = agent.chat(user_input)
+            with finish_first(agent.end_turns) as stop:
+                response = agent.chat(user_input)
+            if stop.is_requested:
+                raise KeyboardInterrupt
 
             # Render the final response
             console.print(Rule("[bold magenta]Hachi[/bold magenta]", style="magenta"))
@@ -211,7 +223,9 @@ def _talk(agent: AgentSession) -> None:
 
         except KeyboardInterrupt:
             console.print("\n[dim]Session interrupted. Shutting down...[/dim]")
-            agent.shutdown()
+            break
+        except EOFError:  # Ctrl+D, or the end of a file that is piped in (BB-540).
+            console.print("\n[dim]Shutting down Hachi...[/dim]")
             break
         except Exception as e:
             console.print(f"\n[bold red]Error:[/] {escape(explain_failed_call(e))}")
@@ -319,28 +333,38 @@ def _launch_cockpit(resume_session_id: str | None = None) -> None:
         setup_rotating_log(_default_log_path())
 
     host = "127.0.0.1"
+    stop_as_with_ctrl_c()
     try:
         token = _resolve_gateway_auth_token(host)
-        server, base_url, runtime = _start_gateway_server(
-            host=host,
-            port=0,
-            attach_runtime=True,
-            resume_session_id=resume_session_id,
-        )
+        with finish_first() as stop:
+            server, base_url, runtime = _start_gateway_server(
+                host=host,
+                port=0,
+                attach_runtime=True,
+                resume_session_id=resume_session_id,
+            )
     except OSError as exc:
         console.print(f"[bold red]Failed to start the gateway:[/] {escape(str(exc))}")
         raise typer.Exit(1) from exc
 
     try:
-        CockpitApp(base_url, token, resume_session_id).run()
+        if runtime is not None:
+            leave_with_the_terminal(runtime.shutdown)
+        cockpit = CockpitApp(base_url, token, resume_session_id)
+        with finish_first(cockpit.leave_when_ready):
+            if not stop.is_requested:
+                cockpit.run()
     finally:
+        ignore_repeats()  # Textual's loop took its handler for SIGTERM away.
         if runtime is not None:
             runtime.shutdown()
         server.stop()
-        _say_what_still_runs(threading.enumerate())
+        _say_what_still_runs(threading.enumerate(), console.print)
 
 
-def _say_what_still_runs(threads: list[threading.Thread]) -> None:
+def _say_what_still_runs(
+    threads: list[threading.Thread], say: Callable[[str], None] = console.print
+) -> None:
     """Explain the wait when a command outlives the turn that was stopped.
 
     Python exits when these threads have ended, so a running tool isn't cut off halfway.
@@ -351,7 +375,7 @@ def _say_what_still_runs(threads: list[threading.Thread]) -> None:
             continue
         thread.join(max(deadline - time.monotonic(), 0))
         if thread.is_alive():
-            console.print("A command is still running. Hachi closes when it has finished.")
+            say("A command is still running. Hachi closes when it has finished.")
             return
 
 
@@ -372,7 +396,11 @@ def _run_once(prompt: str) -> None:
     with WaitingNotice(_say_notice) as waiting:
         agent = _boot_for_one_task(waiting)
         try:
-            response = agent.chat(prompt)
+            stop_as_with_ctrl_c()
+            with finish_first(agent.end_turns) as stop:
+                response = agent.chat(prompt)
+            if stop.is_requested:
+                raise KeyboardInterrupt
             tools_ran = bool(agent.loop.last_tool_calls)
         except Exception as exc:  # noqa: BLE001 - a turn failure is a clean exit 1
             _say_error("Error:", explain_failed_call(exc))
@@ -380,10 +408,12 @@ def _run_once(prompt: str) -> None:
                 _say_notice(TOOLS_RAN)
             raise typer.Exit(RunStatus.FAILED) from None
         finally:
+            ignore_repeats()
             try:
                 agent.shutdown()
             except Exception:  # noqa: BLE001 - shutdown is best-effort
                 pass
+            _say_what_still_runs(threading.enumerate(), _say_notice)
 
     outcome = turn_outcome(response)
     if outcome is not TurnOutcome.EMPTY:

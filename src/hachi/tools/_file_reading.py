@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import codecs
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.llm import repair_text
@@ -14,6 +16,7 @@ if TYPE_CHECKING:
 
 # The execution loop cuts a tool result here, so a longer part would lose its end.
 MAX_PART_CHARS = 8_000
+_HEAD_BYTES = 65_536
 
 # prose: off
 PART_PROPERTIES: dict[str, Any] = {
@@ -71,9 +74,21 @@ def read_labeled_file(path: Path, offset: int | None = None, limit: int | None =
     """
     try:
         content = read_text(path)
-    except (OSError, UnicodeError, UnreadableFileError) as exc:
+    except (OSError, UnreadableFileError) as exc:
         return f"Error reading file: {exc}"
     return take_part(label_file_text(content, path.name), offset, limit)
+
+
+def is_utf_8(path: Path) -> bool:
+    """Return whether the start of the file at *path* is UTF-8 text, or can't be read."""
+    try:
+        with path.open("rb") as data:
+            codecs.getincrementaldecoder("utf-8")().decode(data.read(_HEAD_BYTES))
+    except UnicodeDecodeError:
+        return False
+    except PermissionError:  # Hachi can still replace such a file.
+        return True
+    return True
 
 
 def read_text(path: Path) -> str:
@@ -81,11 +96,11 @@ def read_text(path: Path) -> str:
 
     Raises:
         OSError: If the file can't be opened.
-        UnicodeError: If a file that isn't a document holds something else than UTF-8 text.
-        UnreadableFileError: If a document has no text that Hachi can read.
+        UnreadableFileError: If the file has no text that Hachi can read.
     """
     media_type = resolve_media_type(path.name)
     if not is_document(media_type):
-        return path.read_text(encoding="utf-8")
+        with contextlib.suppress(UnicodeDecodeError):
+            return path.read_text(encoding="utf-8")
     with path.open("rb") as data:
         return repair_text(extract_text(data, media_type))

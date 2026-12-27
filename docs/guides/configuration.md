@@ -132,7 +132,7 @@ Only when no provider is set does Hachi pick one from the keys it finds.
 | `name` | str | `""` | Display name in TUI/web |
 | `persona` | str | `""` | System-prompt persona prefix |
 | `max_tokens` | int | `8192` | Max tokens per generated turn |
-| `temperature` | float | `0.0` | Sampling temperature |
+| `temperature` | float | `0.0` | No effect: every model uses its own default |
 
 ### [locale]
 
@@ -189,8 +189,22 @@ A request that nobody answers within 3 minutes is denied.
 
 A command that matches `blocked_commands`, such as `rm -rf`, is never run without asking, and the request names the pattern.
 
-No approval opens a blocked folder, or lifts the size limit, `allow_write=false`, or a disabled terminal.
-Hachi recognizes a blocked folder from the text of the command, so read a script before you allow it: what an approved program does after it starts is up to that program.
+No approval lifts the size limit, `allow_write=false`, or a disabled terminal.
+If Hachi recognizes a blocked folder in the text of a command, it refuses the command for good, and no approval changes that.
+It doesn't recognize every spelling, and what a program does after you approve it is up to that program: a script can put the name together from parts, and `grep -r` goes through every folder below the working folder, blocked ones included.
+So read a request before you allow it, and be careful if the working folder contains a blocked one.
+The same goes for a program that you add to `allowed_commands`, because Hachi then runs it without asking.
+If you block a folder inside an allowed one, `find` and `tree` don't run on the allowed folder, and Hachi searches it with its own file search, which leaves the blocked folder out.
+
+A Git repository keeps copies of its files, so a blocked folder is harder to close there.
+If Hachi finds one in a repository, only simple forms of `git status`, `git log`, `git add`, `git commit`, `git branch`, and `git tag` run, and no approval adds others.
+`git add` and `git commit` don't take `-A`, `-a`, a pattern, or a folder that contains the blocked one, so they have to name the files instead.
+Use your own terminal for `git diff`, `git push`, `git pull`, `git switch`, and `git merge`, and for a commit if the repository has hooks or unusual settings.
+
+This lowers the risk that Hachi reads such a file, but it's no guarantee.
+The names of the files stay visible, and a clone, a remote, a linked working folder, or a copy of the `.git` folder can hold their text in a place that isn't blocked.
+To keep a file from Hachi, keep it out of the repository, or block the whole repository and its copies.
+In the `"unrestricted"` tier, these rules for Git don't apply.
 
 `hachi run "..."`, schedules, sub-agents, channels, and the OpenAI-compatible API have nobody to ask, so Hachi refuses there right away.
 
@@ -256,6 +270,8 @@ Sub-agents count toward the session, turn, and daily caps of the session that st
 - The prompt size is an estimate, because only the provider can count tokens exactly.
   Hachi counts one token for every 2.5 bytes of text, which is slightly more than `claude-haiku-5-5` bills for English text and tool definitions.
   Text that is mostly numbers, hashes, or encoded data can use more tokens than the estimate.
+- After a Stop or a time limit in the middle of an answer, the provider doesn't say what the call used, so Hachi counts an estimate.
+  It covers the prompt and the text that had arrived, but not an unfinished tool call or thinking that the model kept to itself, which some providers bill.
 - An answer that Hachi has already paid for is returned even when it reaches a cap.
   The cap then stops the next call.
 - Background calls count toward the daily cap, and Hachi checks the session and daily caps before each one.
@@ -307,7 +323,7 @@ Sub-agents count toward the session, turn, and daily caps of the session that st
 |-----|------|---------|--------|
 | `max_size_bytes` | int | `52428800` | Upload ceiling in bytes (50 MB) |
 | `allowed_types` | list[str] | `[]` | MIME type allowlist; empty = all allowed |
-| `storage_backend` | str | `"local"` | Storage backend (`"local"` is the only active impl) |
+| `storage_backend` | str | `"local"` | No effect: files are always stored on this computer |
 | `scan_hook` | str | `"noop"` | Malware scan policy: `"noop"` (marks uploads `unscanned`), `"clamav"` (local `clamscan`), or `"reject"` (quarantines all uploads). Unknown or unavailable hooks fail closed with HTTP 503 |
 
 You can attach up to 5 files to a message, or name a file by its path.
@@ -322,13 +338,14 @@ If there is more, Hachi is told how much is missing, and reads on in the file wi
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
-| `default_model` | str | `"claude-haiku-5-5"` | Fallback model id |
+| `default_model` | str | the `model` in `[provider]` | Fallback model id |
 | `auto` | bool | `false` | Derive smart-default routing from the model registry |
 | `capabilities` | dict[str, list[str]] | `{}` | Ordered candidate model-id lists per capability |
 | `model_overrides` | list | `[]` | Extra ModelDescriptor dicts (highest registry precedence) |
 
 A model goes to the provider that lists it, as its `model` or in its `allowed_models`.
 A model that no provider lists goes to your first provider of that vendor's kind, such as `anthropic` for a `claude-` model.
+If a list in `capabilities` names a model twice, its first place counts, and an empty name is ignored.
 Hachi warns about a model that none of your providers serves, and answers with the model in `[provider]` instead.
 An image needs a model that reads images from one of your providers; without one, `view_image` says what to set.
 
@@ -372,7 +389,7 @@ compaction = ["claude-sonnet-5-6"]   # summaries and memory
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
 | `durable_handlers` | bool | `false` | Use named handlers for background jobs |
-| `worker_count` | int | `1` | Job-queue worker-thread count |
+| `worker_count` | int | `1` | No effect: one thread runs the jobs |
 
 ### [observability]
 
@@ -746,6 +763,9 @@ This powers proactive scheduling: the `schedule run-due` tick happens continuous
 ```bash
 # Install the daemon (auto-starts the gateway on every login)
 hachi daemon install
+
+# The service doesn't see keys that are set only in your terminal, so save yours
+hachi secrets --set ANTHROPIC_API_KEY=<your-key>
 
 # Custom bind address / port
 hachi daemon install --host 0.0.0.0 --port 8888

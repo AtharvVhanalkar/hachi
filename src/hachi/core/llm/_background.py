@@ -22,7 +22,12 @@ from hachi.core.llm._client import (
     OpenAICompatibleClient,
     create_llm_client,
 )
-from hachi.core.llm._routing import Capability, ConfiguredProvider, find_serving_provider
+from hachi.core.llm._routing import (
+    Capability,
+    ConfiguredProvider,
+    RoutingPolicy,
+    find_serving_provider,
+)
 from hachi.core.security import create_default_secret_store
 
 logger = logging.getLogger(__name__)
@@ -149,9 +154,9 @@ def small_model(provider: ProviderSettings) -> str:
 
 def _build_named_client(config: ResolvedConfig, capability: Capability) -> BaseLLMClient | None:
     """Build a client for the first usable model that the settings name for *capability*."""
-    names = config.routing.capabilities.get(capability.value, []) if config.routing else []
+    names = RoutingPolicy.from_config(config).candidates(capability) if config.routing else []
     for model in names:
-        provider = _find_provider(config, model)
+        provider = find_provider(config, model)
         try:
             if provider is None:
                 raise BackgroundModelError("no configured provider serves it")
@@ -179,7 +184,7 @@ def find_provider_access(config: ResolvedConfig, model: str, vendor: str) -> Pro
         The access, or None when no configured OpenAI-compatible provider serves the model
         or that provider has no key.
     """
-    provider = _find_provider(config, model, vendor)
+    provider = find_provider(config, model, vendor)
     if provider is None or provider.kind == "anthropic":
         return None
     client = _build_client(config, provider, model)
@@ -189,7 +194,7 @@ def find_provider_access(config: ResolvedConfig, model: str, vendor: str) -> Pro
     return ProviderAccess(client.base_url, client.api_key) if client.api_key else None
 
 
-def _find_provider(
+def find_provider(
     config: ResolvedConfig, model: str, vendor: str | None = None
 ) -> ProviderSettings | None:
     """Return the configured provider that serves *model*, or None."""

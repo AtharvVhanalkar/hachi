@@ -1741,9 +1741,6 @@ class MCPManager:
         from dataclasses import replace as _dc_replace
 
         with self._setup_lock_for(cfg.name):
-            existing = self._servers.get(cfg.name)
-            if existing is not None and existing.is_alive:
-                return True
             try:
                 store = _get_module_secret_store()
                 resolved_env = _resolve_secret_refs(cfg.env, store)

@@ -9,7 +9,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.agent._tool_time import ToolTime, tool_time
-from hachi.core.llm import stoppable_by
+from hachi.core.llm import current_stops, stop_requested, stoppable_by
 from hachi.core.security import (
     AskBeforePolicy,
     check_tool_ask_before,
@@ -39,6 +39,20 @@ DEFAULT_MAX_TOOL_CALLS_PER_TURN = 100
 DEFAULT_MAX_IDENTICAL_TOOL_REPEATS = 3
 DEFAULT_PER_TOOL_TIMEOUT_SECONDS = 120.0
 _WAIT_SLICE_SECONDS = 0.2
+# These use the same files. A model asks for "make a folder" and "copy a file into it" in one
+# step, so they run one after another, in the order of the calls (BB-518).
+_USE_THE_FILES = frozenset(
+    {
+        "attach_file",
+        "find_files",
+        "python_sandbox",
+        "read_file",
+        "rollback_changes",
+        "run_shell_script",
+        "run_terminal_command",
+        "write_file",
+    }
+)
 
 ToolOutcome = tuple[Any, bool, Any]
 
@@ -101,7 +115,7 @@ def _call_signature(tool_call: ToolCall) -> tuple[str, str]:
 def _run_in_turn(
     approvals: TurnApprovals | None,
     changes: MemoryChanges | None,
-    stop: threading.Event | None,
+    stops: Sequence[threading.Event | None],
     limit: ToolTime,
     run: Callable[..., ToolOutcome],
     *args: object,
@@ -113,7 +127,7 @@ def _run_in_turn(
     """
     from hachi.core.memory import watch_memory
 
-    with tool_approvals(approvals), stoppable_by(stop), watch_memory(changes), tool_time(limit):
+    with tool_approvals(approvals), stoppable_by(*stops), watch_memory(changes), tool_time(limit):
         return run(*args)
 
 
@@ -139,6 +153,10 @@ class TurnToolGuard:
         self._repeat_count = 0
         self._approvals: TurnApprovals | None = None
         self._limits: dict[concurrent.futures.Future[ToolOutcome], ToolTime] = {}
+        self._waiting: dict[
+            concurrent.futures.Future[ToolOutcome],
+            Callable[[], concurrent.futures.Future[ToolOutcome]],
+        ] = {}
 
     @classmethod
     def for_loop(cls, loop: _LoopGuardConfig) -> TurnToolGuard:
@@ -154,12 +172,19 @@ class TurnToolGuard:
         return guard
 
     def await_result(self, future: concurrent.futures.Future[ToolOutcome]) -> ToolOutcome:
-        """Wait for *future* using this turn's cancel event and timeout settings."""
+        """Wait for *future* using this turn's cancel event and timeout settings.
+
+        A call that waited for the ones before it starts now, unless the turn is over.
+        """
+        limit = self._limits.get(future) or self._new_limit()
+        start = self._waiting.pop(future, None)
+        is_over = _is_stopped(self._cancel_event) or (
+            self._wall_deadline is not None and time.monotonic() >= self._wall_deadline
+        )
+        if start is not None and not is_over:
+            future = start()
         return await_tool_future(
-            future,
-            cancel_event=self._cancel_event,
-            limit=self._limits.get(future) or self._new_limit(),
-            approvals=self._approvals,
+            future, cancel_event=self._cancel_event, limit=limit, approvals=self._approvals
         )
 
     def _new_limit(self) -> ToolTime:
@@ -193,13 +218,18 @@ class TurnToolGuard:
         otel_ctx: object,
         trace_ctx: object,
     ) -> dict[str, concurrent.futures.Future[ToolOutcome]]:
-        """Submit allowed tool calls to *pool* and short-circuit guarded ones."""
+        """Submit allowed tool calls to *pool* and short-circuit guarded ones.
+
+        The calls run at the same time, except those that use the files. Of these, only the
+        first starts now. Each other one starts in :meth:`await_result`, so collect the
+        results in the order of the calls.
+        """
         from hachi.core.memory import current_changes
 
-        in_turn = functools.partial(
-            _run_in_turn, self._approvals, current_changes(), self._cancel_event
-        )
+        stops = (*current_stops(), self._cancel_event)
+        in_turn = functools.partial(_run_in_turn, self._approvals, current_changes(), stops)
         futures: dict[str, concurrent.futures.Future[ToolOutcome]] = {}
+        uses_the_files = False
         for tool_call in tool_calls:
             reason = self._rejection_reason(tool_call)
             if reason is not None:
@@ -207,7 +237,13 @@ class TurnToolGuard:
             else:
                 limit = self._new_limit()
                 run = functools.partial(in_turn, limit, executor)
-                futures[tool_call.id] = pool.submit(run, tool_call, otel_ctx, trace_ctx)
+                start = functools.partial(pool.submit, run, tool_call, otel_ctx, trace_ctx)
+                if uses_the_files and tool_call.name in _USE_THE_FILES:
+                    futures[tool_call.id] = concurrent.futures.Future()
+                    self._waiting[futures[tool_call.id]] = start
+                else:
+                    futures[tool_call.id] = start()
+                uses_the_files = uses_the_files or tool_call.name in _USE_THE_FILES
                 self._limits[futures[tool_call.id]] = limit
         return futures
 
@@ -227,6 +263,10 @@ def _compute_deadline(
     return effective, max(0.0, effective - now)
 
 
+def _is_stopped(cancel_event: threading.Event | None) -> bool:
+    return stop_requested() or (cancel_event is not None and cancel_event.is_set())
+
+
 def await_tool_future(
     future: concurrent.futures.Future[ToolOutcome],
     *,
@@ -243,7 +283,7 @@ def await_tool_future(
     deadline, budget = _compute_deadline(wall_deadline, limit.limit)
     waited_before = approvals.waited_seconds() if approvals is not None else 0.0
     while True:
-        if cancel_event is not None and cancel_event.is_set():
+        if _is_stopped(cancel_event):
             future.cancel()
             return ("Error: Tool call cancelled.", True, None)
         slice_timeout = _WAIT_SLICE_SECONDS

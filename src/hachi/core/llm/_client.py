@@ -9,14 +9,13 @@ model-agnostic, allowing swapping between Anthropic, OpenAI, or local execution
 import abc
 import json
 import logging
-import uuid
 from collections.abc import Generator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import anthropic
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from hachi.core.config import (
     DEFAULT_MODEL,
@@ -31,21 +30,10 @@ from hachi.core.llm._answer_wait import CONNECT_SECONDS, AnthropicHttpClient, Mo
 from hachi.core.llm._anthropic_access import KeyNames, require_own_key, resolve_anthropic_access
 from hachi.core.llm._provider_rules import choose_model, follow_provider_rules
 from hachi.core.llm._saved_key import read_saved_key
+from hachi.core.llm._tool_call_ids import new_tool_call_id, with_own_ids
 from hachi.core.security import SecretStore
 
 logger = logging.getLogger(__name__)
-
-
-def _synthesize_tool_call_id() -> str:
-    """Generate a unique tool_use id for providers that stream an empty/constant one.
-
-    BB-54: some OpenAI-compatible providers omit the ``id`` field on a
-    tool-call delta (or reuse a constant placeholder). Pairing tool calls by
-    id downstream (``ExecutionLoop``) would then collide: the second call's
-    future/result silently overwrites the first's. A random uuid4-based id
-    guarantees uniqueness within a response.
-    """
-    return f"call_{uuid.uuid4().hex}"
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -130,7 +118,7 @@ class LLMResponse(BaseModel):
     """Standardized response returned by any underlying LLM provider."""
 
     content: str = Field(default="", description="The textual response from the model.")
-    tool_calls: list[ToolCall] = Field(
+    tool_calls: Annotated[list[ToolCall], AfterValidator(with_own_ids)] = Field(
         default_factory=list, description="Any tool calls requested by the model."
     )
     usage: TokenUsage = Field(
@@ -146,6 +134,7 @@ class LLMResponse(BaseModel):
         ),
     )
     interruption: str = Field(default="", description="Why the reply broke off, if it did.")
+    model: str = Field(default="", description="The fallback model that answered, if one did.")
 
 
 class BaseLLMClient(abc.ABC):
@@ -677,7 +666,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 )
                 args = {}
                 parse_error = f"malformed tool-call argument JSON: {exc}"
-            call_id = str(raw_call.get("id") or "") or _synthesize_tool_call_id()
+            call_id = str(raw_call.get("id") or "") or new_tool_call_id()
             tool_calls.append(
                 ToolCall(
                     id=call_id,
@@ -833,7 +822,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 )
                 args = {}
                 parse_error = f"malformed/truncated tool-call argument JSON: {exc}"
-            call_id = str(acc["id"] or "") or _synthesize_tool_call_id()
+            call_id = str(acc["id"] or "") or new_tool_call_id()
             tool_calls.append(
                 ToolCall(
                     id=call_id,

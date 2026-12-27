@@ -16,6 +16,7 @@ from rich.panel import Panel
 from hachi.cli.damaged_databases import stop_if_database_damaged
 from hachi.cli.first_run import _apply_quick_setup_if_needed, _pre_flight_check
 from hachi.cli.gateway_runtime import _InProcessGatewayRuntime, resident_worker, set_active_runtime
+from hachi.cli.stop_signals import finish_first, ignore_repeats, stop_as_with_ctrl_c
 from hachi.core.config import (
     default_api_key_env_for,
     get_hachi_paths,
@@ -140,10 +141,11 @@ def _gateway_readiness_probe() -> tuple[bool, list[str], dict[str, str]]:
 
 
 def _wait_until_interrupted() -> None:
-    """Keep the process alive until Ctrl+C.
+    """Keep the process alive until Ctrl+C, or a signal that asks it to stop.
 
     On Windows, Ctrl+C interrupts ``time.sleep`` but not a wait on a lock or an event (BB-332).
     """
+    stop_as_with_ctrl_c()
     while True:
         time.sleep(60.0)
 
@@ -305,16 +307,34 @@ def _run_gateway_http_server(host: str, port: int, attach_runtime: bool) -> None
     stop_if_database_damaged()
     server: GatewayHTTPServer | None = None
     runtime: _InProcessGatewayRuntime | None = None
+    stop_as_with_ctrl_c()
     try:
-        server, base_url, runtime = _start_gateway_server(
-            host=host,
-            port=port,
-            attach_runtime=attach_runtime,
-        )
+        with finish_first() as stop:
+            server, base_url, runtime = _start_gateway_server(
+                host=host,
+                port=port,
+                attach_runtime=attach_runtime,
+            )
     except OSError as exc:
         console.print(f"[bold red]Failed to start gateway server:[/] {exc}")
         raise typer.Exit(1) from exc
 
+    try:
+        if not stop.is_requested:
+            _print_gateway_summary(base_url, attach_runtime=attach_runtime)
+            _wait_until_interrupted()
+    except KeyboardInterrupt:
+        console.print("[dim]Stopping gateway server...[/dim]")
+    finally:
+        ignore_repeats()
+        if runtime is not None:
+            runtime.shutdown()
+        if server is not None:
+            server.stop()
+
+
+def _print_gateway_summary(base_url: str, *, attach_runtime: bool) -> None:
+    """Print where the gateway is running, and how to sign in."""
     runtime_lines = ""
     if attach_runtime:
         runtime_lines = (
@@ -348,16 +368,6 @@ def _run_gateway_http_server(host: str, port: int, attach_runtime: bool) -> None
             border_style="green",
         )
     )
-
-    try:
-        _wait_until_interrupted()
-    except KeyboardInterrupt:
-        console.print("[dim]Stopping gateway server...[/dim]")
-    finally:
-        if runtime is not None:
-            runtime.shutdown()
-        if server is not None:
-            server.stop()
 
 
 def _start_gateway_server(

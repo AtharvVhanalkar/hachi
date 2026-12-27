@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -58,6 +59,7 @@ _CREATE_TEXT_INDEX = (
 )
 # So many facts that matter in most conversations come before what the user asked to save.
 _ALWAYS_SHOWN_FIRST = 10
+_A_MARK = re.compile(r"^::", re.MULTILINE)  # The first line of each part of a memory file.
 _USER_FACTS = """
 SELECT node_id, node_type, dense, name, updated_at FROM (
     SELECT *, always AND from_chat AND :reserved >= row_number() OVER (
@@ -66,6 +68,29 @@ SELECT node_id, node_type, dense, name, updated_at FROM (
     FROM mem_nodes WHERE node_id LIKE 'profile:%' OR always
 ) ORDER BY is_first DESC, from_chat, always DESC, updated_at DESC LIMIT :limit
 """
+
+
+def _read_text(og_file: Path) -> tuple[str, str]:
+    """Return a file's text, and what is wrong with it, or an empty string.
+
+    The text has a mark in place of each byte that isn't UTF-8.
+    """
+    try:
+        text = og_file.read_text(encoding="utf-8-sig")  # Notepad can add a byte order mark.
+    except UnicodeDecodeError:
+        return og_file.read_text(encoding="utf-8-sig", errors="replace"), (
+            "holds bytes that aren't UTF-8. Hachi shows \ufffd in their place. "
+            "Save the file as UTF-8 to fix it."
+        )
+    # Hachi leaves the header even in a file whose facts are all deleted (BB-538).
+    lines = [line for line in text.splitlines() if line.strip()]
+    has_only_comments = bool(lines) and all(line.startswith("#") for line in lines)
+    if "\0" in text or not (_A_MARK.search(text) or has_only_comments):
+        return text, (
+            "is damaged, or holds nothing that Hachi can read as memory. If facts are missing, "
+            "copy the file from a backup."
+        )
+    return text, ""
 
 
 class MemoryIndex:
@@ -89,7 +114,7 @@ class MemoryIndex:
         self._memory_dir = memory_dir
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._files_with_bad_bytes: set[Path] = set()
+        self._files_with_a_warning: set[Path] = set()
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -150,19 +175,13 @@ class MemoryIndex:
     # Indexing
     # ------------------------------------------------------------------
 
-    def _read_text(self, og_file: Path) -> str:
-        """Return a file's text, with a mark in place of each byte that isn't UTF-8."""
-        try:
-            return og_file.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            if og_file not in self._files_with_bad_bytes:
-                self._files_with_bad_bytes.add(og_file)
-                logger.warning(
-                    "%s holds bytes that aren't UTF-8. Hachi shows \ufffd in their place. "
-                    "Save the file as UTF-8 to fix it.",
-                    og_file,
-                )
-            return og_file.read_text(encoding="utf-8", errors="replace")
+    def _report(self, og_file: Path, problem: str) -> None:
+        """Log the *problem* of a file once, until the file is fine again."""
+        if not problem:
+            self._files_with_a_warning.discard(og_file)
+        elif og_file not in self._files_with_a_warning:
+            self._files_with_a_warning.add(og_file)
+            logger.warning("%s %s", og_file, problem)
 
     def refresh(self) -> int:
         """Re-scan the memory dir and rebuild the FTS5 index. Returns node count."""
@@ -180,14 +199,15 @@ class MemoryIndex:
             rel = og_file.relative_to(self._memory_dir)
             file_stem = rel.stem  # e.g. "profile" from "profile.og"
             try:
-                text = self._read_text(og_file)
+                text, problem = _read_text(og_file)
                 parsed = parse_og_text(text, str(og_file))
                 edges = read_node_edges(text)
                 # A node added by hand has no time of its own.
                 edited_at = datetime.fromtimestamp(og_file.stat().st_mtime, UTC).isoformat()
             except Exception as exc:
-                logger.debug("MemoryIndex: skipping %s: %s", og_file, exc)
+                self._report(og_file, f"can't be read, so its facts are missing: {exc}")
                 continue
+            self._report(og_file, problem)
 
             for node in parsed.nodes:
                 written = edges.get(node.name, {})

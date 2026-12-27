@@ -27,7 +27,11 @@ if TYPE_CHECKING:
         split_command,
     )
     from hachi.core.security._credential_vault import CredentialVault
-    from hachi.core.security._dotenv_store import remove_dotenv_value, write_dotenv_value
+    from hachi.core.security._dotenv_store import (
+        read_dotenv_value,
+        remove_dotenv_value,
+        write_dotenv_value,
+    )
     from hachi.core.security._memory_guard import scan
     from hachi.core.security._net_guard import (
         ValidationResult,
@@ -63,6 +67,10 @@ if TYPE_CHECKING:
     from hachi.core.security._process_containment import run_contained
     from hachi.core.security._rate_limit import OutboundRateLimiter, RateLimiter
     from hachi.core.security._read_only_tier import ToolAccess, is_read_only
+    from hachi.core.security._repository_exposure import (
+        blocked_folder_in,
+        is_harmless_git_command,
+    )
     from hachi.core.security._sandbox import (
         SandboxBackend,
         container_backend_available,
@@ -136,6 +144,8 @@ _EXPORTS = {
     "PermissionResult": "_permissions",
     "generate_permissions_og": "_permissions",
     "permissions_hint": "_permissions",
+    "blocked_folder_in": "_repository_exposure",
+    "is_harmless_git_command": "_repository_exposure",
     "TIER_DESCRIPTIONS": "_tier_descriptions",
     "TierDescription": "_tier_descriptions",
     "TierChange": "_permissions_file",
@@ -168,6 +178,7 @@ _EXPORTS = {
     "secret_fingerprint": "_secret_scanner",
     "SecretStore": "_secret_store",
     "create_default_secret_store": "_secret_store",
+    "read_dotenv_value": "_dotenv_store",
     "read_secret_store_backend": "_secret_store",
     "APPROVAL_TIMEOUT_SECONDS": "_turn_approvals",
     "SwitchGate": "_turn_approvals",
@@ -213,6 +224,7 @@ __all__ = [
     "TreeScanError",
     "TurnApprovals",
     "ValidationResult",
+    "blocked_folder_in",
     "build_action_approver",
     "build_session_permissions",
     "check_tool_ask_before",
@@ -226,6 +238,7 @@ __all__ = [
     "get_approval_registry",
     "guard_untrusted",
     "ip_is_public",
+    "is_harmless_git_command",
     "is_read_only",
     "load_allowlist",
     "outbound_redaction_disabled",
@@ -234,6 +247,7 @@ __all__ = [
     "person_attached",
     "pin_url_candidates",
     "pin_url_to_resolved_ip",
+    "read_dotenv_value",
     "read_explicit_settings_tier",
     "read_permissions_tier",
     "read_secret_store_backend",

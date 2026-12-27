@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from hachi.core.storage._file_text import (
         DamagedFileError,
         UnreadableFileError,
+        decode_text,
         describe_readable_files,
         extract_text,
         is_document,
@@ -91,6 +92,7 @@ _EXPORTS = {
     "FileTooLargeError": "_file_spool",
     "DamagedFileError": "_file_text",
     "UnreadableFileError": "_file_text",
+    "decode_text": "_file_text",
     "describe_readable_files": "_file_text",
     "extract_text": "_file_text",
     "is_document": "_file_text",
@@ -144,6 +146,7 @@ __all__ = [
     "atomic_write_chunks",
     "atomic_write_json",
     "atomic_write_text",
+    "decode_text",
     "describe_readable_files",
     "extract_text",
     "file_lock",

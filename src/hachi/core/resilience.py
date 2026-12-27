@@ -398,6 +398,7 @@ class ResilientClient(BaseLLMClient):
             fn = fn_builder(client)
             try:
                 response = resilient_call(fn, self._policy, recorder)
+                response.model = str(getattr(client, "model", ""))
                 self._active_client = client
                 self.model = getattr(client, "model", self.model)
                 return response

@@ -6,17 +6,47 @@ import json
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
-from hachi.core.agent import ExecutionLoop, SubAgentMemory, ToolRegistry
-from hachi.core.llm import CostTracker, LLMResponse, TokenUsage, ToolCall
+from hachi.core.agent import (
+    DelegationTerms,
+    ExecutionLoop,
+    SubAgentMemory,
+    ToolRegistry,
+    delegate_on,
+)
+from hachi.core.llm import (
+    CostTracker,
+    LLMResponse,
+    OpenAICompatibleClient,
+    TokenUsage,
+    ToolCall,
+)
 from hachi.core.memory import Delegation
 from hachi.core.obs.trace import TraceContext, bind
 from hachi.tools.delegation_tools import register_delegation_tools
+from tests.integration.model_server import ModelServer
 
-Step = Callable[[], str | ToolCall]
+
+@dataclass(frozen=True)
+class _LongReply:
+    """A reply that starts with *text*, and goes on for some *seconds*."""
+
+    text: str
+    seconds: float
+
+    def stream(self) -> Iterator[str]:
+        yield self.text
+        ends_at = time.monotonic() + self.seconds
+        while time.monotonic() < ends_at:
+            time.sleep(0.1)
+            yield " And more."
+
+
+Step = Callable[[], str | ToolCall | _LongReply]
 
 
 class _Model:
@@ -35,7 +65,11 @@ class _Model:
         reply = step()
         if isinstance(reply, ToolCall):
             return LLMResponse(tool_calls=[reply], usage=TokenUsage())
-        yield reply
+        if isinstance(reply, _LongReply):
+            yield from reply.stream()
+            reply = reply.text
+        else:
+            yield reply
         return LLMResponse(content=reply, usage=TokenUsage())
 
 
@@ -94,7 +128,7 @@ class _Chat:
             sub_agent_llm=sub_agents,
             cost_tracker=CostTracker(),
         )
-        self._registry = registry
+        self.registry = registry
         self._limits = limits
         self.reply = ""
         self.loop: ExecutionLoop | None = None
@@ -105,7 +139,7 @@ class _Chat:
         main = _Model(go=[lambda: delegate, _says("All done.")])
         memory = SubAgentMemory()
         wall = self._limits.get("turn", 60.0)
-        self.loop = ExecutionLoop(main, self._registry, memory, max_wall_seconds=wall)
+        self.loop = ExecutionLoop(main, self.registry, memory, max_wall_seconds=wall)
         self.loop.per_tool_timeout_seconds = self._limits.get("tool", 120.0)
         self.loop.add_user_message("go")
         try:
@@ -186,6 +220,29 @@ def test_a_task_for_an_unknown_role_has_failed() -> None:
 
     assert result["results"][0]["status"] == "error"
     assert result["summary"].startswith("0/1")
+
+
+def test_a_single_task_may_take_longer_than_other_tools() -> None:
+    """BB-541: the limit for every tool ended it, although its work was almost done."""
+    chat = _Chat(_Model(research=[_says("The result.", after=1)]), tool=0.3)
+
+    result = chat.call("delegate_task", role="coder", task="research")
+
+    assert "The result." in result["content"]
+    assert "Status: success" in result["content"]
+
+
+def test_what_a_sub_agent_found_before_its_time_was_up_arrives() -> None:
+    """BB-541: the main agent read only that the time was up."""
+    long = _LongReply("The first file is written.", seconds=10)
+    chat = _Chat(_Model(research=[_uses("write_file"), lambda: long]), turn=3)
+
+    result = chat.call("delegate_task", role="coder", task="research")
+
+    assert "The first file is written." in result["content"]
+    assert "Status: timeout" in result["content"]
+    assert [entry.status for entry in chat.memory.logged] == ["timeout"]
+    assert chat.reply == "All done."
 
 
 def test_a_finished_result_survives_a_slow_task() -> None:
@@ -270,6 +327,51 @@ def test_a_stop_reaches_parallel_sub_agents() -> None:
     _wait_for(lambda: bool(chat.memory.logged))
 
     assert chat.written == []
+
+
+def test_a_sub_agent_does_nothing_after_its_time_is_up() -> None:
+    """BB-546: the main agent read "timed out", and then the sub-agent wrote a file."""
+    asked = threading.Event()
+
+    def _ask_late() -> ToolCall:
+        time.sleep(3.5)
+        asked.set()
+        return ToolCall(id="s1", name="write_file", input={})
+
+    chat = _Chat(_Model(research=[_ask_late, _says("Written.")]), turn=3)
+
+    chat.call("delegate_task", role="coder", task="research")
+    asked.wait(10)
+    _wait_for(lambda: bool(chat.memory.logged))
+
+    assert chat.written == []
+    assert [entry.status for entry in chat.memory.logged] == ["timeout"]
+
+
+def test_a_task_without_any_time_left_is_not_started() -> None:
+    """BB-546: no time left counted as no limit."""
+    model = _Model(research=[_says("Found it.")])
+    chat = _Chat(model)
+
+    with delegate_on(DelegationTerms(seconds=0)):
+        task = {"role": "coder", "task": "research"}
+        report = chat.registry.execute(ToolCall(id="t1", name="delegate_task", input=task))
+
+    assert "Found it." not in str(report)
+    assert model.asked == []
+
+
+def test_a_silent_model_does_not_hold_what_a_sub_agent_found(chosen: ModelServer) -> None:
+    """BB-546: only a new piece of the answer made the sub-agent look at the clock."""
+    chosen.answer = "The first file is written."
+    chosen.during_answer = lambda: time.sleep(8)
+    chat = _Chat(OpenAICompatibleClient(base_url=f"{chosen.url}/v1", model="m"), turn=3)
+    started = time.monotonic()
+
+    result = chat.call("delegate_task", role="coder", task="research")
+
+    assert time.monotonic() - started < 4
+    assert "The first file is written." in result["content"]
 
 
 def test_a_parallel_task_is_logged_for_its_conversation() -> None:

@@ -9,6 +9,8 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
+from hachi.cli.stop_signals import ignore_repeats, stop_as_with_ctrl_c
+
 if TYPE_CHECKING:
     from hachi.channels import InboundMessage
 
@@ -154,11 +156,13 @@ def channel_telegram(
     inbox = MessageInbox(f"telegram:{token.partition(':')[0]}")
     turns = ChannelTurns(adapter, router, inbox, on_error=partial(report, "dispatch"))
     try:
+        stop_as_with_ctrl_c()
         turns.start()
         run_polling(adapter, turns, interval=poll_interval, on_message=_show, on_error=report)
     except KeyboardInterrupt:
         console.print("\n[dim]Stopping Telegram bot...[/dim]")
     finally:
+        ignore_repeats()
         turns.stop(runner.interrupt)
         runner.shutdown()
 
@@ -239,11 +243,13 @@ def channel_whatsapp(
             "inbound messages will be dropped until allowed E.164 numbers are configured."
         )
     try:
+        stop_as_with_ctrl_c()
         turns.start()
         server.serve_forever()
     except KeyboardInterrupt:
         console.print("\n[dim]Stopping WhatsApp webhook server...[/dim]")
     finally:
+        ignore_repeats()
         server.server_close()
         turns.stop(runner.interrupt)
         runner.shutdown()

@@ -25,7 +25,13 @@ from typing import Literal
 
 from hachi.core.config import get_hachi_paths
 from hachi.core.security._ask_before import AskBefore
-from hachi.core.security._blocked_folders import blocked_folder_exposure, is_inside, unwrapped
+from hachi.core.security._blocked_folders import (
+    blocked_folder_exposure,
+    find_folder_of,
+    is_inside,
+    is_same_or_in,
+    unwrapped,
+)
 from hachi.core.security._command_policy import (
     command_words,
     path_candidates,
@@ -338,15 +344,6 @@ def _parse_csv(raw: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
-def _is_subpath(child: Path, parent: Path) -> bool:
-    """Check if child is equal to or a descendant of parent."""
-    try:
-        child.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
-
-
 def _get_config(node_map: dict, node_name: str, tier: str) -> dict[str, str]:
     """Get merged config for a permission category.
 
@@ -535,18 +532,18 @@ class PermissionGate:
             return PermissionResult.refused(f"Invalid path: '{path}'.")
 
         # 1. Blocked paths always win
-        for bp in self._fs.blocked_paths:
-            if is_inside(resolved, bp):
-                return PermissionResult.refused(
-                    f"'{resolved}' is inside blocked directory '{bp}'. "
-                    f"This restriction cannot be overridden.",
-                )
+        blocked = find_folder_of(resolved, self._fs.blocked_paths)
+        if blocked is not None:
+            return PermissionResult.refused(
+                f"'{resolved}' is inside blocked directory '{blocked}'. "
+                f"This restriction cannot be overridden.",
+            )
 
         # 2. Path accessibility check
         path_allowed = self._fs.allow_all
         if not path_allowed:
             for ap in self._fs.allowed_paths:
-                if _is_subpath(resolved, ap):
+                if is_same_or_in(resolved, ap):
                     path_allowed = True
                     break
 
@@ -603,7 +600,7 @@ class PermissionGate:
 
     def hard_command_denial(self, command: str, cwd: Path) -> PermissionResult | None:
         """Return a denial if *command* reaches something no approval can open, else None."""
-        exposure = blocked_folder_exposure(command, cwd, self._fs.blocked_paths)
+        exposure = blocked_folder_exposure(command, cwd, self.blocked_folders)
         return PermissionResult.refused(exposure) if exposure is not None else None
 
     def blocked_pattern_denial(self, command: str) -> PermissionResult | None:
@@ -752,8 +749,10 @@ class PermissionGate:
                     return blocked_result
 
                 place = (_resolve_path(cwd or "."), self._fs.blocked_paths)
-                refusal = refuse_command(command) or transfer_exposure(command, *place)
-                return self._allow_unless(refusal, f"Command '{ac}' is allowed.")
+                exposure = transfer_exposure(command, *place)
+                if exposure is not None and self._tier != "unrestricted":
+                    return PermissionResult.refused(exposure)
+                return self._allow_unless(refuse_command(command), f"Command '{ac}' is allowed.")
 
         return PermissionResult(
             False,
@@ -878,6 +877,11 @@ class PermissionGate:
         return self._term.timeout
 
     @property
+    def blocked_folders(self) -> tuple[Path, ...]:
+        """The folders that no approval opens."""
+        return tuple(self._fs.blocked_paths)
+
+    @property
     def blocked_commands(self) -> tuple[str, ...]:
         """Blocked command patterns configured for terminal execution."""
         return self._term.blocked_commands
@@ -940,6 +944,10 @@ class InteractivePermissionGate:
         return self._base.ask_before
 
     @property
+    def blocked_folders(self) -> tuple[Path, ...]:
+        return self._base.blocked_folders
+
+    @property
     def max_file_size_bytes(self) -> int:
         return self._base.max_file_size_bytes
 
@@ -994,7 +1002,8 @@ class InteractivePermissionGate:
 
         return decision
 
-    def _can_ask(self) -> bool:
+    def can_ask(self) -> bool:
+        """Return whether a person can answer a request now."""
         return self._approval_handler is not None and self._attended()
 
     def preview_path(self, path: str, operation: str) -> PermissionResult:
@@ -1003,14 +1012,14 @@ class InteractivePermissionGate:
         if result.allowed or result.final:
             return result
         target = _resolve_path(path)
-        if self._can_ask() and (operation, str(target)) in self._allowed_session_paths:
+        if self.can_ask() and (operation, str(target)) in self._allowed_session_paths:
             result = PermissionResult(True, "Allowed for current runtime session.")
         oversized = self._base.size_denial(target) if operation in {"read", "write"} else None
         return oversized or result
 
     def check_path(self, path: str, operation: str) -> PermissionResult:
         result = self.preview_path(path, operation)
-        if result.allowed or result.final or not self._can_ask():
+        if result.allowed or result.final or not self.can_ask():
             return result
         target = str(_resolve_path(path))
         decision = self._request_decision(operation, "filesystem", target, result.reason)
@@ -1038,7 +1047,7 @@ class InteractivePermissionGate:
         hidden = self._base.blocked_pattern_denial(unwrapped(command))
         reasons = [result.reason for result in (verdict, hidden) if result and not result.allowed]
         reason = " ".join(dict.fromkeys([*reasons, *concerns]))
-        if not self._can_ask():
+        if not self.can_ask():
             return PermissionResult(False, reason)
         folder = _resolve_path(cwd or ".")
         denial = self._base.hard_command_denial(command, folder)
@@ -1074,7 +1083,7 @@ class InteractivePermissionGate:
             :class:`PermissionResult` with ``allowed`` and ``reason`` set.
         """
         verdict = self._base.require_action(action, summary, detail)
-        if verdict.allowed or not self._can_ask():
+        if verdict.allowed or not self.can_ask():
             return verdict
         decision = self._request_decision("action", action, summary, detail or summary)
         if decision.action in ("approve", "allow_once"):

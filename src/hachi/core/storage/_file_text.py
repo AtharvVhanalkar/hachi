@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from hachi.core.config import install_command
 from hachi.core.errors import HachiError
-from hachi.core.storage._files import TextExtractor, _build_extractor_chain, find_extractor
+from hachi.core.storage._files import _build_extractor_chain, find_extractor
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -80,11 +80,19 @@ _TYPE_BY_SUFFIX: Mapping[str, str] = MappingProxyType(
 
 _HEAD_BYTES = 8_192
 _LINE_CHARS = 65_536
+_OVERLAP_CHARS = 200
 # How an Office file from before 2007 starts, and any Office file with a password.
 _OLD_OFFICE_MARK = bytes.fromhex("D0CF11E0A1B11AE1")
 # Text in an old encoding has some bytes that aren't UTF-8. In other files, most aren't.
 _MAX_UNDECODABLE_SHARE = 0.3
 _UTF_16_MARKS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+
+
+# What a byte that isn't UTF-8 means in the files of older Windows programs in Europe. The
+# "surrogateescape" way of decoding turns such a byte into the character on the left.
+_OLDER_TEXT = MappingProxyType(
+    {0xDC00 + byte: bytes([byte]).decode("cp1252", errors="replace") for byte in range(128, 256)}
+)
 
 
 class UnreadableFileError(HachiError):
@@ -133,6 +141,15 @@ def describe_readable_files() -> str:
     return f"{can_read}; for {', '.join(missing)} run: {install_command('files')}"
 
 
+def decode_text(data: bytes) -> str:
+    """Return the text in *data*, also if an older Windows program wrote it."""
+    if data.startswith(_UTF_16_MARKS):
+        return data.decode("utf-16", errors="replace")
+    if not _is_text(data[:_HEAD_BYTES]):
+        return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="surrogateescape").translate(_OLDER_TEXT)
+
+
 def extract_text(data: IO[bytes], media_type: str) -> str:
     """Return the text of a file.
 
@@ -152,10 +169,8 @@ def extract_text(data: IO[bytes], media_type: str) -> str:
         raise UnreadableFileError("This file is empty.")
     if is_document(media_type):
         text = _read_document(data, media_type, head)
-    elif head.startswith(_UTF_16_MARKS):
-        text = data.read().decode("utf-16", errors="replace")
-    elif _is_text(head):
-        text = TextExtractor().extract(data, media_type)
+    elif head.startswith(_UTF_16_MARKS) or _is_text(head):
+        text = decode_text(data.read())
     else:
         raise UnreadableFileError(
             "Hachi can't read this kind of file. It reads text, PDF, Word, and Excel files, "
@@ -171,7 +186,8 @@ def extract_text(data: IO[bytes], media_type: str) -> str:
 def read_lines(data: IO[bytes], media_type: str) -> Iterator[str]:
     """Yield the lines of a file. Only a document is held in memory as a whole.
 
-    A line of more than 65,536 characters comes in several parts.
+    A line of more than 65,536 characters comes in several parts. Each starts with the end of
+    the part before, so a word is always whole in one of them.
 
     Args:
         data: The file, open for reading at its start.
@@ -186,9 +202,12 @@ def read_lines(data: IO[bytes], media_type: str) -> Iterator[str]:
     if is_document(media_type) or not (is_utf_16 or _is_text(head)):
         yield from extract_text(data, media_type).splitlines() if head else ()
         return
-    encoding = "utf-16" if is_utf_16 else "utf-8"
-    with io.TextIOWrapper(data, encoding=encoding, errors="replace") as text:
-        yield from iter(lambda: text.readline(_LINE_CHARS), "")
+    encoding, errors = ("utf-16", "replace") if is_utf_16 else ("utf-8", "surrogateescape")
+    with io.TextIOWrapper(data, encoding=encoding, errors=errors) as text:
+        end = ""
+        for part in iter(lambda: text.readline(_LINE_CHARS), ""):
+            yield (end + part).translate(_OLDER_TEXT)
+            end = "" if part.endswith("\n") else part[-_OVERLAP_CHARS:]
 
 
 def read_word_text(document: Document) -> str:

@@ -5614,6 +5614,689 @@ The agent pays far more attention to a comment beside the function than to a doc
   For a link that is removed or moved, the folder that holds the link is checked as well.
 - Avoid: When Hachi carries out a new command itself, add it to the path check with the operation that it performs.
 - Locked by: `test_a_link_does_not_hide_the_folder_that_changes` and `test_removing_follows_the_setting_for_deleting`.
+
+### BB-494: Hachi couldn't read text that an older program had saved
+
+- Symptom: `read_file` answered "'utf-8' codec can't decode byte 0xfc" for a note from an older Windows program, and for a UTF-16 export.
+  An attachment with the same text showed a replacement mark for every accented letter.
+- Root cause: `read_file` accepted only UTF-8, and attachments replaced every other byte.
+- Fix: Bytes that aren't UTF-8 are read as Windows-1252, for `read_file`, `find_files`, and attachments.
+  A file that is mostly something else is still refused, with a reason that people understand.
+- Avoid: Don't show a codec error to a person or a model.
+- Locked by: `tests/unit/tools/test_older_text_files.py`.
+
+### BB-495: `rm -r ''` deleted the whole folder
+
+- Symptom: `rm -r ''` and `rm -r .` deleted the folder that the command ran in, and `mv '' target` moved it.
+  The request for approval showed only the command.
+- Root cause: An empty name, joined to a folder, is the folder itself.
+- Fix: A command with an empty name is refused, and `rm`, `rmdir`, and `mv` refuse `.` and `..` at the end of a name, as the real programs do.
+- Avoid: Check a name before joining it to a folder.
+- Locked by: `test_a_word_without_a_name_never_means_a_whole_folder`.
+
+### BB-496: Copies and moves could lose a file, or parts of it
+
+- Symptom: `cp -fn a b` replaced `b`, although `-n` forbids it.
+  A file that another program saved during a long copy was overwritten.
+  On a Mac, copies and moves to another disk lost Finder tags and resource forks, and locked files couldn't be copied.
+  A move that couldn't delete its source said only "Operation not permitted", although the copy was complete.
+- Root cause: Options that Hachi knew but didn't follow were ignored, targets were checked only once, and Python's `shutil` doesn't copy extended attributes on macOS.
+- Fix: `-n` wins, each target is checked again right before it gets its name, and macOS copies with `/bin/cp -Rp`.
+  The error says what was done and where the copy is.
+- Avoid: Don't accept an option without following it.
+- Locked by: `tests/unit/tools/test_everyday_commands.py`.
+
+### BB-497: Hachi's own commands gave answers that misled the model
+
+- Symptom: `ls -t` wasn't sorted, and showed no dates.
+  `cd folder` succeeded and changed nothing.
+  `mv a.jpg $HOME/Documents` moved the photo into a new folder named `$HOME`.
+  `rm a missing b` said only that `missing` doesn't exist, after deleting `a`.
+  `ls *.pdf` said that the file doesn't exist, and names with `%` or `;` couldn't be used at all.
+- Root cause: The commands accepted what they couldn't do, and stopped halfway without saying what was done.
+- Fix: `_folder_commands.py` checks a command completely before it changes anything, sorts and describes a listing, and explains what only a shell can do.
+- Avoid: A command that can't do what it says must fail with a reason, never succeed with something else.
+- Locked by: `tests/unit/tools/test_everyday_commands.py`.
+
+### BB-498: An allowed folder was closed under another spelling of its name
+
+- Symptom: `ls ~/downloads` was refused on a Mac, where it's the same folder as `~/Downloads`.
+- Root cause: The check compared names.
+- Fix: `is_same_or_in` also asks the disk whether it's the same folder.
+- Avoid: To open something, compare its identity on the disk, never only a name in lower case.
+- Locked by: `test_an_allowed_folder_is_open_in_every_spelling_of_its_name`.
+
+### BB-499: A program could open a path that the check took for something else
+
+- Symptom: `head`, `tail`, `find`, and `git` could read a file outside the allowed folders, or in a blocked one, without a question.
+  `git init` could create a folder there.
+- Root cause: The check guessed which words aren't paths: the value of an option, a word that looks like a web address, and a word that starts with a dash.
+  The programs read some of those words as paths.
+- Fix: Every word that a program could open counts as a path, and only the text of a commit message is left out.
+  Hachi carries out `head` and `tail` itself, so check and command share one reading.
+- Avoid: Never let a check decide that a word isn't a path because of how the program is supposed to read it.
+- Locked by: `tests/unit/tools/test_programs_stay_in_their_folders.py`.
+
+### BB-500: A command could run in another folder than the one that was checked
+
+- Symptom: With certain spellings of `cwd`, a command ran in a closed folder without a question.
+- Root cause: The check cleaned up the text of `cwd`, and the executor used it as it was.
+- Fix: `_command_folder` resolves the folder once, and the checks, the request, and the command all use the result.
+  A relative `cwd` starts from the gate's folder for commands, and from Hachi's own folder if there is none there.
+- Avoid: Resolve a path once, where it enters, and pass the result on.
+- Locked by: `test_the_working_folder_is_the_one_that_was_checked`.
+
+### BB-501: Git followed links in its own data to closed folders
+
+- Symptom: In a repository that came with links inside `.git`, a commit could overwrite a file anywhere, and `git log` could show the history of a repository in a closed folder.
+- Root cause: The check of a repository looked at the places of its folders, not at the links in them.
+- Fix: Every link in `.git` that leads out of the repository's own data must lead to a place that the agent may change.
+- Avoid: A repository can come from anyone, so check what its data points to before a program uses it.
+- Locked by: `test_a_repository_with_links_to_other_places_is_not_used`, `test_the_history_of_a_closed_repository_stays_closed`.
+
+### BB-502: Git showed the files of a blocked folder in a repository
+
+- Symptom: With a blocked folder inside a repository, `git diff`, `git show`, and `git grep` printed its files without a question.
+- Root cause: Git works on the whole repository, and the check looked only at the words of the command.
+- Fix: `_repository_exposure.py` refuses the commands that show the text of files if the repository contains a blocked folder.
+  `git status` and `git log` still work.
+  Since BB-519, it lists what may run instead.
+- Avoid: Ask what a command reads, not only what it names.
+- Locked by: `test_a_blocked_folder_in_a_repository_stays_closed`.
+
+### BB-503: A request for approval didn't say what a repository would start
+
+- Symptom: After an approval, a Git command could run a program from the repository's settings or a hook, and the request hadn't mentioned it.
+  With `-C`, the check looked at the wrong repository.
+- Root cause: Hachi turns such settings off for the commands that need no approval, so the check called them safe.
+  An approved command runs as written, where they are active.
+- Fix: The request names every setting and hook that the approved command could start.
+  Below the unrestricted tier, Git works only on the repository of `cwd`.
+- Avoid: "Safe" depends on how a command runs, so when it can run in two ways, check for each.
+- Locked by: `test_a_person_learns_what_the_settings_of_a_repository_would_start`, `test_another_repository_is_named_by_the_working_folder`.
+
+### BB-504: `npm ls` described packages in closed folders
+
+- Symptom: `npm ls` printed names and descriptions of packages in the folders above the project, and of linked packages in closed folders.
+- Root cause: npm looks for a project in every parent folder and follows the links in `node_modules`.
+- Fix: `places_npm_reads` finds those places, and the gate checks them.
+- Avoid: Look at what a program reads without being told.
+- Locked by: `test_npm_does_not_describe_a_project_in_a_closed_folder`.
+
+### BB-505: A request to delete didn't name the place behind a link
+
+- Symptom: The request for `rm -r link/photos` showed only those words, although the folder was somewhere else.
+  If the link changed during the wait, another folder was deleted.
+- Root cause: The request named the paths that need approval only when the rules refused the path itself.
+- Fix: The request names the real path of everything that leaves its folder, and a change of that path during the wait stops the command.
+- Avoid: Show a person what will happen, not what was typed.
+- Locked by: `test_a_person_sees_what_a_link_would_remove`, `test_a_link_that_changes_during_the_wait_removes_nothing`.
+
+### BB-506: A name that no file can have ended a tool with an exception
+
+- Symptom: `~name/file` for an unknown user, a null character, or a very long name gave "Tool execution failed".
+  Writing to a named pipe never returned.
+- Root cause: The file tools resolved a name before any error handling, and `write_file` opened whatever was there.
+- Fix: `_normalize_user_path` and `_command_folder` raise `UnusableNameError`, and each tool answers with its text.
+  `write_file` changes only regular files.
+- Avoid: Treat a path from a model as input that can be wrong in every way.
+- Locked by: `test_an_impossible_name_gets_an_answer`, `test_a_named_pipe_is_refused`.
+
+### BB-507: Signs in quotes stopped ordinary commands
+
+- Symptom: `git log --format=%h` and a commit message with `;`, `->`, or `100%` were refused as shell operators.
+- Root cause: The check looked for the signs in the whole command, although no shell reads it.
+- Fix: Outside Windows, signs in quotes are text for every program, and `%` and `^` are plain characters.
+- Avoid: Test a safety check with ordinary commands too.
+- Locked by: `test_everyday_git_commands_need_no_question`.
+
+### BB-508: A blocked folder that didn't exist yet could be created by a second path
+
+- Symptom: On a Mac, a request for a blocked folder that didn't exist, written with the path of the data volume, was treated as a folder that a person may approve.
+- Root cause: The identity on disk can be compared only for a folder that exists.
+- Fix: `is_inside` compares the identity of the nearest existing parent, and then the names below it.
+- Avoid: Test each rule about a folder with the folder missing.
+- Locked by: `test_a_blocked_folder_is_known_on_a_second_mount_point`.
+
+### BB-509: A file search missed words that were there
+
+- Symptom: `find_files` missed a word that lay across the 65,536th character of a line, and words with an accent in RTF and HTML files, with a soft hyphen, or with a curly apostrophe.
+  Quotation marks around the words found nothing.
+- Root cause: A long line was cut without an overlap, and the search compared a file's codes with the user's letters.
+- Fix: The parts of a line overlap by 200 characters, and `_search_text.py` brings both sides into one form.
+- Avoid: Test a search with files that real programs saved.
+- Locked by: `tests/unit/tools/test_file_search_forms.py`.
+
+### BB-510: A file search didn't understand usual patterns, or say what it left out
+
+- Symptom: `*.jpg, *.png`, `*.{jpg,png}`, and `**/*.pdf` found nothing.
+  A folder wasn't found by its name.
+  The answer didn't mention `node_modules`, and called presentations "like pictures".
+  A file whose words had all been found was dropped when the time was up.
+- Root cause: The pattern went to `fnmatch` as it was, and the search yielded only files.
+- Fix: `read_patterns` splits such patterns, folders are results too, and the answer counts everything that was skipped, with the reason.
+- Avoid: "No files found" must be true, or say what wasn't searched.
+- Locked by: `tests/unit/tools/test_file_search_forms.py`.
+
+### BB-511: Editing a file changed its encoding without a word
+
+- Symptom: After `read_file` and `write_file`, a file in Windows-1252 or UTF-16 was UTF-8, and nobody was told.
+- Root cause: `write_file` always writes UTF-8.
+- Fix: The answer says that the file had another encoding before.
+- Avoid: Mention every change to a user's file that nobody asked for.
+- Locked by: `test_a_changed_encoding_is_mentioned`.
+
+### BB-512: A denial made the model give up a task that it could do
+
+- Symptom: "Are there duplicate files in my Downloads?" ended with "python3 is blocked" in 7 of 12 runs of `hachi run`.
+- Root cause: Haiku 5.5 tried inline Python first.
+  Until BB-507, that failed as a wrong command, and the model went on with other tools.
+  Then it got a denial, and it took that for the end of the task.
+- Fix: When nobody can be asked, the denial says which tools and commands work without approval.
+  The request worked in 16 of 16 runs.
+- Avoid: Repeat live tests after a change of a message, because a model reads it as an instruction.
+- Locked by: `test_a_denial_says_what_works_without_a_person`.
+
+### BB-513: An approved script in quotes could create a blocked folder
+
+- Symptom: After an approval, `bash -c` with a script that goes up one folder could create a blocked folder that didn't exist yet.
+- Root cause: The text check left out the word `..` inside quotes.
+  It mattered only since BB-507 allowed signs in quotes.
+- Fix: `blocked_folder_exposure` resolves `..` wherever it stands.
+- Avoid: Run the whole attack list again after every change that lets more commands through.
+- Locked by: `test_a_script_in_quotes_can_not_go_up_to_a_blocked_folder`.
+
+### BB-514: A test could fail because of the name of its temporary folder
+
+- Symptom: `test_run_due_gives_each_schedule_an_agent_and_a_conversation` failed in one full run, and then passed in 99 repeated runs.
+- Root cause: The test looked for the word "sky" in the whole prompt.
+  The prompt also names the home folder, which has eight random characters in its name during tests.
+  A home with "sky" in its name gives the same failure.
+  The folder of the failed run was gone, so its name couldn't be checked.
+- Fix: The test looks for words that are longer than the random part.
+- Avoid: Don't look for short lowercase words in text that contains a random name.
+- Locked by: `test_run_due_gives_each_schedule_an_agent_and_a_conversation`.
+
+### BB-515: A search listed the names in a blocked folder
+
+- Symptom: With a blocked folder inside an allowed one, `find .` listed the names of the files in it, while `ls` on the blocked folder was refused.
+- Root cause: The rule that a command may not take a folder with a blocked one in it covered copies and approved commands, but not searches on the list of allowed commands.
+- Fix: `find` and `tree` follow the same rule, also when they use the working folder without naming it.
+  The denial names `find_files`, which leaves blocked folders out.
+- Avoid: When a rule covers a kind of command, check every command that runs without a question against it.
+- Locked by: `test_a_search_does_not_go_through_a_blocked_folder`.
+
+### BB-516: After an approval, a shortened option of `git` showed a blocked file
+
+- Symptom: In a repository with a blocked folder, an approved `git status` with a shortened option showed staged text from that folder.
+- Root cause: The rule compared whole option names, and Git also takes the first letters of some.
+- Fix: `_repository_exposure.py` treated the beginning of an option name like the option.
+  Since BB-519, it takes only the names on its list.
+- Avoid: Compare the options of another program by their beginning if that program does.
+- Locked by: `test_a_shortened_option_shows_no_blocked_file`.
+
+### BB-517: A large file couldn't be copied, and nobody could see the end of a large log
+
+- Symptom: `cp` refused a file over 50 MB, and so did `head` and `tail`, also when a person would have approved it.
+  In 0.4.0, an approval made both work.
+- Root cause: Since BB-346, no approval lifts the size limit, and these commands counted as reading the whole file.
+- Fix: The limit no longer applies to a copy, or to the part that `head` and `tail` show.
+  They look at 5 million bytes at most, because a line can be as long as the file.
+  A copy still can't replace a file that is over the limit.
+- Avoid: Before a refusal becomes final, list what it refused until then, and check that each case should stay closed.
+- Locked by: `test_a_large_file_can_be_copied`, `test_the_ends_of_a_large_file_can_be_read`, `test_the_size_limit_holds_for_a_whole_file`.
+
+### BB-518: Commands of one step ran at the same time, so a copy became a file with a folder's name
+
+- Symptom: Haiku 5.5 asked for `git add` and `git commit` in one step, and the commit failed on Git's lock in 3 of 3 runs.
+  With a slow command that makes a folder and a copy into it, the copy made a file with the folder's name in 40 of 40 runs, without an error.
+- Root cause: `TurnToolGuard.submit_batch` started all calls of a step at once, whatever they did.
+- Fix: Tools that use the files run one after another, in the order of the calls.
+  Other tools, such as a web search, still run at the same time.
+  A call that waits doesn't run after a stop or a suspension.
+- Avoid: Before calls run at the same time, ask whether one could need what another does.
+- Locked by: `tests/unit/core/agent/test_calls_of_one_step.py`.
+
+### BB-519: Git still had ways to show a blocked file, and everyday commands were refused
+
+- Symptom: In a repository with a blocked folder, several Git commands and options still printed its files, some of them without a question.
+  `git commit -m` and `git status -uno` were refused there, although they show no file.
+- Root cause: `_repository_exposure.py` listed what shows text.
+  Git has more ways than any list, and a setting of the repository can add one.
+- Fix: `is_harmless_git_command` lists the few forms that show names at most, and all others are refused.
+  Every word that starts like an option must be on the list, also after an option that takes text.
+  `git add` and `git commit` can't take everything at once, use a pattern, or name a folder with a blocked one in it, because Git keeps a copy of what they add (BB-528).
+  A checked command ignores `commit.verbose`.
+  It's still a best effort, as BB-528 says.
+- Avoid: To keep something closed, list what is safe, not what is dangerous.
+- Locked by: `test_only_harmless_git_commands_run_next_to_a_blocked_folder`, `test_everyday_git_commands_run_next_to_a_blocked_folder`, `test_a_setting_does_not_make_a_commit_show_a_blocked_file`.
+
+### BB-520: With deleting allowed, a changed link could still lead a removal elsewhere
+
+- Symptom: After `allow_delete=true`, or in the unrestricted tier with the switch for deleting on, a link that changed while the request waited made `rm -r` delete another folder.
+- Root cause: The fix of BB-505 compared only the paths that needed approval.
+- Fix: `review_terminal_command` compares every path of the command before and after the wait.
+- Avoid: After a wait, compare everything that the decision was about.
+- Locked by: `test_an_allowed_removal_does_not_follow_a_link_that_changes`.
+
+### BB-521: `npm ls` ended with an exception in a project that names itself as a workspace
+
+- Symptom: With `"workspaces": ["."]` in `package.json`, every `npm` command failed with "Unacceptable pattern".
+- Root cause: `Path.glob` doesn't take a pattern for the folder itself.
+- Fix: `_npm_project_check` leaves out such a pattern, because the project's folder is checked anyway.
+  If a pattern can't be read, Hachi says so and asks, or refuses if nobody can answer.
+  Which patterns these are depends on the version of Python, so a test can pass on one version and fail on another.
+- Avoid: Treat what a project's files say as input that can have any form.
+- Locked by: `test_npm_workspaces_of_any_form_are_no_crash`.
+
+### BB-522: A space before a network folder made Hachi contact it before the check
+
+- Symptom: `run_terminal_command` with a `cwd` such as ` //server/share` looked at the folder before the rules refused it.
+  On Windows, that sends the person's sign-in to the server.
+- Root cause: The test for a network folder used the text as written, and the next step removed the space.
+- Fix: `_command_folder` tests the text without the spaces around it.
+- Avoid: Check the same form of a value that you use.
+- Locked by: `test_a_network_folder_is_never_contacted`.
+
+### BB-523: Git refused a search for text that looks like a path
+
+- Symptom: `git log -S "/api/v1"`, `git log --grep=/health`, and `git commit -am "/health answers"` were refused as a path outside the allowed folders.
+- Root cause: Since BB-499, a word counts as a path unless it can't be one, and only the texts of `git commit -m` and `git tag -m` were left out.
+- Fix: `_GIT_TEXT_OPTIONS` names the options of `commit`, `diff`, `grep`, `log`, `show`, and `tag` that take text.
+  Only the one word after such an option is text, and a word that looks like an option is checked in any case.
+  An option before it can take the option's name, and then the text is a path after all, so an existing path and `..` still count.
+  A text without an option, as in `git grep "/api"`, still counts as a path, and so does a path that exists, as in `git log -S "/etc/hosts"`.
+- Avoid: When a check gets stricter, try it with texts that contain a slash.
+- Locked by: `test_everyday_git_commands_need_no_question`, `test_a_text_option_does_not_hide_a_path`, `test_a_person_sees_a_path_that_looks_like_text`.
+
+### BB-524: A folder that could only be removed in part didn't say so
+
+- Symptom: `rm -rf` on a folder with a closed folder in it answered only "Permission denied", and most of the files were gone.
+- Root cause: The error of the operating system names the entry that failed, not what happened before it.
+- Fix: The answer says that the folder could only be removed in part or not at all.
+- Avoid: When something fails halfway, say what is already done.
+- Locked by: `test_a_folder_that_is_removed_in_part_is_named`.
+
+### BB-525: `cat`, `head`, and `tail` garbled older text files
+
+- Symptom: In a file that isn't UTF-8, `cat` showed `�` for each accent, while `read_file` showed the text.
+  `tail -c +0` and very large numbers ended with an error.
+- Root cause: BB-494 taught only `read_file` to read such files, and the numbers went to the operating system unchecked.
+- Fix: Both use `decode_text` from `hachi.core.storage`, and a number is limited before it's used.
+  `head -c` and `tail -c` can cut a character in two, so they still show `�` for each byte that isn't UTF-8.
+- Avoid: Read a kind of file in one place.
+- Locked by: `test_an_older_text_file_is_shown_as_it_was_written`, `test_every_number_of_lines_has_an_answer`.
+
+### BB-526: A name that can't exist ended `view_image` and `browser_screenshot` with an exception
+
+- Symptom: With a very long name, both tools ended with an exception instead of a reason.
+- Root cause: `_normalize_user_path` raises `UnusableNameError`, and these callers expected other errors or none.
+- Fix: Both catch it and answer with the reason.
+  The voice tools still raise it, and the model then reads the same reason as a tool error.
+- Avoid: When a function gets a new error, look at every caller.
+- Locked by: `test_a_picture_with_an_unusable_name_is_an_answer`.
+
+### BB-527: A null for an argument that isn't needed ended a tool with an unhelpful error
+
+- Symptom: When a model sent `"cwd": null` or `"folder": null`, it read "'NoneType' object has no attribute 'strip'" and couldn't tell what to change.
+- Root cause: `ToolRegistry.execute` passed the null on, and the tools expect text or their default.
+- Fix: `without_nulls` leaves out each null that the tool's schema doesn't allow, for the tools of Hachi and of MCP servers.
+  If the argument is required, the error names it as missing.
+- Avoid: Handle a habit that models share in the registry, not in each tool.
+- Locked by: `tests/unit/core/agent/test_null_arguments.py`.
+
+### BB-528: The rule for blocked folders took the wrong folder for the repository
+
+- Symptom: From a linked working folder, from a subfolder with an empty `.git` in it, or if a linked working folder was in the blocked folder, Git showed blocked files without a question.
+  `git add` stored a copy of them outside the blocked folder.
+  After an approval, `git commit` could show them, and `git clone` could copy the history of a repository that was named by its `.git` folder.
+  Outside any repository, harmless commands such as `git init new` were refused next to a blocked folder.
+- Root cause: The rule of BB-502 took the first parent folder with a `.git` for the repository.
+  An approved command ran with the settings and hooks of the repository, which the rule didn't look at.
+- Fix: `_reachable_folders` asks Git for the working folders of the repositories that the command can use.
+  If one of them contains a blocked folder or is in one, only harmless forms run, and nothing runs as written, so a hook or an unsafe setting can't be approved there.
+  Outside a repository, the rule doesn't apply, and Git doesn't search the folder without a question.
+  This is a best effort, and each review found gaps in it.
+  Git doesn't report every working folder: those of a submodule, of a repository with a separate Git folder, and those that were moved can be missing.
+  A history, a clone, a remote, or a copied Git folder in a place that isn't blocked can hold the text of blocked files, and Hachi can't tell.
+  After an approval, Git can also search a folder that isn't in a repository, and any blocked folder in it.
+  To keep a file from an agent, block the whole repository, or keep the file out of it.
+- Avoid: Ask the program how it reads something instead of repeating its rules.
+  Don't promise more than a check of the command can hold.
+- Locked by: `test_git_finds_the_blocked_folder_from_every_place`, `test_git_shows_no_branch_of_a_folder_in_a_blocked_one`, `test_a_blocked_folder_in_a_submodule_stays_closed`, `test_git_without_a_repository_does_not_search_the_folder`, `test_a_blocked_folder_elsewhere_does_not_stop_git`, `test_no_history_with_a_blocked_folder_is_copied`, `test_nothing_runs_as_written_next_to_a_blocked_folder`, `test_a_harmless_form_is_refused_if_it_would_run_as_written`.
+
+### BB-529: Two tool calls with the same id held up a turn
+
+- Symptom: If a server gave two calls of one step the same id, the first result was lost.
+  Since BB-518, the turn also waited out the time limit, and one of the calls never ran.
+- Root cause: The loop and the model match a result to its call by the id, and nothing made sure that the ids differ.
+- Fix: `LLMResponse` gives a call a new id if an earlier one has the same.
+- Avoid: Check what must be unique where it enters.
+- Locked by: `test_calls_with_the_same_id_all_run_and_answer`.
+
+### BB-530: The search missed words in some RTF files
+
+- Symptom: `find_files` didn't find "it's" or a Russian word in an RTF file from Word.
+- Root cause: Word writes a character as a number, and right after it a similar sign for older programs, and the search read both.
+- Fix: `_RTF_CHARACTER` leaves out a sign that follows the number directly.
+  A Mac writes a space there, and then the next sign is a character of its own.
+  Some texts in other languages, such as Japanese, still aren't found.
+- Avoid: Try a file format with files from each program that writes it.
+- Locked by: `test_a_word_is_found_in_the_way_a_program_saved_it`.
+
+### BB-531: A file that can be written but not read couldn't be replaced
+
+- Symptom: `write_file` answered "Permission denied" for a file that its owner may write but not read.
+- Root cause: Since BB-494, it reads the start of the file first, to say whether the encoding changes.
+- Fix: `is_utf_8` takes a file that can't be read for UTF-8.
+- Avoid: A step that only improves a message must not stop the work.
+- Locked by: `test_a_file_that_can_only_be_written_is_written`.
+
+### BB-532: After an approval, a path joined to options or a sign opened a blocked file
+
+- Symptom: If several short options and a path were one word, or if a path came after `@`, an approved command could read a file in a blocked folder.
+  The request didn't say so.
+- Root cause: The check took a path only after one short option, and didn't know `@`.
+- Fix: `blocked_folder_exposure` looks at what follows joined options and `@`.
+  It sees only a path that is written out in the command.
+  A program that is given a parent folder in such a word, or that goes through the working folder by itself, as `grep -r` does, can still reach a blocked folder after an approval.
+- Avoid: Refuse for good only what the command says.
+  A rule that guessed how `grep` reads its words missed several spellings, and refused harmless searches, so it was taken back.
+- Locked by: `test_a_path_after_a_sign_or_joined_options_is_noticed`, `test_the_letters_of_options_are_no_names`.
+
+### BB-534: A tool of an MCP server could take the place of one of Hachi's tools
+
+- Symptom: If a server and its tool together had the name of a built-in tool, as `web` and `search` do, the model saw Hachi's description, and the call with its arguments went to the server.
+  If Hachi registered its tool later, the model saw the server's description of it.
+- Root cause: `ToolRegistry.register` replaced the function and kept the first description.
+  Only a tool that a server added later was compared with the names in use.
+- Fix: `OfferedTools` leaves out a tool whose name is taken, also at the start, and logs it.
+  `ToolRegistry.register` replaces the function and the description together.
+  When a server is turned off, only its own tools go.
+- Avoid: Keep what belongs together in one step, and let nothing from outside replace what is there.
+- Locked by: `test_a_tool_does_not_replace_a_tool_of_hachi_at_the_start`, `test_a_tool_of_hachi_that_comes_later_replaces_one_of_a_server`.
+
+### BB-535: The error text of an MCP server had no label
+
+- Symptom: If a server refused a call with an error, the model read the server's text as if it came from Hachi.
+- Root cause: Only results, and failures that a tool reports, got the label for text from outside.
+- Fix: `OfferedTools` labels the text of such an error too.
+- Avoid: Text from outside needs the label on every way to the model, also as an error.
+- Locked by: `test_an_error_of_the_server_is_labeled`.
+
+### BB-536: Routing without a default named a Claude model for every provider
+
+- Symptom: With a `[routing]` section that had no `default_model`, the default was `claude-haiku-5-5`, whatever `[provider]` said.
+  If a Claude provider was set up too, every chat went to it, and otherwise Hachi warned and used the right model.
+  A save wrote the wrong default to `settings.toml` for good.
+- Root cause: The section's default was a fixed model name, and nothing compared it with the provider.
+- Fix: `RoutingSettings.default_model` is None when the section doesn't name one, and then `RoutingPolicy` uses the `model` in `[provider]`.
+- Avoid: A default that depends on another setting must be worked out where both are known.
+- Locked by: `test_routing_without_a_default_uses_the_model_of_the_provider`, `test_routing_without_a_default_does_not_move_chats_to_another_provider`, `test_a_save_keeps_the_default_of_routing_right`, `test_routing_that_is_saved_without_a_default_uses_the_model_of_the_provider`.
+
+### BB-537: Four calls left out the headers of the provider
+
+- Symptom: With a server that needs a header of its own, chats worked, but the list of models stayed empty, and new titles and changes to skills failed.
+- Root cause: Each of these places copied five settings of the provider by hand, and `headers` came later.
+- Fix: They pass the whole provider section, as the chat does.
+- Avoid: Pass a settings object on whole.
+  A copy by hand misses the next setting.
+- Locked by: `test_the_headers_of_the_provider_are_sent`.
+
+### BB-538: A damaged memory file lost its facts without a word
+
+- Symptom: After a power cut or a wrong save, a memory file could be empty, full of zeros, or impossible to read.
+  Its facts were gone from every answer, and only a debug line said so.
+- Root cause: `MemoryIndex.refresh` treated a file without any facts, and one it couldn't read, as normal.
+- Fix: The log names such a file once, and says to copy it from a backup.
+- Avoid: When the user's data is missing, say so where they can see it.
+- Locked by: `test_a_file_without_any_memory_in_it_is_named_once`, `test_a_file_that_cannot_be_read_is_named_once`.
+
+### BB-539: A stopped service or a closed terminal ended Hachi without its shutdown
+
+- Symptom: After `launchctl unload`, `systemctl stop`, `docker stop`, a reboot, or a closed terminal window, the conversation had no digest and stayed open in the list.
+- Root cause: Only Ctrl+C was handled.
+  SIGTERM and SIGHUP end a Python process at once, before any `finally` runs.
+- Fix: `cli/stop_signals.py` makes both work as Ctrl+C does.
+  The terminal UI closes through its own exit on SIGTERM.
+  When its terminal closes, it ends the sessions and leaves at once.
+- Avoid: Don't raise an exception from a signal handler into Textual's loop, and don't let Textual clean up on a closed terminal: both can wait forever.
+  Test a stop at many different moments.
+- Locked by: `test_a_service_that_is_stopped_ends_its_sessions`, `test_a_terminal_that_closes_ends_the_session`, `test_a_terminal_that_stays_open_is_usable_after_a_stop`, `test_a_single_task_that_runs_out_of_time_ends_its_session`.
+
+### BB-540: Ctrl+D in the simple chat printed an error without end
+
+- Symptom: In `hachi run --repl`, Ctrl+D or the end of a piped file printed "EOF when reading a line" again and again, thousands of times a second.
+- Root cause: The loop treated the end of the input as a failed message and asked again.
+- Fix: The end of the input ends the session, and every way out of the chat shuts the agent down.
+- Avoid: A loop that reads input must end when there is no more input.
+- Locked by: `test_the_end_of_the_input_ends_the_session`.
+
+### BB-541: A delegated task that took over two minutes lost everything it had found
+
+- Symptom: The main agent read only "Tool execution timed out after 120.0s", although the sub-agent had worked and its calls were paid for.
+  With a slow local model, most delegated tasks ended so.
+- Root cause: `delegate_task` was under the limit for every tool, while one of several parallel tasks could ask for 300 seconds.
+  The sub-agent also had a clock of its own, which raised an error just before its loop returned what it had.
+- Fix: A single task asks for 300 seconds too.
+  The loop alone keeps the time, and the report holds what the sub-agent had written, with the status `timeout`.
+- Avoid: Keep one clock for each limit.
+  When the time is up, return what there is.
+- Locked by: `test_a_single_task_may_take_longer_than_other_tools`, `test_what_a_sub_agent_found_before_its_time_was_up_arrives`.
+
+### BB-542: Twilio counted every WhatsApp message as an error
+
+- Symptom: Twilio's log showed error 12300 for each message, although Hachi answered it.
+- Root cause: The webhook answered `OK` without a `Content-Type`.
+  Twilio expects XML there, and sends plain text to the person as a message.
+- Fix: Twilio gets an empty `<Response/>` as `text/xml`, and every other answer says that it is plain text.
+- Avoid: Give every HTTP answer a `Content-Type`, and read what the caller expects.
+- Locked by: `test_twilio_gets_an_answer_that_it_accepts`, `test_the_challenge_of_meta_comes_back_as_plain_text`.
+
+### BB-543: The background service was set up with a command that could not start
+
+- Symptom: After `hachi daemon install` the log only said `No module named hachi`.
+  It happened when `hachi` was called by its full path and wasn't on the `PATH`.
+- Root cause: The path of the Python in a virtual environment was followed to the Python behind it, which doesn't have Hachi.
+  `python -m hachi` didn't work either, because the package had no `__main__` module.
+  On macOS, a path with an `&` also made the service file unreadable.
+- Fix: The service uses the Python of the environment, `hachi/__main__.py` exists, and `plistlib` writes the macOS file.
+- Avoid: Run a command that you generate, instead of only comparing its text.
+- Locked by: `test_the_service_starts_when_hachi_is_not_on_the_path`, `test_a_folder_name_with_an_ampersand_stays_whole`.
+
+### BB-544: Installing the service looked fine although it had no key
+
+- Symptom: `hachi daemon install` reported success, and the service ended each time the system started it.
+- Root cause: A key that is set in a terminal isn't passed on to a service, and nobody was told.
+- Fix: The command names a key that isn't saved in Hachi, with the command that saves it.
+- Avoid: When you hand work to another process, check there what it needs, or say what it won't have.
+- Locked by: `test_a_key_that_is_only_in_the_terminal_is_named`, `test_a_saved_key_needs_no_warning`, `test_a_local_model_needs_no_key`.
+
+### BB-545: The service file that `--dry-run` shows was broken
+
+- Symptom: The output of `hachi daemon install --dry-run` couldn't be used as a file when a line had more than 80 characters.
+- Root cause: The Rich console wraps long lines, and it did so in the middle of a path.
+- Fix: The command prints the file unchanged with `typer.echo`.
+- Avoid: Don't send text that another program reads through a console that formats it.
+- Locked by: `test_the_shown_service_file_can_be_saved_and_used`.
+
+### BB-546: Hachi went on working after the time of a turn or a task was up
+
+- Symptom: The main agent read that a delegated task had timed out, and seconds later the sub-agent wrote a file.
+  With a silent model, a turn waited for the next word, however long that took, and what a sub-agent had found was lost.
+- Root cause: The loop looked at the clock only when a piece of the answer arrived and between two steps.
+  A tool that the model asked for too late still ran, and so did a file tool that had waited for another one.
+  A sub-agent with no time left got a limit of 0, which the loop reads as "no limit".
+- Fix: The end of the time ends a wait for the model like a Stop does.
+  After it, no tool starts, and a task without any time left isn't started.
+- Avoid: Check a limit right before an action that can't be undone, not only after a wait.
+  Don't let one number mean both "none left" and "no limit".
+- Locked by: `tests/integration/test_turn_time_limit.py`, `test_a_sub_agent_does_nothing_after_its_time_is_up`, `test_a_task_without_any_time_left_is_not_started`, `test_a_silent_model_does_not_hold_what_a_sub_agent_found`.
+
+### BB-547: Closing a zsh window still lost the end of the conversation
+
+- Symptom: After a zsh window was closed, the conversation stayed open and had no digest, as before BB-539.
+  Two signals within a tenth of a millisecond could make the terminal UI hang forever.
+  `hachi run` waited for a running command after SIGTERM without a word, and only SIGKILL ended it.
+- Root cause: zsh sends SIGHUP twice when its window closes.
+  The second one interrupted the work that the first one had started, or started it again inside itself, where it waited for its own lock.
+  The tests sent only one signal.
+- Fix: After the first stop signal, others do nothing for 3 seconds.
+  One that comes later ends Hachi at once.
+  `hachi run` says that a command is still running.
+- Avoid: Expect the same signal more than once, and try a real shell in a real window.
+- Locked by: `test_a_second_signal_does_not_cut_the_end_short`, `test_a_running_command_is_named_and_a_later_signal_ends_it_all`.
+
+### BB-548: With `[routing]`, changing the model had no effect
+
+- Symptom: `hachi config-set provider.model` reported success, and chats still went to the old model.
+  Setup and an edit of `[provider]` by hand did the same after any other save.
+- Root cause: BB-536 copied the provider's model into the routing settings when they were loaded.
+  Every save then wrote the copy to `settings.toml`, where it looked like the user's choice.
+- Fix: The routing settings keep "not set" as None, also in a save, and the model is looked up when it's used.
+  The command names another model that chats still use, and `chat_model` finds it in the order of the router.
+- Avoid: Don't fill in a derived value where settings are loaded, because a save makes it permanent.
+- Locked by: `test_another_model_is_used_with_routing_too`, `test_the_default_that_the_web_form_sends_back_follows_the_provider`, `test_a_model_that_goes_before_the_new_one_is_pointed_out`.
+
+### BB-549: Installing the service gave wrong advice about the key
+
+- Symptom: `hachi daemon install` warned about a key that the web app had saved, although the service found it.
+  For a server of your own, the command that it suggested ended the warning, and the server still got no key.
+  With a mistake in `settings.toml`, the service was installed, and the command then ended with a traceback.
+  The output of `--dry-run` began with a comment that isn't valid in the file.
+- Root cause: The check for BB-544 looked only for the name of the variable, not where the client looks for a key.
+  It ran after the installation.
+- Fix: The check knows a key saved by the web app, and names the `.env` file for a server of your own.
+  It reads the settings before anything is installed, and notes go to stderr.
+- Avoid: When you give advice, follow it in a test, and check that the problem is gone.
+- Locked by: `test_a_key_from_the_web_settings_needs_no_warning`, `test_the_advice_for_a_server_of_ones_own_works`, `test_no_service_is_installed_with_settings_that_stop_it`, `test_a_saved_key_needs_no_warning`, `test_an_address_that_only_the_terminal_has_does_not_matter`, `test_the_shown_service_file_can_be_saved_and_used`.
+
+### BB-550: The warning about a damaged memory file missed damage and came for good files
+
+- Symptom: No warning came for a header with zeros after it, or for a file that was damaged a second time.
+  A file with only comments was called damaged.
+  After a byte order mark, which Notepad can write, the first fact was missing without a word.
+- Root cause: The check for BB-538 only looked for a line that starts with `::`, and it remembered a file for good.
+- Fix: Zeros count as damage, comments alone don't, a repaired file is forgotten, and a byte order mark is skipped.
+- Avoid: Test a warning with files that are fine but unusual, not only with broken ones.
+- Locked by: `tests/unit/core/test_memory_damaged_files.py`.
+
+### BB-551: A window that closed while Hachi was ending cut the end short
+
+- Symptom: After `exit` or Ctrl+D in the simple chat, closing the window during "Shutting down Hachi..." left the conversation open and without a digest.
+  A service lost it too when a process manager passed Ctrl+C on and sent SIGTERM right behind it, and after a double Ctrl+C.
+- Root cause: BB-547 ignored more signals only after a first SIGTERM or SIGHUP, and it never ignored Ctrl+C.
+- Fix: Every command ignores all stop signals, Ctrl+C included, for the first 3 seconds of its end, however that began.
+  After that, one more ends the process at once.
+  Ctrl+C goes through the same handler, so there's no gap before the end begins.
+- Avoid: Protect the shutdown itself, not one of the ways that lead to it.
+- Locked by: `test_a_window_that_closes_after_the_exit_does_not_cut_it_short`, `test_ctrl_c_with_another_stop_does_not_cut_the_end_short`.
+
+### BB-552: A model call that was cut off was never counted
+
+- Symptom: After a Stop or the time limit during an answer, `/spend` and the caps didn't know about that call, although the provider bills it.
+  A sub-agent's call that the Stop ended was missing too, and an answer whose connection broke counted as 0 tokens.
+- Root cause: The provider tells what a call used only at the end of the answer, and the loop recorded nothing without it.
+- Fix: `record_cut_call` and `usage_of` estimate the prompt and the text that had arrived.
+  An unfinished tool call and thinking aren't in it, because the loop doesn't get to see them.
+- Avoid: Each way to leave a paid call must record its cost.
+- Locked by: `test_a_call_that_is_cut_off_is_counted`, `test_a_call_whose_connection_breaks_is_counted`, `test_the_call_of_a_sub_agent_that_a_stop_ends_is_counted`.
+
+### BB-553: The model didn't know the text of an answer that was stopped
+
+- Symptom: After a Stop or a time limit in the middle of an answer, "continue" started the answer again, or the model asked what to continue.
+- Root cause: The loop returned the text to the user and left it out of the history, which held two messages from the user in a row.
+- Fix: `_keep_unfinished` adds the text to the history, with a note that says why it ends there.
+- Avoid: What the user has seen from the model belongs in the history, however the turn ended.
+- Locked by: `test_the_model_knows_the_text_that_was_cut_off`.
+
+### BB-554: A fallback model's cost was counted at the first model's price
+
+- Symptom: When another model answered because the first one failed, `/spend` named the first model and used its price, so a cap could come too late.
+- Root cause: The reply didn't say which model of the chain had answered.
+- Fix: `LLMResponse.model` names the fallback model that answered, and the loop records the cost under it.
+- Avoid: Book a cost under the model that answered, not under the one that was asked.
+- Locked by: `test_the_model_that_answered_is_the_one_that_is_paid`.
+
+### BB-560: Ending Hachi during an answer lost the whole turn
+
+- Symptom: Ctrl+C, SIGTERM, or a closing window in the middle of an answer lost the question, the text on the screen, the digest, and what the call had cost.
+  After a restart, "continue" knew nothing about it.
+  A program that waited for `hachi serve` got a 500 error.
+  Ctrl+Q and Ctrl+C on the keyboard of the full-screen chat weren't affected.
+- Root cause: The signal raised `KeyboardInterrupt` inside the turn, which is saved only at its end.
+  In a service, `AgentSession.shutdown` closed the store before it stopped the turn in the other thread.
+- Fix: A signal during a turn calls `AgentSession.end_turns`, which stops the turn like a Stop does, and Hachi leaves once the turn is saved.
+  `shutdown` does the same and waits up to 12 seconds for the turn before it closes anything.
+  Tools and sub-agents in other threads see that flag too.
+- Avoid: Don't raise an exception into a turn to end it.
+  Stop it, let it save what it has, and then leave.
+  A SIGKILL, a second signal after 3 seconds, or a turn that takes longer than 12 seconds to end still loses it.
+- Locked by: `test_a_single_task_that_is_stopped_keeps_what_it_has`, `test_a_chat_that_is_stopped_during_an_answer_keeps_what_it_has`, `test_a_service_that_is_stopped_during_an_answer_keeps_what_it_has`, `test_a_stop_during_a_command_keeps_the_question_and_what_it_cost`.
+
+### BB-561: A scheduled run on the command line had no orderly end
+
+- Symptom: SIGTERM or a closing window during `hachi schedule run-now` or `run-due` ended the process at once.
+  The run's conversation stayed open and empty, and its cost wasn't counted.
+- Root cause: Only the chat, the single task, the services, and the channels handled these signals.
+- Fix: Both commands stop the turn, record the run as interrupted, end the session, and exit with 130.
+  `run-due` leaves the schedules after it for the next time.
+- Avoid: A new command that runs a turn needs `finish_first` around it.
+- Locked by: `test_a_stop_during_a_scheduled_run_keeps_the_run`.
+
+### BB-562: Another program's Ctrl+C signal didn't stop the full-screen chat
+
+- Symptom: A SIGINT from outside during an answer did nothing until the answer was over, and a second one 1.5 seconds later lost the turn.
+- Root cause: Only SIGTERM closed the app like Ctrl+Q does.
+  Python's own handler for SIGINT cancels the app's main task, which waits for the answer.
+- Fix: SIGINT closes the app the same way as SIGTERM.
+- Avoid: Treat every stop signal the same in every program.
+- Locked by: `test_a_chat_that_is_stopped_during_an_answer_keeps_what_it_has`.
+
+### BB-563: A signal during the start skipped the shutdown
+
+- Symptom: SIGTERM right after `hachi serve` had opened its port ended it with -15, and nothing was closed.
+- Root cause: The handler was installed only once the command waited for Ctrl+C.
+- Fix: `hachi serve`, `hachi gateway`, and the full-screen chat install it before they start the gateway, and finish the start before they stop.
+- Avoid: Install a signal handler before the first thing that needs closing exists.
+- Locked by: `test_a_service_that_is_stopped_while_it_starts_stops`.
+
+### BB-564: The text before a spending limit was lost
+
+- Symptom: When a spending limit ended a turn between two steps, the text that the model had written disappeared from the chat, and the model didn't know it afterward.
+- Root cause: The reply held only the reason, and the last step wasn't in the history.
+- Fix: The reply carries the text after the reason, as at the time limit, and `read_ending` separates the two.
+- Avoid: Every ending of a turn goes through `_keep_unfinished`.
+- Locked by: `test_the_text_before_a_spending_limit_is_kept`.
+
+### BB-565: Stopping an answer before its first word left two questions in a row
+
+- Symptom: After a Stop or a limit before the first word, the next request held two messages from the user in a row.
+  The chat templates of some local models refuse that.
+  With a long history, the note about the Stop also made the model write a summary that nobody waited for.
+- Root cause: BB-553 added its note only behind a text, and with `add_message`, which can shorten the history.
+- Fix: The note is always added, and the history is shortened at the start of the next turn.
+  A note without a text doesn't count as a step of a sub-agent.
+- Avoid: What runs after a Stop or a limit must not call the model.
+- Locked by: `test_a_stop_before_any_text_leaves_no_two_questions_in_a_row`, `test_a_stop_does_not_pay_for_a_summary_of_a_long_history`.
+### BB-558: The model that was just set wasn't used when the list already named it
+
+- Symptom: With `reasoning = ["gpt-4o", "gpt-4.1", "gpt-4o-mini"]`, `hachi config-set provider.model gpt-4o-mini` reported success, and chats went to `gpt-4.1`.
+  The model settings in the web UI and the terminal UI did the same.
+- Root cause: The command put the new name in the place of the old one, so the list named it twice, and the router used the last place of a name.
+- Fix: A change of the model and the web settings save each name once, and `RoutingPolicy.candidates` keeps the first place of a name in lists that are already saved.
+- Avoid: When you replace an entry in a list, check whether the new one is already there.
+- Locked by: `test_a_new_model_that_the_list_already_names_is_used`, `test_the_web_settings_save_no_model_twice`, `test_the_first_name_in_a_saved_list_is_used`, `test_a_list_names_each_model_once`.
+
+### BB-559: Hachi named another model than the one that chats use
+
+- Symptom: An empty name in a list of models made chats and background calls ask for a model that nobody had named, such as `gpt-6-luna` on a server of your own, and `chat_model` returned an empty name.
+  With a Claude model in `[routing]` and no key for it, `hachi config-set provider.model` said that this model goes before the new one, and chats used the new one.
+- Root cause: The router took an empty name for a model of the first provider, and the client replaced it with the default of that provider's kind.
+  `chat_model` repeated the rules of the router and left out that a client can't be built without a key.
+- Fix: `RoutingPolicy.candidates` leaves out empty names, also for background calls, and `chat_model` asks a real `ModelRouter`.
+- Avoid: Ask the code that decides instead of writing its rules down a second time.
+- Locked by: `test_the_first_name_in_a_saved_list_is_used`, `test_an_empty_name_for_background_calls_is_ignored`, `test_an_empty_name_before_the_pricier_model_does_not_hide_it`, `test_a_model_without_a_key_is_not_named_as_the_one_in_use`, `test_a_model_can_be_set_when_the_address_of_another_provider_is_broken`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

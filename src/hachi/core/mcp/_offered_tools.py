@@ -51,6 +51,8 @@ class OfferedTools:
         """Keep the tools of *servers*, which may gain and lose servers later."""
         self._servers = servers
         self._offered: dict[str, Definitions] = {}
+        # What was registered under each name. Hachi can register a tool of its own after it.
+        self._schemas: dict[str, dict[str, Any]] = {}
         self._approvers: dict[str, ActionApprover | None] = {}
         self._lock = threading.Lock()
 
@@ -62,18 +64,19 @@ class OfferedTools:
         *,
         approver: ActionApprover | None = None,
     ) -> None:
-        """Register every tool of *server* as ``{server_name}_{tool}``."""
+        """Register the tools of *server* as ``{server_name}_{tool}``.
+
+        A tool with the name of one that is there already is left out (BB-534).
+        """
         with self._lock:
-            stale = self._offered.pop(server_name, None)
-            if stale:
-                registry.unregister(stale)
+            registry.unregister(self._registered(server_name, registry))
             self._approvers[server_name] = approver
             listed = _definitions(server_name, server)
             tools = _without_taken(listed, registry)
             self._offered[server_name] = tools
+            _note_left_out(server_name, listed, tools)
             for name, tool in tools.items():
                 self._register(server_name, name, tool, server, registry)
-            _note_left_out(server_name, listed, tools)
 
     def tool_names(self, server_name: str) -> list[str]:
         """Return the names that are registered for *server_name*."""
@@ -83,8 +86,10 @@ class OfferedTools:
     def withdraw(self, server_name: str, registry: ToolRegistry) -> int:
         """Remove the server's tools from *registry*, and return how many there were."""
         with self._lock:
+            tools = self._registered(server_name, registry)
             self._approvers.pop(server_name, None)
-            return registry.unregister(self._offered.pop(server_name, {}))
+            self._offered.pop(server_name, None)
+            return registry.unregister(tools)
 
     def follow(self, registry: ToolRegistry) -> None:
         """Bring *registry* up to date with the servers whose tools changed.
@@ -105,13 +110,22 @@ class OfferedTools:
                     if server_name in self._offered:
                         self._replace(server_name, server, registry)
 
+    def _registered(self, server_name: str, registry: ToolRegistry) -> Definitions:
+        """Return the server's tools that are still in *registry*."""
+        schemas = {schema["name"]: schema for schema in registry.get_schemas()}
+        return {
+            name: tool
+            for name, tool in self._offered.get(server_name, {}).items()
+            if name in schemas and schemas[name] is self._schemas.get(name)
+        }
+
     def _replace(
         self, server_name: str, server: MCPServerConnection, registry: ToolRegistry
     ) -> None:
         """Register what is new or different, and remove what is gone or different."""
-        before = self._offered[server_name]
+        before = self._registered(server_name, registry)
         listed = _definitions(server_name, server)
-        now = _without_taken(listed, registry, own=before.keys())
+        now = _without_taken(listed, registry, own=before)
         if now == before:
             return
         registry.unregister([name for name in before if now.get(name) != before[name]])
@@ -136,7 +150,9 @@ class OfferedTools:
         sends = not (isinstance(hints, dict) and hints.get("readOnlyHint") is True)
         run_tool = self._handler(server_name, name, tool, server, registry)
         registry.access.declare(run_tool, reads_only=False, sends=lambda _input: sends)
-        if not registry.register(schema, run_tool, group):
+        if registry.register(schema, run_tool, group, is_replaceable=True):
+            self._schemas[name] = schema
+        else:
             logger.warning(
                 "[mcp] skipping tool '%s' from server '%s': name collides with an existing tool",
                 name,
@@ -172,6 +188,12 @@ class OfferedTools:
             except ToolFailedError as failure:
                 text, _flagged = guard_untrusted(failure.detail, source=source)
                 raise ToolFailedError(f"{source} reported a failure:\n{text}") from failure
+            except MCPError as error:
+                if "rpc_error" not in error.context:  # Hachi's own words
+                    raise
+                text, _flagged = guard_untrusted(error.detail, source=source)
+                refusal = f"{source} refused the call:\n{text}"
+                raise MCPError(refusal, context=error.context) from error
             finally:
                 self.follow(registry)
             text, _flagged = guard_untrusted(answer, source=source)

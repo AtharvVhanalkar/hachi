@@ -307,12 +307,15 @@ def set_routing(default_model: str, capabilities: dict[str, list[str]]) -> dict[
             if cap_name not in valid_cap_names:
                 logger.warning("set_routing: unknown capability %r, skipped", cap_name)
                 continue
-            filtered[cap_name] = [str(m).strip() for m in models if str(m).strip()]
+            names = dict.fromkeys(str(m).strip() for m in models)
+            filtered[cap_name] = [name for name in names if name]
 
         if config.routing is None:
             config.routing = RoutingSettings()
 
-        config.routing.default_model = str(default_model).strip() or config.routing.default_model
+        # The form shows the provider's model when the settings name no default (BB-548).
+        default = default_model.strip() or config.routing.default_model
+        config.routing.default_model = None if default == config.provider.model else default
         config.routing.capabilities = filtered
 
         write_global_config(config)

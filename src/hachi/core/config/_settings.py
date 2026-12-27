@@ -352,7 +352,8 @@ class RoutingSettings(BaseModel):
     synthesizes back-compat behavior (single model for every capability).
 
     Attributes:
-        default_model: The fallback / session model id.
+        default_model: The fallback / session model id. None follows the provider's model, also
+            after that changes.
         auto: When ``True``, derive smart-default policy from the registry (A1).
         capabilities: Explicit ordered candidate list per capability name.
         model_overrides: Extra :class:`~hachi.core.llm.ModelDescriptor`
@@ -362,7 +363,7 @@ class RoutingSettings(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    default_model: str = DEFAULT_MODEL
+    default_model: str | None = None
     auto: bool = False
     capabilities: dict[str, list[str]] = Field(default_factory=dict)
     model_overrides: list[Any] = Field(default_factory=list)

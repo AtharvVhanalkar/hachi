@@ -60,6 +60,7 @@ The loop implements the ReAct (reason + act) pattern:
 1. Build a `TurnContext`, a frozen snapshot of the current turn state.
 2. Call the LLM with the full message history + tool specs.
 3. For each tool call in the response: validate via `PermissionGate`, dispatch to the matching `ToolSpec`, and append the result.
+   Calls of one response run at the same time, except those that use the files, which run in their order (`_safety_guards.py`).
 4. If the response is a final text message, emit `session.chat.completed` and return.
 5. If the iteration limit is reached, return a partial summary with `status=incomplete`.
 
@@ -123,6 +124,8 @@ Two more checks apply to commands on the allowlist:
 - `src/hachi/core/security/_command_policy.py` lists the sub-commands and options that are safe, and refuses the rest.
   To allow a new form, add it there, not to `device-permissions.og`.
 - `src/hachi/tools/_terminal_workspace_guard.py` reads the repository's Git config and the project's `.npmrc` before the command runs, refuses settings that aren't known to be safe, and turns off Git hooks for the command.
+  It also asks Git which folders the repository has, and next to a blocked folder it lets only the forms in `_repository_exposure.py` run.
+  That is a best effort (BB-528), because Git doesn't report every working folder, and a copy of a repository can be anywhere.
 
 The gate also refuses to write inside a `.git` folder, because hooks and settings there run the next time Git does.
 

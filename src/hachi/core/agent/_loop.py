@@ -30,7 +30,8 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from hachi.core.agent import _safety_guards, _schema_validation, _spend_guard
+from hachi.core.agent import _safety_guards, _schema_validation, _spend_guard, _turn_outcome
+from hachi.core.agent._tool_arguments import without_nulls
 from hachi.core.agent._tool_results import TOOL_RESULT_CHARS, TOOL_THREAD_PREFIX, ToolResultBlocks
 from hachi.core.agent._turn_context import TurnContext
 from hachi.core.agent._turn_outcome import INCOMPLETE_RESULT_PREFIX, unfinished_note
@@ -46,11 +47,13 @@ from hachi.core.llm import (
     BaseLLMClient,
     LLMResponse,
     Message,
+    ModelCallStoppedError,
     ToolCall,
     keep_what_arrived,
     pause,
     repair_json,
     repair_text,
+    stop_requested,
     stoppable_by,
     stream_well_formed,
     tool_use_history_block,
@@ -172,9 +175,15 @@ class ToolRegistry:
         # sent unless the orchestrator explicitly reclassifies it, so a forgotten
         # tool fails safe (visible/callable) rather than silently hidden.
         self._groups: dict[str, str] = {}
+        self._replaceable: dict[str, bool] = {}
 
     def register(
-        self, schema: dict[str, Any], func: Callable[..., Any], group: str = "core"
+        self,
+        schema: dict[str, Any],
+        func: Callable[..., Any],
+        group: str = "core",
+        *,
+        is_replaceable: bool = False,
     ) -> bool:
         """Register a new tool; refuses to overwrite an existing tool name (BB-366).
 
@@ -183,6 +192,7 @@ class ToolRegistry:
             func: The actual Python callable that executes the tool.
             group: Lazy-loading group; "core" tools are always sent to the model,
                    others are sent only when their group is active for the turn.
+            is_replaceable: Whether a tool of Hachi that comes later gets the name (BB-534).
 
         Returns:
             ``True`` if the tool was registered, ``False`` if *tool_name* already exists.
@@ -190,10 +200,12 @@ class ToolRegistry:
         tool_name = schema.get("name")
         if not tool_name:
             raise ValueError("Tool schema must contain a 'name' field.")
-        if tool_name in self._tools:
+        if tool_name in self._tools and (is_replaceable or not self._replaceable[tool_name]):
             logger.warning("ToolRegistry: refusing to overwrite existing tool %r", tool_name)
             return False
 
+        self.unregister([tool_name])  # The model must not see the description of another tool.
+        self._replaceable[tool_name] = is_replaceable
         self._tools[tool_name] = func
         self._schemas.append(schema)
         self._groups[tool_name] = group
@@ -243,6 +255,7 @@ class ToolRegistry:
             if self._tools.pop(name, None) is not None:
                 removed += 1
             self._groups.pop(name, None)
+            self._replaceable.pop(name, None)
         if removed:
             self._schemas = [s for s in self._schemas if s.get("name") not in targets]
         return removed
@@ -371,16 +384,12 @@ class ToolRegistry:
             return f"Error: Tool '{tool_call.name}' is not registered."
 
         func = self._tools[tool_call.name]
-        if (refusal := self.access.refusal(tool_call.name, func, tool_call.input)) is not None:
+        schema = next((item for item in self._schemas if item["name"] == tool_call.name), {})
+        arguments = without_nulls(tool_call.input, schema)
+        if (refusal := self.access.refusal(tool_call.name, func, arguments)) is not None:
             return refusal
         _schema_validation.validate_registered_call(self._schemas, tool_call)
-        try:
-            result = func(**tool_call.input)
-            return result
-        except SuspendWorkflow as e:
-            raise e  # Let the execution loop handle suspension
-        except Exception:
-            raise  # Re-raise so run() can set is_error on the tool_result block
+        return func(**arguments)  # The loop handles a suspension, and tells the model of an error.
 
 
 class ExecutionLoop:
@@ -703,8 +712,10 @@ class ExecutionLoop:
         for attempt in range(1, _MAX_LLM_RETRIES + 1):
             chunks_yielded = 0
             streamed_parts: list[str] = []
+            sent: dict[str, Any] = {}
             try:
                 pause(delay)
+                sent = kwargs
                 gen = stream_well_formed(self._turn_client, **kwargs)
                 while True:
                     try:
@@ -716,16 +727,11 @@ class ExecutionLoop:
                     on_delta(chunk)
                     # Cooperative mid-stream cancel: check after each chunk so an
                     # in-flight generation stops as soon as the next chunk arrives.
-                    if self._cancel_event.is_set():
-                        raise _StreamCancelled("".join(streamed_parts))
-                    # Wall-clock deadline check inside the stream loop.
-                    if self._wall_deadline is not None and time.monotonic() >= self._wall_deadline:
-                        raise _StreamTimedOut("".join(streamed_parts))
+                    self._raise_if_over(streamed_parts, sent)
             except (_StreamCancelled, _StreamTimedOut):
                 raise  # propagate to run() without retry
             except Exception as exc:
-                if self._cancel_event.is_set():
-                    raise _StreamCancelled("".join(streamed_parts)) from exc
+                self._raise_if_over(streamed_parts, sent, exc)
                 if (
                     chunks_yielded > 0
                     or attempt >= _MAX_LLM_RETRIES
@@ -742,6 +748,74 @@ class ExecutionLoop:
                 )
                 self.on_event(LLM_RETRY, {"attempt": attempt, "error": str(exc)})
         return LLMResponse()  # unreachable; satisfies type checker
+
+    def _raise_if_over(
+        self, arrived: list[str], sent: dict[str, Any], cause: Exception | None = None
+    ) -> None:
+        """End a model call with the text that has *arrived* after a Stop or the time limit.
+
+        A sub-agent's call also ends with the turn of the agent that started it. What the call
+        used is estimated from the request that was *sent*, if any.
+        """
+        is_stopped = self._cancel_event.is_set() or stop_requested()
+        is_cut = is_stopped or self._time_is_up() or isinstance(cause, ModelCallStoppedError)
+        if not is_cut:
+            return
+        text = "".join(arrived)
+        _spend_guard.record_cut_call(self.cost_tracker, self._turn_client, sent, text)
+        raise (_StreamCancelled(text) if is_stopped else _StreamTimedOut(text)) from cause
+
+    def _time_is_up(self) -> bool:
+        return self._wall_deadline is not None and time.monotonic() >= self._wall_deadline
+
+    def _keep_unfinished(self, unfinished: str, note: str) -> str:
+        """Add the text of an *unfinished* step to the history, and return the whole turn's text.
+
+        Without it, the model doesn't know what a later "continue" means (BB-553). The *note*
+        is added in any case, because a user's message can't follow another one (BB-565).
+        """
+        block = {"type": "text", "text": f"{unfinished}\n\n{note}".lstrip()}
+        # The turn is over, so it must not call the model to shorten its history.
+        self.memory.add_message(Message(role="assistant", content=[block]), may_shorten=False)
+        return "".join(self._partial_text) + unfinished
+
+    def _stop_at_cancel(self, task: str, unfinished: str = "") -> str:
+        """End the turn that a person stopped, and return what it has."""
+        partial = self._keep_unfinished(unfinished, _turn_outcome.STOPPED_HERE)
+        self.on_event("session_cancelled", {"partial_text": partial, "status": "user_cancel"})
+        self.memory.complete_task(task, f"Cancelled: {partial[:80]}")
+        return f"[CANCELLED] {partial}" if partial else "[CANCELLED]"
+
+    def _stop_at_time_limit(self, task: str, unfinished: str = "") -> str:
+        """End the turn, and return what it has, with the text of an *unfinished* step."""
+        partial = self._keep_unfinished(unfinished, _turn_outcome.OUT_OF_TIME_HERE)
+        self.on_event(
+            SESSION_TIME_LIMIT,
+            {
+                "elapsed_s": self.max_wall_seconds,
+                "partial_text": partial,
+                "status": "time_limit",
+            },
+        )
+        self.memory.complete_task(task, f"Partial (time limit): {partial[:80]}")
+        return (
+            f"[TIME LIMIT REACHED] Turn exceeded {self.max_wall_seconds:.0f}s "
+            f"wall-clock limit.{' Partial: ' + partial if partial else ''}"
+        )
+
+    def _stop_before_tools(self, response: LLMResponse, task: str) -> str | None:
+        """End the turn if its budget or its time doesn't allow the tools that *response* asks for.
+
+        A finished answer is already paid for, so it is never held back (BB-348).
+        """
+        if not response.tool_calls:
+            return None
+        reason = self._turn_budget_exceeded()
+        if reason:
+            return self._stop_at_cap(_spend_guard.Refusal(reason), task, response.content or "")
+        if self._time_is_up():
+            return self._stop_at_time_limit(task, response.content or "")
+        return None
 
     def _budget_exceeded(self) -> str | None:
         """Return a reason string if a per-session budget cap is hit, else None."""
@@ -786,11 +860,14 @@ class ExecutionLoop:
             return None
         return review.refusal
 
-    def _stop_at_cap(self, refusal: _spend_guard.Refusal, user_input: str) -> str:
-        """Report a refused call, close the task, and return the turn's reply."""
+    def _stop_at_cap(
+        self, refusal: _spend_guard.Refusal, user_input: str, unfinished: str = ""
+    ) -> str:
+        """End the turn at a spending limit, and return what it has, with an *unfinished* step."""
+        partial = self._keep_unfinished(unfinished, _turn_outcome.SPENDING_LIMIT_HERE)
         self.on_event(BUDGET_EXCEEDED, {"reason": refusal.reason, "status": refusal.status})
         self.memory.complete_task(user_input, f"Stopped: {refusal.reason}")
-        return f"[BUDGET LIMIT REACHED] {refusal.reason}"
+        return f"[BUDGET LIMIT REACHED] {refusal.reason}{' Partial: ' + partial if partial else ''}"
 
     def _safety_ceiling_exceeded(self) -> str | None:
         """Return a reason string if the hard token safety ceiling is hit, else None.
@@ -975,36 +1052,13 @@ class ExecutionLoop:
                 # call from another thread stops the loop at the iteration boundary
                 # without leaving orphaned tool_use blocks in history.
                 # A cancel() during the call ends it in _stream_generate.
-                if self._cancel_event.is_set():
-                    partial = "".join(self._partial_text)
-                    self.on_event(
-                        "session_cancelled",
-                        {"partial_text": partial, "status": "user_cancel"},
-                    )
-                    self.memory.complete_task(user_input_for_turn, f"Cancelled: {partial[:80]}")
-                    return f"[CANCELLED] {partial}" if partial else "[CANCELLED]"
+                if self._cancel_event.is_set() or stop_requested():
+                    return self._stop_at_cancel(user_input_for_turn)
 
                 # Wall-clock deadline check at iteration boundary (belt-and-suspenders;
                 # also checked inside the stream loop for faster response).
-                if self._wall_deadline is not None and time.monotonic() >= self._wall_deadline:
-                    partial = "".join(self._partial_text)
-                    self.on_event(
-                        SESSION_TIME_LIMIT,
-                        {
-                            "elapsed_s": self.max_wall_seconds,
-                            "partial_text": partial,
-                            "status": "time_limit",
-                        },
-                    )
-                    self.memory.complete_task(
-                        user_input_for_turn,
-                        f"Partial (time limit): {partial[:80]}",
-                    )
-                    partial_suffix = f" Partial: {partial}" if partial else ""
-                    return (
-                        f"[TIME LIMIT REACHED] Turn exceeded "
-                        f"{self.max_wall_seconds:.0f}s wall-clock limit.{partial_suffix}"
-                    )
+                if self._time_is_up():
+                    return self._stop_at_time_limit(user_input_for_turn)
 
                 # Stop before spending more if a per-session budget cap or the always-on
                 # token safety ceiling was hit. This comes before compaction, which can
@@ -1087,7 +1141,10 @@ class ExecutionLoop:
 
                 try:
                     _llm_model = getattr(self._turn_client, "model", "unknown")
-                    with span("llm.generate", model=_llm_model), stoppable_by(self._cancel_event):
+                    with (
+                        span("llm.generate", model=_llm_model),
+                        stoppable_by(self._cancel_event, ends_at=self._wall_deadline),
+                    ):
                         response = keep_what_arrived(self._stream_generate, _on_delta, **gen_kwargs)
                         if response is None:
                             # Defense in depth: a resilient/streaming provider path can
@@ -1116,41 +1173,15 @@ class ExecutionLoop:
                                 llm_model=_llm_model,
                             )
                 except _StreamCancelled as exc:
-                    # Mid-stream cancel: partial text is in exc.partial_text plus whatever
-                    # was already flushed into _partial_text from prior iterations.
-                    partial = "".join(self._partial_text) + exc.partial_text
-                    self.on_event(
-                        "session_cancelled",
-                        {"partial_text": partial, "status": "user_cancel"},
-                    )
-                    self.memory.complete_task(
-                        user_input_for_turn, f"Cancelled (mid-stream): {partial[:80]}"
-                    )
-                    return f"[CANCELLED] {partial}" if partial else "[CANCELLED]"
+                    return self._stop_at_cancel(user_input_for_turn, exc.partial_text)
                 except _StreamTimedOut as exc:
-                    partial = "".join(self._partial_text) + exc.partial_text
-                    self.on_event(
-                        SESSION_TIME_LIMIT,
-                        {
-                            "elapsed_s": self.max_wall_seconds,
-                            "partial_text": partial,
-                            "status": "time_limit",
-                        },
-                    )
-                    self.memory.complete_task(
-                        user_input_for_turn,
-                        f"Partial (time limit, mid-stream): {partial[:80]}",
-                    )
-                    return (
-                        f"[TIME LIMIT REACHED] Turn exceeded {self.max_wall_seconds:.0f}s "
-                        f"wall-clock limit."
-                        f"{(' Partial: ' + partial) if partial else ''}"
-                    )
+                    return self._stop_at_time_limit(user_input_for_turn, exc.partial_text)
 
                 # Account for token usage / estimated cost and surface it live.
                 if self.cost_tracker is not None:
-                    model_name = getattr(self._turn_client, "model", "unknown")
-                    self.cost_tracker.record(model_name, response.usage, feature="chat")
+                    model_name = response.model or getattr(self._turn_client, "model", "unknown")
+                    usage = _spend_guard.usage_of(response, gen_kwargs)
+                    self.cost_tracker.record(model_name, usage, feature="chat")
                     self.on_event("usage", self.cost_tracker.snapshot().to_dict())
                     # Per-call cache/cost breakdown (hit-rate + fresh/cached/no-cache
                     # spread) so cache effectiveness is observable per request as well
@@ -1158,18 +1189,14 @@ class ExecutionLoop:
                     try:
                         self.on_event(
                             "cache_metrics",
-                            self.cost_tracker.cache_metrics(model_name, response.usage),
+                            self.cost_tracker.cache_metrics(model_name, usage),
                         )
                     except Exception:
                         pass
 
-                # Stop before running tools if a per-turn budget cap is now exceeded. A
-                # finished answer is already paid for, so return it (BB-1402).
-                turn_budget_reason = self._turn_budget_exceeded()
-                if response.tool_calls and turn_budget_reason:
-                    self.on_event(BUDGET_EXCEEDED, {"reason": turn_budget_reason})
-                    self.memory.complete_task(user_input_for_turn, f"Stopped: {turn_budget_reason}")
-                    return f"[BUDGET LIMIT REACHED] {turn_budget_reason}"
+                stopped = self._stop_before_tools(response, user_input_for_turn)
+                if stopped is not None:
+                    return stopped
 
                 # Record the assistant's generation in history
                 assistant_content: list[dict[str, Any]] = []
@@ -1250,7 +1277,7 @@ class ExecutionLoop:
                             if new_skill != self.memory.active_skill:
                                 self.memory.signal_skill_switch(new_skill)
 
-                # Submit all tool calls to the thread pool concurrently.
+                # Submit the tool calls to the thread pool (see submit_batch).
                 # Results are collected in original order so the API receives a
                 # well-ordered tool_result block list (Anthropic requires it).
                 #
@@ -1272,7 +1299,7 @@ class ExecutionLoop:
                     _trace_ctx,
                 )
 
-                # BB-115: all calls are already submitted, so a suspend must not
+                # BB-115: most calls are already running, so a suspend must not
                 # relabel calls that really ran as "[not executed]" (the model would
                 # redo side effects on resume). On the first suspend, cancel() every
                 # later call: True means it never started; anything else ran (or is
