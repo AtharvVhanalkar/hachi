@@ -30,7 +30,11 @@ if TYPE_CHECKING:
         reached_token_limit,
         was_declined,
     )
-    from hachi.core.llm._answer_wait import leave_waits_to_caller, limit_first_answer
+    from hachi.core.llm._answer_wait import (
+        leave_waits_to_caller,
+        limit_first_answer,
+        waits_belong_to_caller,
+    )
     from hachi.core.llm._background import (
         BackgroundModelError,
         ProviderAccess,
@@ -128,6 +132,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "limit_first_answer": "_answer_wait",
     "leave_waits_to_caller": "_answer_wait",
+    "waits_belong_to_caller": "_answer_wait",
     "ModelRequest": "_model_request",
     "PictureRefusedError": "_pictures",
     "pictures_are_required": "_pictures",
@@ -307,6 +312,7 @@ __all__ = [
     "tool_use_history_block",
     "unfinished_calls",
     "validate_routing",
+    "waits_belong_to_caller",
     "was_declined",
     "was_given_up",
     "were_tries_left",

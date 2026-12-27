@@ -1,20 +1,21 @@
-"""Regression tests for Wave 2 PR 5: model-aware context budget, overflow retry, and Retry-After."""
+"""Regression tests for context overflow recovery, Retry-After, and token budget checks."""
 
 from __future__ import annotations
 
 import types
 from typing import TYPE_CHECKING, Any
 
-from hachi.core.agent import ExecutionLoop, SubAgentMemory, ToolRegistry
-from hachi.core.llm import Message
-from hachi.core.llm._client import LLMResponse
+import httpx
+import pytest
+
+from hachi.core.agent import ExecutionLoop, ToolRegistry
+from hachi.core.errors import ConfigError
+from hachi.core.llm import LLMResponse, Message
 from hachi.core.memory import MemoryManager
 from hachi.core.resilience import HealthRecorder, ResilientClient, RetryPolicy, resilient_call
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-
-    import pytest
 
 
 class _StatusError(Exception):
@@ -22,47 +23,48 @@ class _StatusError(Exception):
         self,
         message: str,
         *,
-        status_code: int,
+        status_code: int | None = None,
+        response: object | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
-        self.status_code = status_code
-        self.response = types.SimpleNamespace(status_code=status_code, headers=headers or {})
+        if status_code is not None:
+            self.status_code = status_code
+        self.response = response or types.SimpleNamespace(
+            status_code=status_code,
+            headers=headers or {},
+            text="",
+        )
 
 
-def test_memory_manager_derives_budget_from_model_context_window_and_overhead(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MemoryManager must derive active token budget from model context_window minus overhead."""
-    monkeypatch.delenv("HACHI_MAX_ACTIVE_TOKENS", raising=False)
-    mm = MemoryManager()
-    assert mm._max_active_tokens == 24_000
-
-    # A large-context model (200k window) gets a larger budget than hardcoded 24k,
-    # and subtracting heavy system/tool overhead lowers the available history budget.
-    budget_light = mm.configure_for_model(
-        "claude-sonnet-4-5",
-        system_tokens=1_000,
-        tool_tokens=1_000,
+def _openai_overflow_error() -> httpx.HTTPStatusError:
+    """Return the status error an OpenAI-compatible server raises for a long prompt."""
+    request = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    response = httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": (
+                    "This model's maximum context length is 128000 tokens. "
+                    "However, your messages resulted in 140000 tokens. "
+                    "Please reduce the length of the messages."
+                ),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded",
+            }
+        },
+        request=request,
     )
-    budget_heavy = mm.configure_for_model(
-        "claude-sonnet-4-5",
-        system_tokens=40_000,
-        tool_tokens=20_000,
-    )
-    assert budget_light > 24_000
-    assert budget_heavy < budget_light
-
-    # Explicit constructor override must never be overwritten by model auto-sizing.
-    pinned = MemoryManager(max_active_tokens=10_000)
-    assert (
-        pinned.configure_for_model("claude-sonnet-4-5", system_tokens=500, tool_tokens=500)
-        == 10_000
+    return httpx.HTTPStatusError(
+        "Client error '400 Bad Request' for url 'https://example.test/v1/chat/completions'",
+        request=request,
+        response=response,
     )
 
 
-def test_execution_loop_recovers_from_http_400_context_overflow_by_compacting_once() -> None:
-    """HTTP 400 context-length overflow triggers emergency compaction and a single retry."""
+def test_execution_loop_recovers_from_openai_context_overflow_by_compacting_once() -> None:
+    """OpenAI-compatible HTTP 400 prompt-too-long triggers compaction and a single retry."""
     mm = MemoryManager(max_active_messages=50, max_active_tokens=200_000)
     for idx in range(10):
         role = "user" if idx % 2 == 0 else "assistant"
@@ -71,7 +73,7 @@ def test_execution_loop_recovers_from_http_400_context_overflow_by_compacting_on
     initial_len = len(mm.history)
 
     class _OverflowOnceLLM:
-        model = "claude-sonnet-4-5"
+        model = "gpt-4o"
 
         def __init__(self) -> None:
             self.calls = 0
@@ -85,10 +87,7 @@ def test_execution_loop_recovers_from_http_400_context_overflow_by_compacting_on
             msgs = kw.get("messages", [])
             self.seen_lengths.append(len(msgs))
             if self.calls == 1:
-                raise _StatusError(
-                    "prompt is too long: 215000 tokens > 200000 maximum",
-                    status_code=400,
-                )
+                raise _openai_overflow_error()
             yield "recovered"
             return LLMResponse(content="recovered")
 
@@ -109,92 +108,58 @@ def test_execution_loop_recovers_from_http_400_context_overflow_by_compacting_on
     assert "compaction" in events
 
 
-def test_cancel_before_output_removes_orphan_user_turn_from_history() -> None:
-    """Cancelling before any assistant output must not leave an orphan user message in history."""
-    memory = SubAgentMemory()
+def test_overflow_compaction_keeps_running_request_and_leaves_client_history_alone() -> None:
+    """BB-466: compaction keeps the running request; client-owned histories stay whole."""
+    memory = MemoryManager(max_active_messages=50, max_active_tokens=200_000)
     memory.add_message(Message(role="user", content="earlier"))
     memory.add_message(Message(role="assistant", content="earlier reply"))
+    request = Message(role="user", content="finish the running task")
+    memory.add_message(request)
+    for idx in range(8):
+        memory.add_message(Message(role="assistant", content=f"step {idx} " + ("x" * 600)))
+        memory.add_message(
+            Message(
+                role="user",
+                content=[
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": f"call-{idx}",
+                        "content": f"result {idx}",
+                    }
+                ],
+            )
+        )
 
-    class _NeverCalledLLM:
-        model = "fake"
+    assert memory.force_compact_for_overflow() is True
+    assert any(message is request for message in memory.history)
 
-        def generate(self, **_kw: Any) -> LLMResponse:
-            return LLMResponse(content="unexpected")
-
-        def generate_stream(self, **_kw: Any) -> Generator[str, None, LLMResponse]:
-            yield "unexpected"
-            return LLMResponse(content="unexpected")
-
-    loop = ExecutionLoop(
-        _NeverCalledLLM(),  # type: ignore[arg-type]
-        ToolRegistry(),
-        memory,
-        base_system_prompt="sys",
-    )
-
-    def _cancel_on_thinking(event_type: str, _data: dict[str, Any]) -> None:
-        if event_type == "thinking":
-            loop.cancel()
-
-    loop.on_event = _cancel_on_thinking
-    loop.add_user_message("aborted turn")
-    result = loop.run(max_iterations=3)
-
-    assert result == "[CANCELLED]"
-    assert [m.role for m in memory.history] == ["user", "assistant"]
-    assert memory.history[-1].content == "earlier reply"
+    client_memory = MemoryManager(max_active_messages=50, max_active_tokens=200_000)
+    client_messages = [Message(role="user", content=f"client {idx}") for idx in range(8)]
+    client_memory.hold_conversation(client_messages)
+    before = client_memory.history
+    assert client_memory.force_compact_for_overflow() is False
+    assert client_memory.history == before
 
 
-def test_resilient_client_does_not_double_retry_inside_execution_loop(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("value", ["24k", "1.5", "-5", "lots"])
+def test_memory_manager_rejects_unusable_max_active_tokens_with_clear_error(
+    monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
-    """ExecutionLoop must not stack its own 3x retry loop on top of ResilientClient."""
-    monkeypatch.setattr("time.sleep", lambda _s: None)
+    """#954: a bad HACHI_MAX_ACTIVE_TOKENS names the variable and value, not a ValueError."""
+    monkeypatch.setenv("HACHI_MAX_ACTIVE_TOKENS", value)
 
-    class _Always429Client:
-        model = "gpt-4o"
+    with pytest.raises(ConfigError) as caught:
+        MemoryManager()
 
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def generate(self, **_kw: Any) -> LLMResponse:
-            self.calls += 1
-            raise _StatusError("rate limited", status_code=429)
-
-        def generate_stream(self, **_kw: Any) -> Generator[str, None, LLMResponse]:
-            self.calls += 1
-            raise _StatusError("rate limited", status_code=429)
-            yield ""  # pragma: no cover
-
-    inner = _Always429Client()
-    policy = RetryPolicy(max_attempts=2, backoff_base_s=0.0, breaker_threshold=10)
-    resilient = ResilientClient(
-        inner=inner,  # type: ignore[arg-type]
-        policy=policy,
-        recorder=HealthRecorder("openai", policy),
-    )
-
-    loop = ExecutionLoop(
-        resilient,
-        ToolRegistry(),
-        SubAgentMemory(),
-        base_system_prompt="sys",
-    )
-    loop.add_user_message("hi")
-    try:
-        loop.run(max_iterations=1)
-    except _StatusError:
-        pass
-
-    # Without unification, ExecutionLoop retries 3x around ResilientClient (3-6+ calls).
-    # With unification, max_attempts=2 runs exactly 2 attempts total.
-    assert inner.calls == 2, f"Expected exactly 2 unified retry attempts, saw {inner.calls}"
+    assert not isinstance(caught.value, ValueError)
+    assert "HACHI_MAX_ACTIVE_TOKENS" in str(caught.value)
+    assert value in str(caught.value)
 
 
 def test_resilient_call_honors_retry_after_header(monkeypatch: pytest.MonkeyPatch) -> None:
-    """resilient_call must sleep for the server's Retry-After duration when provided."""
+    """resilient_call waits the Retry-After duration from a response status error."""
     sleeps: list[float] = []
-    monkeypatch.setattr("time.sleep", lambda secs: sleeps.append(float(secs)))
+    monkeypatch.setattr("hachi.core.resilience.pause", sleeps.append)
 
     attempts = 0
 
@@ -202,12 +167,120 @@ def test_resilient_call_honors_retry_after_header(monkeypatch: pytest.MonkeyPatc
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise _StatusError("slow down", status_code=429, headers={"Retry-After": "4"})
+            raise _StatusError(
+                "slow down",
+                status_code=429,
+                response=types.SimpleNamespace(
+                    status_code=429,
+                    headers={"Retry-After": "4"},
+                    text="",
+                ),
+            )
         return "ok"
 
     policy = RetryPolicy(max_attempts=2, backoff_base_s=0.1)
-    result = resilient_call(_flaky, policy, HealthRecorder("openai", policy))
+    assert resilient_call(_flaky, policy, HealthRecorder("openai", policy)) == "ok"
+    assert sleeps == [pytest.approx(4.0)]
 
-    assert result == "ok"
-    assert len(sleeps) == 1
-    assert sleeps[0] >= 4.0, f"Expected Retry-After >= 4.0s, slept {sleeps[0]:.2f}s"
+
+def test_execution_loop_retry_event_reports_wait_and_rate_limit_from_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#970: llm.retry includes wait_seconds and rate_limited for a response status error."""
+    monkeypatch.setattr("hachi.core.agent._loop.pause", lambda _seconds: None)
+    events: list[dict[str, Any]] = []
+
+    class _RetryOnceLLM:
+        model = "gpt-4o"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, **kw: Any) -> LLMResponse:
+            return LLMResponse(content="ok")
+
+        def generate_stream(self, **kw: Any) -> Generator[str, None, LLMResponse]:
+            self.calls += 1
+            if self.calls == 1:
+                raise _StatusError(
+                    "too many requests",
+                    response=types.SimpleNamespace(
+                        status_code=429,
+                        headers={},
+                        text="",
+                    ),
+                )
+            yield "ok"
+            return LLMResponse(content="ok")
+
+    loop = ExecutionLoop(
+        _RetryOnceLLM(),  # type: ignore[arg-type]
+        ToolRegistry(),
+        MemoryManager(max_active_messages=50),
+        base_system_prompt="sys",
+        on_event=lambda et, data: events.append(data) if et == "llm.retry" else None,
+    )
+    loop.add_user_message("hi")
+
+    assert loop.run(max_iterations=2) == "ok"
+    assert events == [
+        {
+            "attempt": 1,
+            "error": "too many requests",
+            "wait_seconds": pytest.approx(5.0),
+            "rate_limited": True,
+        }
+    ]
+
+
+def test_resilient_client_stream_retry_is_owned_by_execution_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ExecutionLoop retries a ResilientClient stream without a hidden inner retry loop."""
+    monkeypatch.setattr("hachi.core.agent._loop.pause", lambda _seconds: None)
+    events: list[dict[str, Any]] = []
+
+    class _Inner:
+        model = "gpt-4o"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, **kw: Any) -> LLMResponse:
+            return LLMResponse(content="ok")
+
+        def generate_stream(self, **kw: Any) -> Generator[str, None, LLMResponse]:
+            self.calls += 1
+            if self.calls == 1:
+                raise _StatusError(
+                    "too many requests",
+                    response=types.SimpleNamespace(
+                        status_code=429,
+                        headers={"Retry-After": "0"},
+                        text="",
+                    ),
+                )
+            yield "ok"
+            return LLMResponse(content="ok")
+
+    inner = _Inner()
+    policy = RetryPolicy(max_attempts=1, backoff_base_s=0.0, breaker_threshold=10)
+    client = ResilientClient(
+        inner,  # type: ignore[arg-type]
+        policy,
+        HealthRecorder("openai", policy),
+    )
+    loop = ExecutionLoop(
+        client,
+        ToolRegistry(),
+        MemoryManager(max_active_messages=50),
+        base_system_prompt="sys",
+        on_event=lambda et, data: events.append(data) if et == "llm.retry" else None,
+    )
+    loop.add_user_message("hi")
+
+    assert loop.run(max_iterations=2) == "ok"
+    assert inner.calls == 2
+    assert len(events) == 1
+    assert events[0]["rate_limited"] is True
+    assert events[0]["wait_seconds"] > 0

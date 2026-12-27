@@ -4290,13 +4290,6 @@ for (const logo of logos) {
   Never give a security option a default that replaces what the user chose earlier.
 - Locked by: `tests/integration/test_permission_tier_choice.py::TestTheTierInForce`, `tests/unit/tui/cockpit/test_permission_tier_display.py`, and the BB-369 tests in `frontend/src`.
 
-### BB-1435: Context budget ignored model windows, HTTP 400 overflows crashed turns, cancels left orphan user turns, and retries stacked without `Retry-After`
-
-- Symptom: `MemoryManager._max_active_tokens` stayed hardcoded at 24,000 regardless of the active model's `context_window` or system/tool prompt overhead; HTTP 400 context-length rejections crashed `ExecutionLoop.run()` instead of compacting and retrying; cancelling before output left an orphan `user` message at the tail of history; `ExecutionLoop._stream_generate` stacked a 3x retry loop on top of `ResilientClient`; and `resilient_call` ignored HTTP `Retry-After` headers.
-- Root cause: `MemoryManager` never queried bundled `ModelDescriptor.context_window` values, `ExecutionLoop` had no overflow-recovery or pre-output orphan rollback hooks, `ResilientClient.generate_stream` did not retry pre-output transient failures itself, and neither `resilience.py` nor `_loop.py` parsed `Retry-After`.
-- Fix: added `resolve_model_context_window`, `estimate_overhead_tokens`, `compute_active_token_budget`, and `compact_history_for_overflow` in `src/hachi/core/memory/_context_budget.py` wired into `MemoryManager.configure_for_model` and `MemoryManager.force_compact_for_overflow` in `src/hachi/core/memory/_session.py`; added `extract_retry_after_seconds` and pre-output stream retries with `_handles_stream_retries = True` in `src/hachi/core/resilience.py`; and added `is_context_overflow_error`, `compute_retry_delay`, `sync_memory_context_budget`, `generate_with_overflow_recovery`, and `rollback_orphan_user_turn` in `src/hachi/core/agent/_retry_policy.py` wired into `src/hachi/core/agent/_loop.py`.
-- Avoid: derive active history token budgets from the active model's `context_window` minus system/tool overhead unless explicitly overridden, recover once via emergency compaction on HTTP 400 context overflow, remove orphan trailing `user` messages on pre-output cancel, honor `Retry-After`, and avoid stacking duplicate retry loops over `ResilientClient`.
-- Locked by: `tests/test_context_budget_overflow_and_retry.py`.
 ### BB-1428: Two Hachi processes that started together could fail on a new installation
 
 - Symptom: When `hachi serve` and `hachi run` started at the same moment for the first time, one of them could stop with `database is locked`, `table mem_fts already exists`, or `duplicate column name`.

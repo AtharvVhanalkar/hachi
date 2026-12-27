@@ -1,14 +1,12 @@
-"""Unified LLM retry delay, context-overflow recovery, and orphan-turn cleanup (BB-373)."""
+"""Detect provider context overflows and recover with one compacted retry (BB-1456)."""
 
 from __future__ import annotations
 
 import json
 import logging
-import random
-import time
+from collections.abc import Mapping
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
-
-from hachi.core.resilience import extract_retry_after_seconds
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -26,147 +24,132 @@ _OVERFLOW_HINTS: tuple[str, ...] = (
     "exceeds the maximum number of tokens",
     "token count exceeds",
     "request too large",
+    "reduce the length of the messages",
 )
 
 
+def _status_of(exc: BaseException) -> int | None:
+    """Return the HTTP status carried directly or on *exc*'s response, if any."""
+    response = getattr(exc, "response", None)
+    for status in (
+        getattr(exc, "status_code", None),
+        getattr(exc, "status", None),
+        getattr(response, "status_code", None),
+    ):
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+    return None
+
+
+def _texts_in(value: object) -> list[str]:
+    """Return the string values nested in *value*, oldest or first field first."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, bytes):
+        return [value.decode("utf-8", "replace")]
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _texts_in(item)]
+    if isinstance(value, list | tuple):
+        return [text for item in value for text in _texts_in(item)]
+    return []
+
+
+def _decode_text(text: str) -> list[str]:
+    """Return strings in *text*, parsed as JSON when it holds an error object."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return [stripped]
+    return _texts_in(parsed)
+
+
+def _response_texts(response: object) -> list[str]:
+    """Return the body text of *response*, when it exposes one."""
+    for attribute in ("text", "content", "body"):
+        raw: object = None
+        with suppress(Exception):
+            raw = getattr(response, attribute)
+        if raw is None:
+            continue
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        if isinstance(raw, str) and raw.strip():
+            return _decode_text(raw)
+        if isinstance(raw, Mapping):
+            return _texts_in(raw)
+    return []
+
+
+def _exception_texts(exc: BaseException) -> list[str]:
+    """Return text from *exc*, its structured body, and its response body."""
+    texts = [str(exc)]
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping):
+        texts.extend(_texts_in(body))
+    elif isinstance(body, str):
+        texts.extend(_decode_text(body))
+    elif isinstance(body, bytes):
+        texts.extend(_decode_text(body.decode("utf-8", "replace")))
+    response = getattr(exc, "response", None)
+    if response is not None:
+        texts.extend(_response_texts(response))
+    return [text for text in texts if text]
+
+
 def is_context_overflow_error(exc: BaseException) -> bool:
-    """Return True when *exc* is a provider context-length / prompt-too-long error."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        resp = getattr(exc, "response", None)
-        status = getattr(resp, "status_code", None)
-    if isinstance(status, int) and status not in (400, 413):
+    """Return True when *exc* is a provider context-length or prompt-too-long error.
+
+    Reads the exception text, a structured error body, and the response body that
+    OpenAI-compatible servers send with the reason.
+
+    Args:
+        exc: The exception raised by a model call.
+
+    Returns:
+        True when the exception reports that the prompt is over the context window.
+    """
+    status = _status_of(exc)
+    if status is not None and status not in (400, 413):
         return False
-    message = str(exc).lower()
-    return any(hint in message for hint in _OVERFLOW_HINTS)
-
-
-def max_stream_attempts(client: object, default_attempts: int) -> int:
-    """Return 1 when *client* already enforces its own stream retries, else *default_attempts*."""
-    return 1 if getattr(client, "_handles_stream_retries", False) else default_attempts
-
-
-def compute_retry_delay(exc: BaseException, *, base_delay: float, attempt: int) -> float:
-    """Compute retry sleep honoring HTTP ``Retry-After`` or jittered exponential backoff."""
-    retry_after = extract_retry_after_seconds(exc)
-    if retry_after is not None:
-        return retry_after
-    backoff = base_delay * (2 ** max(0, attempt - 1))
-    return backoff * random.uniform(0.5, 1.5) if backoff > 0.0 else 0.0  # noqa: S311 - retry jitter
-
-
-def sleep_before_retry(
-    exc: Exception,
-    *,
-    attempt: int,
-    max_attempts: int,
-    base_delay: float,
-) -> None:
-    """Log and sleep for the computed retry delay."""
-    wait_s = compute_retry_delay(exc, base_delay=base_delay, attempt=attempt)
-    logger.warning(
-        "LLM stream failed pre-output (attempt %d/%d): %s; retrying in %.1fs",
-        attempt,
-        max_attempts,
-        exc,
-        wait_s,
-    )
-    time.sleep(wait_s)
-
-
-def retry_event_payload(exc: BaseException, attempt: int, delay: float) -> dict[str, Any]:
-    """Build the ``llm.retry`` event payload including wait_seconds and rate_limited."""
-    return {
-        "attempt": attempt,
-        "error": str(exc),
-        "wait_seconds": delay,
-        "rate_limited": getattr(exc, "status_code", None) == 429,
-    }
-
-
-def raise_if_cancelled(cancel_event: object, exc_type: type[Exception]) -> None:
-    """Raise *exc_type* immediately if *cancel_event* is already set."""
-    is_set = getattr(cancel_event, "is_set", None)
-    if callable(is_set) and is_set():
-        raise exc_type("")
-
-
-def _estimate_prompt_overhead(
-    system_prompt: str | None,
-    dynamic_system: str | None,
-    tools: list[dict[str, Any]] | None,
-) -> tuple[int, int]:
-    """Estimate (system_tokens, tool_tokens) without importing memory internals."""
-    system_chars = len(system_prompt or "") + len(dynamic_system or "")
-    tool_chars = len(json.dumps(tools, default=str)) if tools else 0
-    return system_chars // 4, tool_chars // 4
-
-
-def sync_memory_context_budget(
-    memory: object,
-    client: object,
-    gen_kwargs: dict[str, Any],
-) -> None:
-    """Update *memory*'s derived token budget for *client*'s model and current prompt overhead."""
-    configure = getattr(memory, "configure_for_model", None)
-    if not callable(configure):
-        return
-    model = getattr(client, "model", None)
-    if not isinstance(model, str) or not model:
-        return
-    sys_tokens, tool_tokens = _estimate_prompt_overhead(
-        gen_kwargs.get("system_prompt"),
-        gen_kwargs.get("dynamic_system"),
-        gen_kwargs.get("tools"),
-    )
-    configure(model, system_tokens=sys_tokens, tool_tokens=tool_tokens)
+    text = " ".join(_exception_texts(exc)).lower()
+    return any(hint in text for hint in _OVERFLOW_HINTS)
 
 
 def generate_with_overflow_recovery(
-    generate_fn: Callable[[dict[str, Any]], LLMResponse],
+    generate: Callable[[dict[str, Any]], LLMResponse],
     *,
     memory: object,
-    client: object,
     gen_kwargs: dict[str, Any],
     on_event: Callable[[str, dict[str, Any]], None],
 ) -> LLMResponse:
-    """Sync context budget, call *generate_fn*, and compact+retry once on HTTP 400 overflow."""
-    sync_memory_context_budget(memory, client, gen_kwargs)
+    """Call *generate*, compact once on a context overflow, and retry once.
+
+    Args:
+        generate: Sends one request built from the keyword arguments it receives.
+        memory: Conversation memory that may shorten itself for overflow recovery.
+        gen_kwargs: The keyword arguments for the first model call.
+        on_event: Receives ``compaction`` with the overflow reason after shortening.
+
+    Returns:
+        The model reply from the first call or from the single retry.
+
+    Raises:
+        Exception: The original error when it isn't a context overflow, when memory
+            cannot shorten itself, or the error of the retried call.
+    """
     try:
-        return generate_fn(gen_kwargs)
+        return generate(gen_kwargs)
     except Exception as exc:
         if not is_context_overflow_error(exc):
             raise
-        force_compact = getattr(memory, "force_compact_for_overflow", None)
-        if not callable(force_compact) or not force_compact():
+        compact = getattr(memory, "force_compact_for_overflow", None)
+        if not callable(compact) or not compact():
             raise
-        logger.warning("Recovered from context overflow via emergency compaction; retrying turn")
+        logger.warning("Recovered from context overflow via emergency compaction; retrying")
         on_event("compaction", {"reason": "context_overflow"})
         retry_kwargs = dict(gen_kwargs)
-        retry_kwargs["messages"] = getattr(memory, "history", gen_kwargs.get("messages", []))
-        return generate_fn(retry_kwargs)
-
-
-def _is_plain_user_prompt(msg: object) -> bool:
-    """Return True only for a plain text user prompt, never a tool_result block list."""
-    return getattr(msg, "role", None) == "user" and isinstance(getattr(msg, "content", None), str)
-
-
-def rollback_orphan_user_turn(memory: object, *, partial_text: str) -> bool:
-    """Remove an unpaired trailing plain user prompt when a turn aborts with no output."""
-    if partial_text:
-        return False
-    history = getattr(memory, "history", None)
-    if not isinstance(history, list) or not history:
-        return False
-    if not _is_plain_user_prompt(history[-1]):
-        return False
-    lock = getattr(memory, "_history_lock", None)
-    if lock is not None:
-        with lock:
-            if history and _is_plain_user_prompt(history[-1]):
-                history.pop()
-                return True
-        return False
-    history.pop()
-    return True
+        retry_kwargs["messages"] = list(getattr(memory, "history", gen_kwargs.get("messages", [])))
+        return generate(retry_kwargs)
