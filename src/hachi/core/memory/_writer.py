@@ -34,12 +34,11 @@ from hachi.core.memory._fact_sources import (
     read_facts_of,
     with_source,
     without_fact,
-    without_message,
     without_sessions,
 )
 from hachi.core.memory._validity import has_ended, read_node_edges
 from hachi.core.security import scan as guard_scan
-from hachi.core.storage import atomic_write_text, file_lock
+from hachi.core.storage import atomic_write_text, file_lock, read_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator
@@ -152,6 +151,8 @@ def _node_block(node: MemoryNode, session_id: str = "") -> str:
 # File routing
 # ---------------------------------------------------------------------------
 
+_NOBODY = frozenset({"a", "an", "node", "the", "user", "user-s"})
+
 
 def _route(node: MemoryNode, memory_dir: Path) -> Path:
     """Return the .og file path for this node."""
@@ -161,8 +162,10 @@ def _route(node: MemoryNode, memory_dir: Path) -> Path:
     if role == "rule":
         return memory_dir / "agent.og"
     if role == "person":
-        slug = node.person_slug or _slugify(node.dense.split()[0] if node.dense else "person")
-        return memory_dir / "people" / f"{slug}.og"
+        first = _slugify(node.dense.partition(" ")[0])
+        if first in _NOBODY:
+            first = _slugify(next(iter(read_content(node.dense)), "person"))
+        return memory_dir / "people" / f"{node.person_slug or first}.og"
     if role in ("event", "episode"):
         session = node.session_id or "unknown"
         return memory_dir / "journal" / f"{session}.og"
@@ -243,7 +246,7 @@ class MemoryWriter:
         Returns:
             What was removed, or None if there is no such fact.
         """
-        path, name = self._find_node(node_id)
+        path, name = self._find_node(node_id, by_name=True)
         if path is None:
             return None
         with self._changing_files():
@@ -256,7 +259,7 @@ class MemoryWriter:
 
     def read_fact(self, node_id: str) -> FactHistory | None:
         """Return what :meth:`forget_fact` would remove, or None if there is no such fact."""
-        path, name = self._find_node(node_id)
+        path, name = self._find_node(node_id, by_name=True)
         return None if path is None else without_fact(_read_file(path), name)[1]
 
     def forget_sessions(self, session_ids: Collection[str], *, with_facts: bool) -> int:
@@ -273,17 +276,17 @@ class MemoryWriter:
             partial(without_sessions, session_ids=session_ids, with_facts=with_facts)
         )
 
-    def read_facts_of(self, session_id: str) -> dict[str, str]:
-        """Return the current facts that only one conversation taught, by id."""
+    def read_facts_of(
+        self, session_ids: Collection[str], *, with_ended: bool = False
+    ) -> dict[str, str]:
+        """Return the facts that only some conversations taught, by id, without replaced ones."""
         return {
             f"{path.relative_to(self._memory_dir).with_suffix('').as_posix()}:{name}": text
             for path in sorted(self._memory_dir.rglob("*.og"))
-            for name, text in read_facts_of(_read_file(path), session_id).items()
+            for name, text in read_facts_of(
+                _read_file(path), session_ids, with_ended=with_ended
+            ).items()
         }
-
-    def forget_message(self, message: FactSource) -> None:
-        """Remove the facts that only one message taught."""
-        self._rewrite(lambda text: (without_message(text, message), []))
 
     def _rewrite(self, change: Callable[[str], tuple[str, list[str]]]) -> int:
         """Apply *change* to every memory file, and count the names it returns."""
@@ -303,7 +306,7 @@ class MemoryWriter:
 
     def add_source(self, node_id: str, source: FactSource) -> bool:
         """Name a message that a saved fact comes from, and return whether that was new."""
-        return self._edit_node(node_id, partial(with_source, source=source))
+        return self.edit_node(node_id, partial(with_source, source=source))
 
     def close_node(self, node_id: str, valid_until: str) -> bool:
         """Keep a fact in its file as history, because it stopped being true.
@@ -315,7 +318,7 @@ class MemoryWriter:
         Returns:
             Whether the fact was found and changed.
         """
-        return self._edit_node(node_id, partial(_with_edge, key="valid_until", value=valid_until))
+        return self.edit_node(node_id, partial(_with_edge, key="valid_until", value=valid_until))
 
     def confirm_node(self, node_id: str, said_at: str) -> bool:
         """Give a fact the time when the user said it again.
@@ -327,7 +330,7 @@ class MemoryWriter:
         Returns:
             Whether the fact was found and changed.
         """
-        return self._edit_node(node_id, partial(_with_edge, key="updated", value=said_at))
+        return self.edit_node(node_id, partial(_with_edge, key="updated", value=said_at))
 
     def replace_node(self, node_id: str, node: MemoryNode, valid_until: str) -> bool:
         """Write the fact that is true now, and then close the one that it replaces.
@@ -368,14 +371,17 @@ class MemoryWriter:
                 finally:
                     self._holds_files = False
 
-    def _find_node(self, node_id: str) -> tuple[Path | None, str]:
+    def _find_node(self, node_id: str, *, by_name: bool = False) -> tuple[Path | None, str]:
         """Return the memory file that an id names, or None, and the node's name."""
         relative, _, name = node_id.rpartition(":")
+        if by_name and not relative:  # As the recalled context names it (BB-836).
+            files = [p for p in self._memory_dir.rglob("*.og") if name in _read_node_ids(p)]
+            return (files[0] if len(files) == 1 else None), name
         path = (self._memory_dir / f"{relative}.og").resolve()
         is_ours = path.is_relative_to(self._memory_dir.resolve()) and path.is_file()
         return (path if relative and name and is_ours else None), name
 
-    def _edit_node(self, node_id: str, change: Callable[[str, str], str]) -> bool:
+    def edit_node(self, node_id: str, change: Callable[[str, str], str]) -> bool:
         """Apply *change* to the text of a node's file, given the text and the node's name."""
         path, name = self._find_node(node_id)
         if path is None:

@@ -44,6 +44,23 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+describe('the label of a routine (BB-773)', () => {
+  it.each([
+    ['local', 'every day at 09:00'],
+    ['utc', 'every day at 09:00 UTC'],
+  ])('says when its time is in UTC: %s', async (timezone, label) => {
+    apiGetMock.mockImplementation((path: string) => {
+      if (path === '/schedules')
+        return Promise.resolve({ schedules: [{ ...SCHEDULE_A, timezone }] });
+      return Promise.resolve(path === '/runs' ? { runs: [] } : []);
+    });
+
+    await loadWork();
+
+    expect(useStore.getState().routines[0].schedule).toBe(label);
+  });
+});
+
 describe('runRoutineNowLive: POST /schedules/{id}/run-now (BB-36)', () => {
   it('calls the gateway run-now route for a routine loaded from GET /schedules', async () => {
     apiGetMock.mockImplementation((path: string) => {
@@ -215,6 +232,36 @@ describe('loadWork: run budgets (BB-1403)', () => {
       ['Embed', undefined],
       ['Run r1', undefined],
     ]);
+  });
+});
+
+describe('loadWork: a task that was woken (BB-742)', () => {
+  it('shows the task once, although its wake is a job too', async () => {
+    const updated_at = '2026-12-24T09:00:00Z';
+    apiGetMock.mockImplementation((path: string) => {
+      if (path === '/jobs/active') {
+        return Promise.resolve([
+          { job_id: 'j1', kind: 'generic', label: 'wake:7f98ead7', status: 'running' },
+          { job_id: 'j2', kind: 'generic', label: 'wake:00000000', status: 'running' },
+        ]);
+      }
+      if (path === '/runs') {
+        const run_id = '7f98ead7-1111-4222-8333-444455556666';
+        const canceled = '00000000-1111-4222-8333-444455556666';
+        return Promise.resolve({
+          runs: [
+            { run_id, session_id: 's1', status: 'running', updated_at },
+            { run_id: canceled, session_id: 's1', status: 'cancelled', updated_at },
+          ],
+        });
+      }
+      return Promise.resolve(path === '/schedules' ? { schedules: [] } : []);
+    });
+
+    await loadWork();
+
+    // The second run was canceled, so its job is the only sign that its turn still ends.
+    expect(useStore.getState().runs.map((r) => r.title)).toEqual(['wake:00000000', 'Run 7f98ead7']);
   });
 });
 

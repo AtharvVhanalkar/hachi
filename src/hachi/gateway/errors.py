@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
+import sqlite3
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi.responses import JSONResponse
 
-from hachi.core.config import SettingsFileError
+from hachi.core.config import InvalidCostCapError, SettingsFileError
 from hachi.core.errors import RewindError
 from hachi.core.llm import (
     LLMNotConfiguredError,
     ProviderReplyError,
     advise_on_refusal,
     explain_address_mistake,
+    read_error,
     server_of,
 )
-from hachi.core.security import redact_secrets
+from hachi.core.security import KeyStoreError, redact_secrets
 from hachi.gateway.schemas.errors import ErrorResponse
 
 if TYPE_CHECKING:
@@ -43,6 +47,14 @@ _HTTP_ERROR_CODES: dict[int, str] = {
     429: "rate_limited",
     502: "bad_gateway",
     503: "service_unavailable",
+}
+
+_STORAGE_ERRORS = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM}
+_DATABASE_STORAGE_ERRORS = {
+    sqlite3.SQLITE_FULL,
+    sqlite3.SQLITE_READONLY,
+    sqlite3.SQLITE_IOERR,
+    sqlite3.SQLITE_CANTOPEN,
 }
 
 
@@ -74,6 +86,55 @@ async def settings_error_handler(_request: Request, exc: SettingsFileError) -> J
     logger.error("Hachi can't use the settings: %s", exc.detail)
     message = f"Hachi can't use your settings file. {exc.detail}"
     return error_response(status_code=exc.http_status, code="invalid_settings", message=message)
+
+
+async def cap_error_handler(_request: Request, exc: InvalidCostCapError) -> JSONResponse:
+    """Name the variable that isn't a cap, instead of a chat without the cap (BB-373)."""
+    logger.error("Hachi can't use a spending cap: %s", exc.detail)
+    message = f"{exc.detail}. No conversation can start until you correct it and restart Hachi."
+    return error_response(status_code=500, code="invalid_settings", message=message)
+
+
+async def key_store_error_handler(_request: Request, exc: KeyStoreError) -> JSONResponse:
+    """Say why a key wasn't saved or deleted. The answer leaves out the path (BB-784)."""
+    message = f"{exc.outcome} {exc.detail}"
+    logger.error("A key store refused: %s", message)
+    return error_response(status_code=exc.http_status, code=exc.code, message=message)
+
+
+async def storage_error_handler(
+    _request: Request, exc: OSError | sqlite3.OperationalError
+) -> JSONResponse:
+    """Name the cause when Hachi can't use its own files, for example on a full disk (BB-707).
+
+    Any other error of these types stays an unexpected one. The answer leaves out the path.
+    """
+    reason = _storage_reason(exc)
+    if not reason:
+        raise exc
+    logger.error("Hachi can't use its files", exc_info=exc)
+    message = (
+        f"Hachi can't read or write one of its files: {reason}. "
+        "Check the free space on the disk and the permissions of Hachi's folders."
+    )
+    return error_response(status_code=507, code="storage_unusable", message=message)
+
+
+def _storage_reason(exc: OSError | sqlite3.OperationalError) -> str:
+    """Return what is wrong with the disk or the folder, or nothing if that isn't the cause."""
+    if isinstance(exc, OSError):
+        return os.strerror(exc.errno) if exc.errno in _STORAGE_ERRORS else ""
+    primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    return str(exc) if primary_code in _DATABASE_STORAGE_ERRORS else ""
+
+
+def register_local_error_handlers(app: FastAPI) -> None:
+    """Register the handlers for Hachi's own settings, files, and databases."""
+    app.exception_handler(SettingsFileError)(settings_error_handler)
+    app.exception_handler(InvalidCostCapError)(cap_error_handler)
+    app.exception_handler(KeyStoreError)(key_store_error_handler)
+    app.exception_handler(OSError)(storage_error_handler)
+    app.exception_handler(sqlite3.OperationalError)(storage_error_handler)
 
 
 async def http_exception_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -132,7 +193,7 @@ def _extract_httpx_error_message(response: httpx.Response) -> str:
     if isinstance(body, dict):
         err = body.get("error")
         if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
-            return str(err["message"]).strip()
+            return read_error(err)
         if isinstance(err, str) and err.strip():
             return err.strip()
         msg = body.get("message") or body.get("detail")

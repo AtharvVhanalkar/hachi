@@ -17,11 +17,13 @@ from hachi.core.security import UNTRUSTED_MARK
 from hachi.core.sessions import _declined, _forgotten, _repeats
 from hachi.core.sessions._message_turns import MessageTurns
 from hachi.core.sessions._turn_pieces import add_pieces, create_pieces
+from hachi.core.sessions._turn_spans import TurnSpan, build_span
 from hachi.core.storage import FTS_TOKENIZER, match_any_word
 
 if TYPE_CHECKING:
-    import threading
     from collections.abc import Collection, Sequence
+
+    from hachi.core.sessions._open import ConnectionLock
 
 # A user's message starts the text of each attached file with this, the file's name, and "]".
 ATTACHED_FILE = "[Attached file: "
@@ -145,6 +147,11 @@ _BY_ID = f"""
 FROM turn_origin AS o JOIN messages AS m ON m.id = o.message_id
 WHERE o.session_id = ? AND o.message_id = ?
 """  # noqa: S608 (constants of this program)
+_USERS_BY_ID = f"""
+{_TURN}
+FROM turn_origin AS o JOIN messages AS m ON m.id = o.message_id
+WHERE o.message_id = ? AND m.role = 'user'
+"""  # noqa: S608 (constants of this program)
 _NEWEST_OF_SESSION = f"""
 {_TURN}
 FROM turn_origin AS o JOIN messages AS m ON m.id = o.message_id
@@ -207,7 +214,7 @@ class Turn:
 class TurnStore:
     """What the user and the assistant said in every session, searchable by its words."""
 
-    def __init__(self, conn: sqlite3.Connection, lock: threading.Lock) -> None:
+    def __init__(self, conn: sqlite3.Connection, lock: ConnectionLock) -> None:
         """Use an open ``sessions.db``, and index its messages if that was never done.
 
         Args:
@@ -306,6 +313,21 @@ class TurnStore:
         found = self._read(_BY_ID, (session_id, message_id))
         return found[0] if found else None
 
+    def read_span(self, message: Turn) -> TurnSpan:
+        """Return the id and the time of the turn that a message of the user began."""
+        with self._lock:
+            [(turn_id, previous, previous_any)] = self._conn.execute(
+                "SELECT (SELECT turn_id FROM message_turns WHERE id = ?1), (SELECT timestamp"
+                " FROM messages WHERE session_id = ?2 AND id < ?1 ORDER BY id DESC LIMIT 1),"
+                " (SELECT timestamp FROM messages WHERE id < ?1 ORDER BY id DESC LIMIT 1)",
+                (message.id, message.session_id),
+            ).fetchall()
+        ends = (
+            _read_time(previous) if previous else None,
+            _read_time(previous_any) if previous_any else None,
+        )
+        return build_span(message.session_id, turn_id or "", ends, message.said_at)
+
     def forget(self, session_id: str, message_id: int, *, erase: bool = False) -> bool:
         """Stop using a message of the user and the answer to it.
 
@@ -325,9 +347,51 @@ class TurnStore:
     def find_repeats(self, fact: str) -> list[Turn]:
         """Find the user's messages that say what a fact says, or whose answers do."""
         with self._lock:
-            repeats = _repeats.find_repeats(self._conn, fact)
-        found = (self.find(session_id, message_id) for session_id, message_id in sorted(repeats))
+            repeats = [each for each in _repeats.find_repeats(self._conn, fact) if each.is_sure]
+        found = (self.find_message(repeat.asked) for repeat in repeats)
         return [turn for turn in found if turn is not None and not turn.is_forgotten]
+
+    def find_possible_repeats(self, fact: str, limit: int) -> list[tuple[int, Turn]]:
+        """Find the messages and answers that may say what a fact says.
+
+        Args:
+            fact: The fact's text.
+            limit: The most turns to return.
+
+        Returns:
+            The id of the user's message, and that message or the answer to it, the likeliest
+            turns first. A turn is there twice if both have words of the fact.
+        """
+        with self._lock:
+            repeats = _repeats.find_repeats(self._conn, fact)
+        found: list[tuple[int, Turn]] = []
+        for repeat in repeats:
+            asked = self.find_message(repeat.asked)
+            if asked is None or asked.is_forgotten or limit <= 0:
+                continue
+            limit -= 1
+            having = (self.find(repeat.session_id, message_id) for message_id in repeat.having)
+            found += [(asked.id, turn) for turn in having if turn is not None]
+        return found
+
+    def find_mentions(self, words: Sequence[str]) -> list[Turn]:
+        """Find the user's messages that have most of some words, or whose answers do.
+
+        Args:
+            words: Lowercase words, as :func:`~hachi.core.storage.read_words` returns them.
+
+        Returns:
+            The messages, newest first.
+        """
+        with self._lock:
+            mentions = _repeats.find_mentions(self._conn, words)
+        found = (self.find_message(message_id) for message_id in sorted(mentions, reverse=True))
+        return [turn for turn in found if turn is not None and not turn.is_forgotten]
+
+    def find_message(self, message_id: int) -> Turn | None:
+        """Return a message of the user by its id alone, or None if there is none."""
+        found = self._read(_USERS_BY_ID, (message_id,))
+        return found[0] if found else None
 
     def read_forgotten(self) -> list[Turn]:
         """Return the messages the user took back that still have their text, oldest first."""
@@ -346,6 +410,16 @@ class TurnStore:
         """Remove what past turns recalled from the interaction log, if it repeats a text."""
         with self._lock, self._conn:
             _forgotten.drop_recalled(self._conn, texts)
+
+    def read_logged_digests(self) -> list[str]:
+        """Return the digests whose text the interaction log has, from an older version."""
+        with self._lock:
+            return _forgotten.read_logged_digests(self._conn)
+
+    def read_openings(self, session_ids: Collection[str]) -> set[str]:
+        """Return how each message of the user in some conversations begins."""
+        with self._lock:
+            return _forgotten.read_openings(self._conn, session_ids)
 
     def overwrite_deleted(self) -> None:
         """Take deleted text out of the database's write-ahead log too.

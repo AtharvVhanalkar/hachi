@@ -7,14 +7,17 @@ answer, a model may think for minutes before the next word, so the wait is long 
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import anthropic
 import httpx
 
+from hachi.core.llm._answer_lines import split_lines
 from hachi.core.llm._provider_reply import (
     ProviderReplyError,
+    holds_failure,
     is_web_page,
     server_of,
     unreadable_message,
@@ -49,30 +52,61 @@ FIRST_ANSWER_SECONDS = 60.0
 # The read timeout that the Anthropic and OpenAI SDKs use.
 SILENCE_SECONDS = 600.0
 
+_caller_repeats: ContextVar[bool] = ContextVar("hachi.model_caller_repeats", default=False)
+
+
+@contextmanager
+def leave_waits_to_caller() -> Iterator[None]:
+    """Keep the SDK from waiting inside this block, where the caller repeats a failed call.
+
+    The SDK's wait for a busy server ends only when the time is over, also after a Stop.
+    """
+    token = _caller_repeats.set(True)
+    try:
+        yield
+    finally:
+        _caller_repeats.reset(token)
+
 
 class _WatchedStream(httpx.SyncByteStream):
-    """The body of an answer. A silence in it that is too long says which server went quiet."""
+    """The lines of an answer. A silence in it that is too long says which server went quiet.
+
+    An error arrives without the key of the request.
+    """
 
     def __init__(
         self,
-        body: httpx.SyncByteStream,
+        response: httpx.Response,
         silence: ProviderReplyError,
         logged: LoggedRequest,
         secrets: tuple[bytes, ...],
     ) -> None:
-        self._body = body
+        """Take over the body of *response*, which isn't compressed any more after this.
+
+        Args:
+            response: The answer, of which nothing has been read.
+            silence: The error to raise when the server says nothing for too long.
+            logged: Keeps the body.
+            secrets: The credentials that the request had.
+        """
+        self._body = httpx.Response(200, headers=response.headers, stream=response.stream)
+        response.headers.pop("content-encoding", None)
         self._silence = silence
         self._logged = logged
         self._secrets = secrets
 
     def __iter__(self) -> Iterator[bytes]:
         try:
-            for piece in self._body:
-                self._logged.body += piece
-                is_error = b'"error"' in piece
-                yield hide_secrets(piece, self._secrets) if is_error else piece
+            for line in split_lines(self._keep(self._body.iter_bytes())):
+                is_model_talking = line.startswith(b"data:") and not holds_failure(line)
+                yield line if is_model_talking else hide_secrets(line, self._secrets)
         except httpx.ReadTimeout as exc:
             raise self._silence from exc
+
+    def _keep(self, pieces: Iterator[bytes]) -> Iterator[bytes]:
+        for piece in pieces:
+            self._logged.body += piece
+            yield piece
 
     def close(self) -> None:
         """Close the connection's side of the body."""
@@ -147,6 +181,8 @@ class ModelHttpClient(httpx.Client):
             if not stream:
                 with closing(response):
                     logged.body += response.read()
+                if holds_failure(response.content):
+                    response = without_secrets(response, secrets)
         except httpx.ReadTimeout as exc:
             logged.was_stopped = True
             raise self.error_type(_no_answer_message(server, wait)) from exc
@@ -158,7 +194,7 @@ class ModelHttpClient(httpx.Client):
             limits["read"] = SILENCE_SECONDS
             logged.headers = response.headers
             response.stream = _WatchedStream(
-                response.stream, self.error_type(_stopped_message(server)), logged, secrets
+                response, self.error_type(_stopped_message(server)), logged, secrets
             )
         return response
 
@@ -202,6 +238,28 @@ class AnthropicHttpClient(ModelHttpClient, anthropic.DefaultHttpxClient):
         """
         limits = httpx.Timeout(timeout or SILENCE_SECONDS, connect=CONNECT_SECONDS)
         super().__init__(limits, timeout or FIRST_ANSWER_SECONDS)
+
+    def send(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool = False,
+        auth: _Auth = httpx.USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = httpx.USE_CLIENT_DEFAULT,
+    ) -> httpx.Response:
+        """Send *request*, and keep the SDK from a wait that no Stop can end.
+
+        The loop repeats a stream itself, and so does who calls inside
+        ``leave_waits_to_caller``. The SDK would sleep for as long as the server asks.
+        """
+        response = super().send(
+            request, stream=stream, auth=auth, follow_redirects=follow_redirects
+        )
+        is_repeated = stream or _caller_repeats.get()
+        asks = "retry-after" in response.headers or "retry-after-ms" in response.headers
+        if is_repeated and (response.status_code == 429 or asks):
+            response.headers["x-should-retry"] = "false"
+        return response
 
 
 def limit_first_answer(client: object, seconds: float) -> None:

@@ -55,6 +55,10 @@ class Model:
         return [str(m["content"]) for m in self.requests[-1] if m["role"] == role]
 
 
+class _ModelServer(ThreadingHTTPServer):
+    daemon_threads = False  # So server_close() waits for the last answers.
+
+
 def _model_server(model: Model) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -93,7 +97,7 @@ def _model_server(model: Model) -> ThreadingHTTPServer:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             """Keep the test output clean."""
 
-    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    return _ModelServer(("127.0.0.1", 0), Handler)
 
 
 def _write_settings(base_url: str, limits: str = "") -> None:
@@ -128,6 +132,8 @@ def run_world() -> Iterator[World]:
     base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
     _write_settings(base_url)
     yield World(model, base_url)
+    if model.hold is not None:  # Else its error is on stderr 20 seconds later, in another test.
+        model.hold.set()
     server.shutdown()
     server.server_close()
     thread.join()
@@ -164,6 +170,14 @@ class Gateway:
         response = self.http.post("/sessions", json=CONNECT)
         response.raise_for_status()
         return str(response.json()["session_id"])
+
+    def open_chats(self, count: int) -> list[str]:
+        """Open chats one after the other, each with a message of its own, and return their ids."""
+        chats = []
+        for number in range(count):
+            chats.append(self.open_session())
+            self.say(chats[-1], f"message {number}")
+        return chats
 
     def post(self, session_id: str, prompt: str) -> httpx.Response:
         return self.http.post(f"/sessions/{session_id}/messages", json={"prompt": prompt})

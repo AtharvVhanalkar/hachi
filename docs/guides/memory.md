@@ -88,7 +88,7 @@ You can add `valid_until` by hand, and `MemoryWriter.replace_node` writes both e
 
 ## Reading and recall
 
-- Per-turn recall ([ADR-0011](../architecture/adr/0012-recall-what-was-said.md)): the message you just sent is searched for in the memory files and in every past conversation.
+- Per-turn recall ([ADR-0012](../architecture/adr/0012-recall-what-was-said.md)): the message you just sent is searched for in the memory files and in every past conversation.
   Up to 5 facts and 50 messages, most of them as short excerpts, go into the per-turn (non-cached) system block, sorted by date, each with its date and who said it.
   A long message is cut to the part that matches, and messages still in the conversation aren't repeated.
   `memory.graph_recall` adds a short graph-expanded section.
@@ -120,11 +120,18 @@ What you make Hachi forget is overwritten in Hachi's own files on this computer,
 - Forget a fact: ask Hachi to, use the Memory screen, or run `hachi memory forget <id>`.
   Ids look like `profile:pref-1a2b3c` or `core_memory:fact-1a2b3c`.
   The fact goes with its older versions, and so do the jobs that hold it.
+  A fact from the same messages that says the same in the same words goes too.
+  Every other fact stays, and the answer lists those from the same messages and those from other messages that have the same words.
   Hachi also stops using the messages that taught it, and other messages and answers that say the same: no recall or search finds them, and the digests of their conversations are written again without them.
   You can still read them in the conversation.
+  If no fact says what you want forgotten, Hachi lists the messages that say it, and stops using those that you mean.
+  It deletes only by an ID, so words that also fit something else change nothing.
   `core/sessions/_repeats.py` finds the ones that say the same by the fact's rare words, so it can miss one or take one too many.
 - Erase those messages: turn on the option when you delete the fact on the Memory screen, run `hachi memory erase-forgotten`, which lists them and asks first, or use `GET` and `DELETE /memory/forgotten`.
   This replaces their text, and that of the answers to them, with a note that it was erased.
+  The tasks that those messages gave to sub-agents go too, with what Hachi learned from the answers.
+  A fact that a sub-agent found in version 0.4.0 stays, because Hachi doesn't know which message led to it; delete it on the Memory screen.
+  A task that waits still goes on, but Hachi no longer keeps the reason why it waits.
   `hachi memory forget <id> --erase` erases only the messages that taught the fact.
   Only a person can do this, not the agent.
 - Delete a conversation: use the web UI, `hachi session delete <id>`, or `hachi session clean`.

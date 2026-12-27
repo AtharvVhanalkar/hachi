@@ -19,7 +19,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -45,6 +45,7 @@ from hachi.core.config import (
     get_hachi_paths,
     permissions_in_force,
     resolve_enforced_caps,
+    write_missing_permissions,
 )
 from hachi.core.events import (
     BOOT_COMPLETE,
@@ -116,7 +117,9 @@ from hachi.core.memory import (
 from hachi.core.obs.trace import TraceContext
 from hachi.core.obs.trace import bind as _bind_trace_ctx
 from hachi.core.obs.tracing import configure_from_env, span
+from hachi.core.runtime.cancellation import is_task_canceled
 from hachi.core.runtime.forgetting import forget_conversations, open_stores
+from hachi.core.runtime.state import ScheduledRun
 from hachi.core.security import (
     APPROVAL_TIMEOUT_SECONDS,
     ActionApprover,
@@ -135,11 +138,12 @@ from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
 from hachi.gateway._running_turns import report_failure, start_turn
 from hachi.gateway._session_conversation import open_conversation
-from hachi.gateway._turn_log import FinishedTurn, is_kept, log_turn
+from hachi.gateway._turn_log import FinishedTurn, is_kept, log_turn, note_unsaved
 from hachi.gateway._turn_totals import read_totals
+from hachi.gateway._waiting_runs import note_turn
 from hachi.gateway.job_registry import build_job_registry
 from hachi.gateway.mcp_boot import ServerStart, reconcile_mcp_servers, start_side_by_side
-from hachi.gateway.run_wakes import timed_wake_job
+from hachi.gateway.run_wakes import save_wait
 from hachi.gateway.schedule_runs import run_in_chat
 from hachi.gateway.shared_services import (
     ProcessSharedServices,
@@ -185,6 +189,9 @@ logger = logging.getLogger(__name__)
 
 # A stopped turn that is still connecting to its model ends after up to 10 seconds.
 LAST_TURN_SECONDS = 12.0
+# How many saved messages an agent looks at when it carries on a conversation. A model's
+# context window has room for fewer, and the list of the others doesn't get longer.
+_MOST_LOADED = 1_000
 
 
 @dataclass(slots=True)
@@ -262,7 +269,9 @@ _CORE_TOOL_NAMES: frozenset[str] = frozenset(
         # filesystem / shell
         "read_file",
         "find_files",
+        "query_file",
         "write_file",
+        "edit_file",
         "run_terminal_command",
         "rollback_changes",
         # ObjectGraph skills (3-pass) + the lazy-loading meta-tool. The skill-routing
@@ -303,9 +312,18 @@ _GROUP_BY_TOOL_NAME: dict[str, str] = {
     # tool-schema footprint (~1.3K tokens). Discoverable via the system prompt's
     # "OPTIONAL TOOL GROUPS" list; the model unlocks them with use_tools(group=...).
     "delegate_task": "delegation",
+    "delegate_parallel_tasks": "delegation",
     "list_roles": "delegation",
     "save_skill": "authoring",
     "skill_changelog": "authoring",
+    "skill_traverse_hints": "authoring",
+    "core_save_user_profile_structured": "memory",
+    "list_mcp_servers": "mcp_servers",
+    "add_mcp_server": "mcp_servers",
+    "remove_mcp_server": "mcp_servers",
+    "get_agent_config": "settings",
+    "set_agent_config": "settings",
+    "run_shell_script": "shell",
     "browser_act": "browser",
     "browser_screenshot": "browser",
     "python_sandbox": "sandbox",
@@ -441,6 +459,7 @@ class AgentSession(TurnRewindMixin):
     _memory_provider: MemoryProvider | None = None
     surface: str = "cli"  # Where the session's messages are typed.
     _ending_since: float | None = None  # When the session was first told to end.
+    scheduled_run: ScheduledRun | None = None  # The run of a schedule that it does.
 
     def __init__(
         self,
@@ -482,6 +501,7 @@ class AgentSession(TurnRewindMixin):
 
         # Session snapshot (rebuilt each turn to keep profile updates visible)
         self._memory_snapshot: str | None = None
+        self._memory_block = ""  # What the snapshot says, without its heading.
 
         # Queue-backed prefetch pipeline, keyed by turn_id to avoid cross-turn
         # races where a stale prefetch from turn N is consumed by turn N+1.
@@ -511,6 +531,7 @@ class AgentSession(TurnRewindMixin):
         # Resume support: prior-session turns replayed for TUI transcript rendering.
         # (role, content) pairs, oldest first; empty unless booted with resume.
         self._resumed_transcript: list[tuple[str, str]] = []
+        self._resumed_from: str | None = None
 
         # Scheduler reference, set by boot_agent.
         self._scheduler: Any = None
@@ -590,17 +611,21 @@ class AgentSession(TurnRewindMixin):
         self._session_store = store
         self._session_id = store.start_session(model=model)
 
-    def resume_from_session(self, source_session_id: str, max_messages: int = 40) -> int:
+    def resume_from_session(
+        self, source_session_id: str, max_messages: int | None = None, turns: Sequence[str] = ()
+    ) -> int:
         """Replay a prior session's transcript into active memory (full context reload).
 
-        The bound SessionStore must already be set. Prior user/assistant turns are
-        seeded into the MemoryManager so the next LLM call sees the earlier
-        conversation, and cached as ``resumed_transcript`` for the UI to render.
+        The bound SessionStore must already be set. The MemoryManager gets as much of the
+        prior user/assistant turns as an open chat keeps, so the next LLM call sees the
+        earlier conversation. They are cached as ``resumed_transcript`` for the UI to render.
         Tool rows are skipped; only the visible dialogue is restored.
 
         Args:
             source_session_id: The session whose transcript to load.
-            max_messages: Cap on how many recent messages to carry over.
+            max_messages: Cap on how many recent messages to carry over, or None to let
+                the size of the model's context window decide.
+            turns: The turns to load, or none to load the newest ones.
 
         Returns:
             The number of messages seeded into memory.
@@ -608,7 +633,13 @@ class AgentSession(TurnRewindMixin):
         if not self._session_store:
             return 0
 
-        rows = self._session_store.get_session_messages(source_session_id, limit=max_messages)
+        rows = (
+            self._session_store.turns.names.read_turns(source_session_id, turns)
+            if turns
+            else self._session_store.get_session_messages(
+                source_session_id, max_messages or _MOST_LOADED, opening=0 if max_messages else 2
+            )
+        )
         seeded: list[Message] = []
         transcript: list[tuple[str, str]] = []
         for row in rows:
@@ -619,8 +650,8 @@ class AgentSession(TurnRewindMixin):
             seeded.append(Message(role=role, content=content))
             transcript.append((role, content))
 
-        self._resumed_transcript = transcript
-        return self.memory.seed_history(separate_questions(without_declined(seeded)))
+        self._resumed_transcript, self._resumed_from = transcript, source_session_id
+        return self.memory.restore_conversation(separate_questions(without_declined(seeded)))
 
     # ==========================================
     # TUI Read-Model Snapshots
@@ -1048,24 +1079,22 @@ class AgentSession(TurnRewindMixin):
     # Session Memory Snapshot
     # ==========================================
 
-    def _build_frozen_snapshot(self) -> str:
-        """Build the memory snapshot used for the current chat turn.
+    def _refresh_memory_block(self) -> str:
+        """Update the memory block for the current chat turn, and return the facts that are new.
 
-        Called at the start of each chat() call. The session's memory provider builds
-        the user profile, the agent's directives, and the newest facts, from the memory
-        files, so explicit memory saves show on the very next turn.
-
-        Returns:
-            A formatted string block, or an empty string when memory holds none of them.
+        Called at the start of each chat() call. The block has the user profile, the agent's
+        directives, and the newest facts. It stays the same during a chat, unless one of them
+        is forgotten or changed, so that the model's provider can read the chat from its cache.
         """
         if self._memory_provider is None:
             return ""
-        body = self._memory_provider.read_memory_snapshot()
-        if not body:
-            return ""
-
+        kept = self._memory_block if self.memory.history else ""
+        self._memory_block, added = self._memory_provider.continue_memory_snapshot(kept)
+        body = self._memory_block
         # prose: off
-        return "\n\n--- LONG-TERM MEMORY (frozen at session start) ---\n" + body + "\n"
+        heading = "\n\n--- LONG-TERM MEMORY (frozen at session start) ---\n"
+        self._memory_snapshot = f"{heading}{body}\n" if body else ""
+        return f"\n\n--- LONG-TERM MEMORY (saved since) ---\n{added}" if added else ""
         # prose: on
 
     # ==========================================
@@ -1269,9 +1298,7 @@ class AgentSession(TurnRewindMixin):
     # Chat Entry Point
     # ==========================================
 
-    def chat(
-        self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None
-    ) -> str:
+    def chat(self, user_input: str, *, surface: str = "", turn: TurnRequest | None = None) -> str:
         """Send a message to the agent and trigger the autonomous loop.
 
         Architecture:
@@ -1417,63 +1444,22 @@ class AgentSession(TurnRewindMixin):
                 "_chat_impl: failed to write interaction_log for turn %s", turn_id, exc_info=True
             )
 
-    def _persist_suspended_run_if_any(self, *, turn_id: str) -> None:
-        """Record a durable WAITING run when the turn ended by ``core_suspend_workflow``.
+    def _persist_suspended_run_if_any(self, *, turn_id: str, reply: str = "") -> str:
+        """Save a durable WAITING run when the turn ended by ``core_suspend_workflow``.
 
-        It also arms the run's wait condition. This is the producer half of the
-        durable-run subsystem.
+        Without it, the loop's ``[WORKFLOW SUSPENDED]`` string would be the only trace, and
+        nothing could wake, recover, or list the task.
 
-        Without it, the loop's ``[WORKFLOW SUSPENDED]`` string would be the only trace and
-        the structured wait condition would be lost, so no ``RunState(WAITING)`` would exist
-        for the wake/recover/sweep machinery or ``GET /runs``. Best-effort: a
-        persistence failure must never break the turn.
+        Returns:
+            The reply of the turn, with what becomes of the task (BB-761).
         """
+        note_turn(self, turn_id)
         suspend = getattr(self.loop, "last_suspend", None)
         if suspend is None or not self._session_id or not is_kept(self.surface):
-            return
-        try:
-            import uuid as _uuid
-
-            from hachi.core.events import RUN_SUSPENDED, now_iso
-            from hachi.core.runtime.state import RunState, RunStatus, WaitCondition, WaitKind
-            from hachi.core.runtime.waits import get_wait_registry
-
-            now = now_iso()
-            try:
-                kind = WaitKind(suspend.wait_kind)
-            except ValueError:
-                # Unknown wait_kind from the model → safest default is human approval.
-                kind = WaitKind.USER
-            wait = WaitCondition(kind=kind, key=suspend.wait_key, created_at=now)
-            run = RunState(
-                run_id=str(_uuid.uuid4()),
-                session_id=self._session_id,
-                status=RunStatus.WAITING,
-                wait=wait,
-                # resume_cursor=0: a warm wake resumes the still-live in-memory session.
-                # Precise cursor + cold-start replay are the separate deferred resume work.
-                resume_cursor=0,
-                payload={"reason": suspend.reason, "turn_id": turn_id},
-                updated_at=now,
-            )
-            with open_run_state_store() as _run_store:
-                _run_store.upsert(run)
-            if kind is WaitKind.TIME and self._job_queue is not None:
-                self._job_queue.enqueue(timed_wake_job(run, wait.key))
-            get_wait_registry().arm(run.run_id, wait)
-            self._emit_event(
-                RUN_SUSPENDED,
-                {
-                    "run_id": run.run_id,
-                    "session_id": self._session_id,
-                    "turn_id": turn_id,
-                    "wait_kind": kind.value,
-                    "wait_key": suspend.wait_key,
-                    "reason": suspend.reason,
-                },
-            )
-        except Exception:
-            logger.warning("failed to persist suspended run for turn %s", turn_id, exc_info=True)
+            return reply
+        if is_task_canceled():
+            return "[CANCELLED]"  # The task can't begin to wait again (BB-771).
+        return reply + save_wait(self, turn_id, suspend)
 
     def _daily_cap_exceeded(self) -> str | None:
         """Return a reason string if today's rolling spend cap is hit, else ``None``.
@@ -1527,7 +1513,7 @@ class AgentSession(TurnRewindMixin):
             self._emit_event(BUDGET_EXCEEDED, {"reason": daily_cap_reason})
             return self._complete_turn(turn_id, f"[BUDGET LIMIT REACHED] {daily_cap_reason}")
 
-        self._memory_snapshot = self._build_frozen_snapshot()
+        new_facts = self._refresh_memory_block()
 
         # 2. Recall for this message. The previous turn's prefetch embeds new facts ahead of
         #    time, and its result stands in when the search for this message fails.
@@ -1555,6 +1541,7 @@ class AgentSession(TurnRewindMixin):
                     memory_dir=getattr(self.memory, "memory_dir", None)
                     or get_hachi_paths().memory_dir,
                     existing_recall=recall_block,
+                    own_session=self._session_id,
                 )
                 if _graph_section:
                     recall_block += _graph_section
@@ -1564,6 +1551,8 @@ class AgentSession(TurnRewindMixin):
                     turn_id,
                     exc_info=True,
                 )
+
+        recall_block += new_facts
 
         # 4. Create immutable TurnContext
         # The turn's prompt lives here; loop.base_system_prompt is never mutated
@@ -1594,12 +1583,13 @@ class AgentSession(TurnRewindMixin):
         # 5b. If the loop suspended this turn, persist a durable WAITING run + arm its wait
         #     condition. This gives the wake/recover/sweep subsystem and
         #     GET /runs their inputs. No-op on a normal turn.
-        self._persist_suspended_run_if_any(turn_id=turn_id)
+        response = self._persist_suspended_run_if_any(turn_id=turn_id, reply=response)
 
         # 6. Queue prefetch for the NEXT turn
         self._enqueue_prefetch_job(user_input, turn_id)
 
         # 7. Log messages to session store (non-critical, fire-and-forget)
+        unsaved = ""
         if self._session_store and self._session_id:
             try:
                 used = getattr(self.loop, "last_tool_calls", None)
@@ -1618,11 +1608,12 @@ class AgentSession(TurnRewindMixin):
                         "messages_written": 2 if is_kept(surface) else 0,
                     },
                 )
-            except Exception:
-                # Log session log failures instead of swallowing them.
+            except Exception as exc:
                 logger.warning(
                     "_chat_impl: failed to log turn %s to session store", turn_id, exc_info=True
                 )
+                unsaved = note_unsaved(surface, response, exc)
+                self._emit_event("text_delta", {"text": unsaved})
 
             # Save the session's totals once more, with what a tool or a sub-agent spent
             # after the last call, and work out what this turn used.
@@ -1660,7 +1651,7 @@ class AgentSession(TurnRewindMixin):
                 response=response or "",
                 # The id of a past message, not its text, which is deleted with its session.
                 recalled=[
-                    {"content": item.text if item.source in {"fact", "session"} else item.id}
+                    {"content": item.text if item.source == "fact" else item.id}
                     for item in recalled
                 ],
                 turn_cost_usd=_turn_cost_usd,
@@ -1682,7 +1673,7 @@ class AgentSession(TurnRewindMixin):
                 else:
                     self._enqueue_title_job(self._session_id, user_input, response or "")
 
-        return self._complete_turn(turn_id, response)
+        return self._complete_turn(turn_id, response + unsaved)
 
     def _complete_turn(self, turn_id: str, response: str) -> str:
         """Report the end of a turn, and return its *response*."""
@@ -1773,7 +1764,15 @@ class AgentSession(TurnRewindMixin):
                         exc_info=True,
                     )
 
-        # Shut down the browser worker thread + headless browser if one was started.
+        self._close_browser()
+        self.integrations.shutdown()
+        if has_ended:  # Another agent that carries it on writes to the same event log (BB-580).
+            self._emit_event(
+                SESSION_SHUTDOWN, {"session_id": self._session_id, "timestamp": now_iso()}
+            )
+
+    def _close_browser(self) -> None:
+        """Shut down the browser worker thread and the headless browser if one was started."""
         browser = getattr(self, "_browser_controller", None)
         if browser is not None:
             try:
@@ -1781,12 +1780,6 @@ class AgentSession(TurnRewindMixin):
             except Exception:
                 # Log browser shutdown failures instead of swallowing them.
                 logger.warning("shutdown: failed to close browser controller", exc_info=True)
-
-        self.integrations.shutdown()
-        if has_ended:
-            self._emit_event(
-                SESSION_SHUTDOWN, {"session_id": self._session_id, "timestamp": now_iso()}
-            )
 
 
 # ==========================================
@@ -2415,6 +2408,15 @@ def _save_missing_episodes(provider: MemoryProvider, store: SessionStore) -> Non
         logger.warning("Could not save the digests of earlier conversations", exc_info=True)
 
 
+def _set_up_integrations(skill_engine: SkillEngine) -> tuple[IntegrationRuntime, int]:
+    """Return the direct integrations that the skill files declare, and how many are ready."""
+    integrations = IntegrationRuntime()
+    for node in skill_engine.get_nodes_by_role("env"):
+        integrations.load_env_node(node)
+    nodes = skill_engine.get_nodes_by_role("integration")
+    return integrations, sum(1 for node in nodes if integrations.setup_integration(node))
+
+
 def boot_agent(
     on_event: Callable[..., None] | None = None,
     on_permission_request: Callable[[PermissionRequest], PermissionDecision] | None = None,
@@ -2497,8 +2499,6 @@ def boot_agent(
     # 0. Inspect pre-boot settings.toml / device-permissions.og before ensure_workspace()
     # writes default settings.toml so an existing .og file is never silently escalated.
     permissions_file = get_workspace_dir() / "device-permissions.og"
-    from hachi.core.config._permission_tier import write_missing_permissions
-
     write_missing_permissions(permissions_file)
     permissions = permissions_in_force(permissions_file)
     gate = permissions.gate
@@ -2646,15 +2646,7 @@ def boot_agent(
     )
 
     # 3. Initialize the Integration Runtime (direct SMTP/HTTP connections)
-    integrations = IntegrationRuntime()
-    integration_count = 0
-
-    for node in skill_engine.get_nodes_by_role("env"):
-        integrations.load_env_node(node)
-
-    for node in skill_engine.get_nodes_by_role("integration"):
-        if integrations.setup_integration(node):
-            integration_count += 1
+    integrations, integration_count = _set_up_integrations(skill_engine)
 
     emit_runtime_event(
         BOOT_PROGRESS,
@@ -2918,6 +2910,14 @@ def boot_agent(
     deps = _make_deps()
     registrar = ToolRegistrar()
     registration_results = registrar.install(TOOL_SPECS, deps)
+    raw_mcp = config.get("mcp_servers")
+    disabled_mcp = {
+        str(name)
+        for name, entry in (raw_mcp.items() if isinstance(raw_mcp, dict) else ())
+        if isinstance(entry, dict) and not entry.get("enabled", True)
+    }
+    for name in disabled_mcp:  # One can still run for the chats that had it before.
+        mcp_manager.unregister_server_tools(name, tool_registry)
     browser_controller = registration_results.get("browser")
 
     # Register native capability tools lazily, with setup stubs for incomplete states.

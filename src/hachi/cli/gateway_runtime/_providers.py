@@ -12,7 +12,6 @@ from hachi.core.config import ResolvedConfig, load_effective_config
 from hachi.core.llm import today_utc_str
 from hachi.core.providers.registry import ProviderRegistry
 from hachi.core.sessions import SessionStore
-from hachi.gateway.control_plane import GatewayProtocolError
 from hachi.gateway.spend_caps import find_caps_in_force
 
 if TYPE_CHECKING:
@@ -96,16 +95,15 @@ class _ProvidersMixin(_RuntimeBase):
         runtime event payload today. The ``inT`` field is always 0 and ``out``
         carries the full token delta. Update when the event payload is enriched.
         """
-        # Pick the agent: prefer explicit session_id, fall back to the last one opened.
         with self._agents_lock:
             agent: AgentSession | None
-            if session_id and session_id in self._agents:
-                agent = self._agents[session_id]
-            else:
+            if session_id:
+                agent = self._agents.get(session_id)
+            else:  # The chat that was opened last.
                 agent = next(reversed(self._agents.values()), None)
 
         if agent is None:
-            return _empty_spend_payload()
+            return self._saved_spend(session_id) if session_id else _empty_spend_payload()
 
         events = agent.snapshot_runtime_events(limit=500)
 
@@ -213,6 +211,35 @@ class _ProvidersMixin(_RuntimeBase):
             "cumulative_usd": cumulative_usd,
         }
 
+    def _saved_spend(self, session_id: str) -> dict[str, Any]:
+        """Return the totals of a chat without an agent, because it rests or has ended (BB-712).
+
+        Its turns and compactions aren't saved, and neither is which model used how much.
+        """
+
+        def _read(store: SessionStore) -> dict[str, Any] | None:
+            saved = store.links.find(session_id)
+            return store.get_session(saved.saved_id) if saved else None
+
+        chat = self._with_session_store(_read, create_if_missing=False)
+        if chat is None:
+            return _empty_spend_payload()
+        cost, tokens = round(float(chat["total_cost_usd"] or 0), 6), int(chat["total_tokens"] or 0)
+        split = {"input_tokens": 0, "output_tokens": 0}
+        name = {"name": chat["model"], "model": chat["model"], "color": ""}
+        return {
+            "turns": [],
+            "tidies": [],
+            "models": [{**name, "tokens": tokens, **split, "cost": cost, "cost_usd": cost}],
+            "modalities": _build_modalities(cost),
+            "session": {
+                "session_id": session_id,
+                "cost_usd": cost,
+                "turns": int(chat["total_turns"] or 0),
+            },
+            "cumulative_usd": round(float(self.get_spend_daily()["spent_usd"] or 0), 6),
+        }
+
     def get_spend_daily(self) -> dict[str, Any]:
         """Return today's accumulated spend plus the caps in force (GET /spend/daily).
 
@@ -244,17 +271,14 @@ class _ProvidersMixin(_RuntimeBase):
         from hachi.core.security import create_default_secret_store
 
         store = create_default_secret_store()
-        try:
-            store.set(
-                f"{self._CRED_PREFIX}{name}",
-                value,
-                metadata={
-                    "name": f"{self._CRED_PREFIX}{name}",
-                    "labels": {"source": "cred-manager"},
-                },
-            )
-        except RuntimeError as exc:
-            raise GatewayProtocolError(f"secret backend unavailable: {exc}") from exc
+        store.set(
+            f"{self._CRED_PREFIX}{name}",
+            value,
+            metadata={
+                "name": f"{self._CRED_PREFIX}{name}",
+                "labels": {"source": "cred-manager"},
+            },
+        )
         return {"ok": True, "name": name}
 
     def list_secret_names(self) -> dict[str, Any]:
