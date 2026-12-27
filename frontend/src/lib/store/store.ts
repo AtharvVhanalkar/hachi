@@ -328,6 +328,7 @@ interface Actions {
   /** Retry the last failed turn IN PLACE: re-sends the last prompt and reuses the
    *  failed assistant bubble instead of appending a duplicate "you" message. */
   retryLastMessage: () => void;
+  retryMessage: (messageId: number) => void;
   sendMessage: (text: string) => void;
   stopStreaming: () => void;
   setComposer: (v: string) => void;
@@ -830,7 +831,13 @@ export const useStore = create<State & Actions>()(
         },
         alwaysApproval: (id) => {
           resolveApproval(id, 'always allowed', 'var(--hachi-success)');
-          toast("Saved. Hachi won't ask again for this", 'success');
+          const isLive = get().dataMode === 'live';
+          toast(
+            isLive
+              ? "Allowed. Hachi won't ask again for this in this session"
+              : "Saved. Hachi won't ask again for this",
+            'success',
+          );
         },
         declineApproval: (id) => {
           resolveApproval(id, 'declined', 'var(--hachi-danger)');
@@ -1283,50 +1290,29 @@ export const useStore = create<State & Actions>()(
         },
 
         retryLastMessage: () => {
-          // Find the last user prompt and the trailing (failed) assistant bubble.
-          const msgs = get().messages;
-          let youText: string | null = null;
-          let rewindTo: string | undefined;
-          let hachiId: number | null = null;
-          for (let i = msgs.length - 1; i >= 0; i -= 1) {
-            if (hachiId === null && msgs[i].role === 'hachi') hachiId = msgs[i].id;
-            if (msgs[i].role === 'you') {
-              youText = msgs[i].text;
-              rewindTo = msgs[i].rewindTo;
-              break;
-            }
+          const last = [...get().messages].reverse().find((m) => m.role === 'hachi');
+          if (last) get().retryMessage(last.id);
+        },
+
+        // Send the question of a failed reply again. The same reply shows the new answer.
+        retryMessage: (messageId) => {
+          const { messages, dataMode } = get();
+          const index = messages.findIndex((m) => m.id === messageId);
+          const question = messages[index - 1];
+          if (question?.role !== 'you') return;
+          if (dataMode === 'live') {
+            set({ inContext: null });
+            const { text, rewindTo } = question;
+            const attachmentIds = messages[index].replyTurn?.attachmentIds;
+            void startTaskLive(text, messageId, attachmentIds, { rewindTo });
+            return;
           }
-          if (!youText || hachiId === null) return;
-          const retryHachiId = hachiId;
-          // Reset the failed assistant bubble IN PLACE. Appending a new you/hachi pair
-          // was the source of the duplicated user message on retry.
-          set((s) => ({
-            streaming: true,
-            inContext: null,
-            messages: s.messages.map((m) =>
-              m.id === retryHachiId ? { ...m, text: '', error: false, cards: [] } : m,
+          // Mock mode has no live gateway to resend against, so only clear the error.
+          set({
+            messages: messages.map((m) =>
+              m.id === messageId ? { ...m, text: '', error: false, cards: [] } : m,
             ),
-          }));
-          if (get().dataMode === 'live') {
-            startTaskLive(youText, retryHachiId, [], { rewindTo }).catch(() => {
-              set((s) => ({
-                streaming: false,
-                messages: s.messages.map((m) =>
-                  m.id === retryHachiId
-                    ? {
-                        ...m,
-                        text: m.text || 'Something went wrong. Please try again.',
-                        error: true,
-                      }
-                    : m,
-                ),
-              }));
-              toast('Send failed. Please try again', 'blocked');
-            });
-          } else {
-            // Mock mode has no live gateway to resend against, so only clear the error.
-            set({ streaming: false });
-          }
+          });
         },
 
         sendMessage: (text) => get().startTask(text),
@@ -1389,7 +1375,6 @@ export const useStore = create<State & Actions>()(
 
           if (get().dataMode === 'live') {
             void allowLeashLive(true);
-            toast("Allowed. Hachi won't ask again for this in this session", 'success');
             return;
           }
 
@@ -1402,7 +1387,6 @@ export const useStore = create<State & Actions>()(
           // Live mode: abort stream (user declined permission)
           if (get().dataMode === 'live') {
             void denyLeashLive();
-            toast('Stayed put. Hachi is resting', 'success');
             return;
           }
 
@@ -1633,7 +1617,6 @@ export const useStore = create<State & Actions>()(
               runLines: [...s.runLines, { text: '✓ allowed, continuing', tone: 'success' }],
             }));
             void allowLeashLive();
-            toast('On it. Hachi is working', 'working');
             return;
           }
 
@@ -1659,7 +1642,6 @@ export const useStore = create<State & Actions>()(
               ],
             }));
             void allowLeashLive(true);
-            toast("Allowed. Hachi won't ask again for this in this session", 'success');
             return;
           }
 
@@ -1690,7 +1672,6 @@ export const useStore = create<State & Actions>()(
               })),
             });
             void denyLeashLive();
-            toast('Stayed put. Hachi is resting', 'success');
             return;
           }
 

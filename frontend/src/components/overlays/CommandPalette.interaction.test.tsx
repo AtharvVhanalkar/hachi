@@ -203,7 +203,7 @@ describe('Command palette', () => {
       fireEvent.keyDown(search, { key: 'Enter' });
 
       expect(navigated).toHaveBeenCalledWith({
-        to: '/conversation',
+        to: '/',
         search: { session: 'saved-7' },
       });
       expect(localStorage.getItem('hachi.palette.recents')).toBeNull();

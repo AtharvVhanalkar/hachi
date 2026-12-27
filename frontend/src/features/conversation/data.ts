@@ -1,12 +1,12 @@
 import { ApiError, apiGet, apiSend } from '../../lib/data/client';
 import {
-  abortSseLive,
+  getLiveSessionId,
   loadSessionMessages,
   loadSessions,
   newSessionLive,
-  readLiveSessionId,
   startTaskLive,
 } from '../../lib/data/domains/chat';
+import { isUnfinished } from '../../lib/data/domains/chatTranscript';
 import type { components } from '../../lib/data/schema';
 import type { ChatMessage } from '../../lib/data/types';
 import { capMessages, nextId, useStore } from '../../lib/store/store';
@@ -92,7 +92,7 @@ export async function deleteConversation(sessionId: string, forgetsFacts: boolea
  * and the gateway knows which saved id belongs to it (BB-472).
  */
 async function isOpenConversation(sessionId: string): Promise<boolean> {
-  const liveId = readLiveSessionId();
+  const liveId = getLiveSessionId();
   if (liveId === null || liveId === sessionId) return liveId !== null;
   try {
     const live = await apiGet<{ session_id?: string }>(sessionPath(liveId));
@@ -114,7 +114,8 @@ export function editMessage(messageId: number, text: string): Promise<void> {
   const index = messages.findIndex((m) => m.id === messageId);
   const turn = index >= 0 ? messages[index].turn : undefined;
   const edited = text.trim();
-  if (!turn || streaming || !edited) return Promise.resolve();
+  const isBusy = streaming || messages.some(isUnfinished);
+  if (!turn || isBusy || !edited) return Promise.resolve();
 
   const youId = nextId();
   const hachiId = nextId();
@@ -157,7 +158,6 @@ function restoreUnchanged(
     refusal?.code === 'turn_not_found'
       ? before.map((m, i) => (i <= editedIndex && m.turn ? { ...m, turn: undefined } : m))
       : before;
-  abortSseLive();
   hydrate({ messages: restored, streaming: false });
   showToast(refusal ? refusal.message : SESSION_ENDED_MESSAGE, 'blocked');
   return true;
