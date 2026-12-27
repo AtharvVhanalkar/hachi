@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,20 +18,31 @@ from hachi.gateway.turn_endings import ending_fields
 from hachi.gateway.turns import ChatHandler, TurnRequest
 
 if TYPE_CHECKING:
+    from hachi.core.llm import Message
     from hachi.gateway.saved_sessions import SavedSessions
     from hachi.jobs.queue import JobQueue
 
 PROTOCOL_VERSION = "1.0"
+DEFAULT_MAX_PROMPT_CHARS = 100_000
 
 
 @dataclass(frozen=True)
 class ConnectRequest:
-    """A client's request to open a gateway session."""
+    """A client's request to open a gateway session.
+
+    Attributes:
+        client_id: The client's name for itself.
+        surface: Where the session's messages come from.
+        protocol_version: The version of the gateway protocol that the client speaks.
+        capabilities: What the client can do.
+        history: The conversation so far, when the client keeps it instead of Hachi.
+    """
 
     client_id: str
     surface: str
     protocol_version: str
     capabilities: tuple[str, ...] = ()
+    history: tuple[Message, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -186,7 +197,7 @@ class GatewayControlPlane:
         # Tavily live reload
         reload_search_tools: Callable[[], dict[str, Any]] | None = None,
         max_active_sessions: int = 100,
-        max_prompt_chars: int = 100_000,
+        max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     ) -> None:
         self._readiness_probe = readiness_probe or (lambda: (True, []))
         self._on_connect = on_connect
@@ -269,7 +280,7 @@ class GatewayControlPlane:
         self._connections_lock = threading.Lock()
         self._lifecycle = SessionLifecycleState()
         self._max_active_sessions = max(1, max_active_sessions)
-        self._max_prompt_chars = max(1, max_prompt_chars)
+        self.max_prompt_chars = max(1, max_prompt_chars)
         self.job_queue: JobQueue | None = None
         self._wake_queue_provider: Callable[[], JobQueue | None] | None = None
         self._wake_cleanup: Callable[[], None] | None = None
@@ -334,7 +345,24 @@ class GatewayControlPlane:
         surface: str,
         capabilities: list[str] | tuple[str, ...] | None = None,
         protocol_version: str = PROTOCOL_VERSION,
+        history: Sequence[Message] = (),
     ) -> dict[str, Any]:
+        """Open a session, which boots its agent when a runtime is attached.
+
+        Args:
+            client_id: The client's name for itself.
+            surface: Where the session's messages come from.
+            capabilities: What the client can do.
+            protocol_version: The version of the gateway protocol that the client speaks.
+            history: The conversation so far, when the client keeps it instead of Hachi.
+
+        Returns:
+            The session's id, and what the gateway can do.
+
+        Raises:
+            GatewayProtocolError: If the request is malformed, or there is no room for
+                another session.
+        """
         normalized_client_id = client_id.strip()
         normalized_surface = surface.strip()
         capabilities_raw = list(capabilities or [])
@@ -355,6 +383,7 @@ class GatewayControlPlane:
             surface=normalized_surface,
             protocol_version=protocol_version,
             capabilities=tuple(capabilities_raw),
+            history=tuple(history),
         )
 
         with self._connections_lock:
@@ -487,9 +516,9 @@ class GatewayControlPlane:
             )
         if not normalized_prompt:
             raise GatewayProtocolError("prompt is required")
-        if len(prompt) > self._max_prompt_chars:
+        if len(prompt) > self.max_prompt_chars:
             raise GatewayProtocolError(
-                f"prompt exceeds max length of {self._max_prompt_chars} characters"
+                f"prompt exceeds max length of {self.max_prompt_chars} characters"
             )
 
         req = ChatRequest(session_id=normalized_session_id, prompt=normalized_prompt)
@@ -507,17 +536,12 @@ class GatewayControlPlane:
         }
 
     def get_or_create_session(
-        self, session_key: str = "__default__", *, owner_token_hash: str | None = None
+        self, session_key: str, *, owner_token_hash: str | None = None
     ) -> str:
         """Return the session_id for ``session_key``, creating it if necessary.
 
-        Extracted from ``complete_chat`` so the streaming path can obtain the
-        session_id before launching a background turn, enabling event polling
-        while the turn runs.
-
         Args:
-            session_key: The facade key (e.g. ``f"{channel}:{sender}"`` or the
-                OpenAI-compat chat id) mapped to a real session_id.
+            session_key: Names the conversation, such as ``f"{channel}:{sender}"``.
             owner_token_hash: sha256 hex-digest of the caller's bearer
                 token, stamped as the owner the first time this session_key is
                 created, exactly like the normal ``POST /sessions`` route
@@ -539,6 +563,8 @@ class GatewayControlPlane:
                 session_id = created["session_id"]
                 with self._connections_lock:
                     self._api_sessions[session_key] = session_id
+                # Stamp ownership immediately, mirroring the /sessions create route;
+                # the sessions of channel senders must not be ownerless.
                 if owner_token_hash is not None:
                     self.set_session_owner(session_id, owner_token_hash)
         assert session_id is not None, "session_id must be set after get_or_create_session"
@@ -548,15 +574,14 @@ class GatewayControlPlane:
         self,
         prompt: str,
         *,
-        session_key: str = "__default__",
+        session_key: str,
         owner_token_hash: str | None = None,
     ) -> dict[str, Any]:
         """Run a prompt through an auto-managed session keyed by ``session_key``.
 
-        Powers stateless-looking facades (OpenAI-compatible endpoint, channel
-        webhooks) that don't manage sessions themselves: the first call for a key
-        creates a session (booting an agent via on_connect), subsequent calls
-        reuse it so the conversation keeps continuity.
+        For channels, which don't manage sessions themselves: the first call for a key
+        creates a session (booting an agent via on_connect), and later calls reuse it,
+        so each sender has one conversation.
 
         Args:
             prompt: The user's message.

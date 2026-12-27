@@ -12,10 +12,11 @@ from fastapi import APIRouter, HTTPException, Query, Request, params
 from fastapi.responses import StreamingResponse
 
 from hachi.core.runtime.forgetting import forget_taught_facts, open_stores
-from hachi.core.security import person_attached, truncate_guarded
+from hachi.core.security import person_attached
 from hachi.gateway._session_lifecycle import InFlightIdempotencyGate
 from hachi.gateway._startup import resolve_thread_limiter
-from hachi.gateway.control_plane import GatewayControlPlane
+from hachi.gateway.attached_files import add_attached_files
+from hachi.gateway.control_plane import DEFAULT_MAX_PROMPT_CHARS, GatewayControlPlane
 from hachi.gateway.schemas.memory import TaughtFactItem, TaughtFactList
 from hachi.gateway.schemas.sessions import (
     AlwaysAllowRequest,
@@ -39,57 +40,14 @@ _log = logging.getLogger(__name__)
 def _build_augmented_prompt(
     prompt: str,
     attachment_ids: list[str],
+    max_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     *,
     caller_hash: str | None = None,
 ) -> str:
-    """Append caller-accessible file-attachment context blocks to *prompt*."""
+    """Append those attached files to *prompt* that the caller may use, if there are any."""
     if not attachment_ids:
         return prompt
-    try:
-        from hachi.core.config import get_hachi_paths
-        from hachi.core.sessions import ATTACHED_FILE
-        from hachi.core.storage import FileMetaStore, LocalStorageProvider
-
-        paths = get_hachi_paths()
-        meta_store = FileMetaStore(paths.files_db, defer_init=True)
-        storage = LocalStorageProvider(paths.blobs_dir)
-
-        capped_ids = attachment_ids[:5]  # cap at 5 attachments per turn
-        accessible_metas = meta_store.get_accessible_many(capped_ids, caller_hash)
-        parts: list[str] = []
-        for file_id in capped_ids:
-            try:
-                meta = accessible_metas.get(file_id)
-                if meta is None:
-                    continue
-                # Attachment blocks below are injected into the model's context.
-                # prose: off
-                if meta.media_type.startswith("image/"):
-                    blob_path = str(paths.blobs_dir / file_id)
-                    parts.append(
-                        f"[Attached image: {meta.name}]\n"
-                        f"(Use the view_image tool with path: {blob_path})"
-                    )
-                elif meta.extracted_text_ref:
-                    try:
-                        with storage.open(meta.extracted_text_ref) as f:
-                            text = f.read().decode("utf-8", errors="replace")
-                        shown = truncate_guarded(text, 4096)
-                        parts.append(f"{ATTACHED_FILE}{meta.name}]\n{shown}")
-                    except Exception:
-                        parts.append(f"[Attached file: {meta.name} — extraction pending]")
-                else:
-                    parts.append(
-                        f"[Attached file: {meta.name} ({meta.media_type})] — no extracted text yet"
-                    )
-                # prose: on
-            except Exception:
-                continue
-        if not parts:
-            return prompt
-        return prompt.rstrip() + "\n\n" + "\n\n".join(parts)
-    except Exception:
-        return prompt
+    return add_attached_files(prompt, attachment_ids, max_chars, caller_hash)
 
 
 def build_sessions_router(
@@ -249,6 +207,7 @@ def _add_message_routes(
             augmented = _build_augmented_prompt(
                 payload.prompt,
                 payload.attachment_ids,
+                control_plane.max_prompt_chars,
                 caller_hash=caller_hash,
             )
             request_turn = TurnRequest(

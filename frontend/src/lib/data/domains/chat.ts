@@ -32,7 +32,10 @@ import type { ActionCard, Session } from '../types';
 import * as budgetNotice from './budget_notice';
 import * as recovery from './chat_recovery';
 import { isFromStoppedTurn, requestStop } from './chat_stop';
+import { splitSentMessage } from './messageAttachments';
 import { loadDailySpend } from './spend';
+
+export { splitSentMessage as extractInjectedAttachments };
 
 // ============================================================
 // 1. Module-level session id, persisted to sessionStorage
@@ -1221,8 +1224,7 @@ export function reconstructMessagesFromEvents(events: GatewayEventRecord[]): {
           typeof payload.user_text === 'string' && payload.user_text
             ? payload.user_text
             : '(message)';
-        const { text: userText, attachments: injectedAttachments } =
-          extractInjectedAttachments(rawUserText);
+        const { text: userText, attachments: injectedAttachments } = splitSentMessage(rawUserText);
         const youId = Date.now() + reconstructed.length;
         const hachiId = youId + 1;
         reconstructed.push(
@@ -1591,7 +1593,7 @@ export async function loadSessionMessages(
     const role = m.role === 'user' ? ('you' as const) : ('hachi' as const);
     const rawText = typeof m.content === 'string' ? m.content : '';
     if (role === 'you') {
-      const { text, attachments: injected } = extractInjectedAttachments(rawText);
+      const { text, attachments: injected } = splitSentMessage(rawText);
       result.push({
         id: baseId++,
         role,

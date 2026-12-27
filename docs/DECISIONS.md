@@ -2766,6 +2766,53 @@ Why.
 A turn can send, pay, or delete, and Hachi can't know how far it got.
 A stored text would be one more copy that deleting a conversation has to find (BB-402).
 The job queue runs one job at a time, runs a job again after a restart or an error, and keeps its payload, which is the opposite of what a chat message needs.
+
+## Let the gateway run the schedules, and never repeat a run that has started (2026-12-23)
+
+Found.
+The first chat's session ran the schedules, in that chat, so they needed an open chat and stopped with it (BB-406, BB-407).
+A crash repeated a run with everything it had sent (BB-409).
+
+Decided.
+`ScheduleService` (`src/hachi/gateway/schedule_service.py`) belongs to the gateway, and the `--repl` session has one too.
+Each run gets a new agent, and the runs of a schedule share one saved conversation that the agent doesn't read.
+The caps for one session count for each run, and the daily cap counts all of them.
+A run is claimed in the file before it starts, and its process holds an operating system lock until it ends.
+A run that a crash or a stop ended is recorded as interrupted and isn't repeated, even if it had done nothing yet.
+Deleting a schedule stops its run.
+"Run now" does the same, with or without an open chat.
+
+Why.
+A person who schedules a task expects it to run without them.
+With a conversation per run, a job that runs every five minutes would bury the chats.
+An earlier run in the context costs tokens and can mislead the next one.
+Hachi can't know what a run did before a crash, and a message sent twice is worse than one that a person has to send again.
+A lock in the operating system needs no timeout, so a long run isn't taken for a dead one.
+
+## Give each request of the OpenAI-compatible API its own agent, and keep nothing of it (2026-12-23)
+
+Found.
+`/v1/chat/completions` kept conversations on the server, which OpenAI's protocol doesn't do.
+Requests that weren't streamed shared one conversation, and each streamed request left a session behind (BB-412, BB-413).
+No earlier entry decided this.
+"Issue 12" above only counts these sessions among the ones that leave empty rows.
+
+Decided.
+A request is a session of its own: it starts from the messages that the client sent, runs one turn, and is closed and shut down.
+Hachi saves none of its messages, no title, no digest, no facts from its text, and no entry in the interaction log, and it doesn't appear in the conversation list.
+Its cost stays in the daily spending, and what the agent does on purpose stays too, such as a fact it saves with a memory tool.
+The session caps apply to each request, and the daily cap to all of them.
+Every message is the client's own text: an app's system message is a labeled message of the user, never a part of Hachi's system prompt, and a request still has nobody who can approve an action.
+Hachi doesn't summarize a long conversation.
+If it is too long for the model, the provider's error reaches the client.
+Channels keep one conversation per sender, because a chat app sends only the new message.
+
+Why.
+The client has the conversation, shows it, and sends it again, so a copy in Hachi would be a second one that nobody asked for, with one entry per request.
+A program's requests would also fill the memory with facts and digests of other people's text.
+Booting an agent takes about 25 ms and a whole request about 45 ms besides the model, so a pool of agents isn't worth its state.
+Local MCP servers start with each agent, which adds the time that they need to answer.
+If that becomes a problem, share the servers and not the agents.
 ## Let a send rewind the conversation to just before an earlier turn (2026-12-23)
 
 Found.

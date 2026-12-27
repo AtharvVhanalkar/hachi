@@ -208,6 +208,7 @@ Turning one off allows nothing that the tier asks about or refuses.
 
 A change in the web UI applies to open sessions too, once the turn that is running ends.
 When nobody can answer, such as in `hachi run`, a schedule, a sub-agent, or a channel, Hachi refuses the action.
+The refusal names the setting and this file, and `hachi schedule show <id>` shows it for a schedule's last runs.
 To let a schedule send messages or delete files in the `"unrestricted"` tier, turn the setting off.
 
 `network_egress` covers messages, email, calendar entries and other changes in the accounts you connected, filling in a web page, a schedule that posts to a webhook, and commands such as `curl -d`, `scp`, and `git push`.
@@ -308,6 +309,14 @@ Sub-agents count toward the session, turn, and daily caps of the session that st
 | `storage_backend` | str | `"local"` | Storage backend (`"local"` is the only active impl) |
 | `scan_hook` | str | `"noop"` | Malware scan policy: `"noop"` (marks uploads `unscanned`), `"clamav"` (local `clamscan`), or `"reject"` (quarantines all uploads). Unknown or unavailable hooks fail closed with HTTP 503 |
 
+You can attach up to 5 files to a message, or name a file by its path.
+Hachi reads any text file, whatever its name, and looks at PNG, JPEG, GIF, and WebP pictures.
+PDF, Word (`.docx`), and Excel (`.xlsx`) files need the [`files` extra](#optional-features-extras).
+If Hachi can't read an attached file, the reason is shown below it before you send the message.
+
+The text of all files of one message can be up to 32,000 characters long.
+If there is more, Hachi is told how much is missing, and reads on in the file with its tools when it needs to.
+
 ### [routing]
 
 | Key | Type | Default | Effect |
@@ -401,14 +410,24 @@ Built-in capabilities: `google`, `notion`, `slack`.
 ### [mcp_servers.\<name\>]
 
 Each sub-table registers one MCP server.
+The web UI saves the servers that you add here, and `hachi mcp add` writes a skill file instead.
+`hachi mcp list` shows both, and `hachi mcp remove <name>` removes either.
 
 | Key | Type | Effect |
 |-----|------|--------|
-| `command` | str | Shell command to launch the server |
+| `transport` | str | `stdio` (default) for a program on this machine, `http` or `sse` for a server with an address |
+| `command` | str | Program that starts a `stdio` server |
 | `args` | list[str] | Arguments passed to `command` |
+| `url` | str | Address of an `http` or `sse` server |
+| `headers` | dict[str,str] | HTTP headers for each request to that address |
 | `env` | dict[str,str] | Extra environment variables |
-| `timeout_s` | float | Connection timeout in seconds (default: 30) |
+| `request_timeout_seconds` | float | How long Hachi waits for each answer (default: 30) |
+| `boot_timeout_seconds` | float | How long the server gets to start (default: 60) |
 | `enabled` | bool | Set to `false` to disable without removing the entry |
+
+A session starts its servers side by side and waits until each has started or failed.
+When a server takes longer than 8 seconds, `hachi run` names it on stderr.
+When a server announces that its tools changed, Hachi asks for the new list after the current tool call or at the start of the next turn.
 
 ## Quick-start example
 
@@ -597,7 +616,7 @@ They are interpreted in the resolved zone and sent with that offset attached, so
 | `HACHI_MAX_TURN_TOKENS` | `0` (off) | Refuse a model call that could take the turn's total tokens past this. |
 | `HACHI_MAX_DAILY_COST_USD` | `0` (off) | Refuse a model call that could take today's estimated spend (UTC) past this (USD). |
 | `HACHI_CHANNEL_RATE_LIMIT` | `30` | Max channel-webhook messages per minute, for each channel and client address. |
-| `HACHI_OPENAI_RATE_LIMIT` | `60` | Max `/v1/chat/completions` requests per minute. |
+| `HACHI_OPENAI_RATE_LIMIT` | `60` | Max `/v1/chat/completions` requests per minute. Each request is a session of its own, so the session caps apply to each one. |
 | `HACHI_CHANNEL_ALLOWLIST` | unset | Comma list of `sender` or `channel:sender` allowed to use the webhook. |
 
 The webhook is `POST /channels/{channel}/inbound`, and your own code or an automation service calls it with the gateway's token.
@@ -667,7 +686,12 @@ Some capabilities ship as optional dependency groups so the base install stays l
 | Extra | Install | Enables |
 |-------|---------|---------|
 | `browser` | `pip install 'hachi-og[browser]'` then `playwright install chromium` | Headless browser tools (`browse_web`, `browser_act`, `browser_screenshot`). Disabled in the `sandbox` permission tier; URLs are validated like other outbound calls. |
+| `files` | `pip install 'hachi-og[files]'` | The text of PDF, Word (`.docx`), and Excel (`.xlsx`) files, both attached and named by path. |
 | `tracing` | `pip install 'hachi-og[tracing]'` | OpenTelemetry tracing. Enable at runtime with `HACHI_TRACING=true` (console exporter); emits spans for LLM and tool calls. No-op when the extra is absent or the flag is unset. |
+
+`pip install` fits an installation in your own Python environment.
+If you used the installer script or `uv tool`, run `uv tool install 'hachi-og[files]'` instead, and with `pipx`, run `pipx install --force 'hachi-og[files]'`.
+Then restart Hachi.
 
 Google/Notion/Slack integrations need no extra install.
 They authenticate over `httpx` (a base dependency) via OAuth (Google) or pasted API tokens (Notion, Slack).
@@ -724,8 +748,31 @@ The daemon writes stdout/stderr to `{state_dir}/gateway.log` (run `hachi doctor 
 
 ### Schedule runner
 
-Once the daemon is running, scheduled tasks fire automatically.
-You can still run due schedules manually:
+Schedules run while a Hachi gateway runs, whether or not a chat is open: the daemon, `hachi serve`, `hachi gateway`, or the terminal UI.
+The `--repl` session runs them too.
+One run goes on at a time, and Hachi looks for due schedules every 30 seconds.
+
+Each run gets an agent of its own, which starts without the history of any chat or earlier run.
+Like a new chat, it can still recall [what Hachi remembers](memory.md) about the task.
+The messages of all runs of a schedule are saved in one conversation, which has the schedule's name.
+
+`hachi schedule show <id>` lists the last runs, why one didn't complete, and the id of the conversation:
+
+| Outcome | Meaning |
+|---------|---------|
+| `completed` | The task ended normally |
+| `refused` | Hachi refused something that the task tried, because of the permissions or an [ask-before setting](#permissionsask_before) |
+| `limit` | A spending, step, or time [limit](#limits) stopped it. The caps for one session count for each run |
+| `failed` | The model or Hachi reported an error |
+| `waiting` | The task waits for something before it can go on |
+| `interrupted` | Hachi stopped or crashed during the run, or you deleted the schedule |
+
+Hachi doesn't repeat an interrupted run, because it may have sent a message already.
+A recurring schedule goes on with its next time.
+When Hachi was off at the time of one or more runs, it catches up with one run.
+
+You can change schedules with `hachi schedule` while the gateway runs.
+You can also run due schedules manually, and a schedule that the gateway is running already is left alone:
 
 ```bash
 hachi schedule run-due

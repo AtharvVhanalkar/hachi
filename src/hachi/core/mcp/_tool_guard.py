@@ -167,7 +167,7 @@ class SseLineParser:
                 msg = json.loads(data_str)
             except json.JSONDecodeError:
                 return None, None
-            if isinstance(msg, dict) and "id" in msg:
+            if isinstance(msg, dict):
                 return None, msg
         return None, None
 

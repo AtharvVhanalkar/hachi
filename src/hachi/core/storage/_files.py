@@ -96,6 +96,9 @@ class FileMeta(BaseModel):
         default=None,
         description="Path to the extracted-text sidecar, relative to blobs_dir.",
     )
+    problem: str | None = Field(
+        default=None, description="Why Hachi can't read the file's text, and what to do about it."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +321,8 @@ def _build_extractor_chain() -> list[ContentExtractor]:
     try:
         import docx  # noqa: PLC0415
 
+        from hachi.core.storage._file_text import read_word_text
+
         class _DocxExtractor:
             def supports(self, media_type: str) -> bool:
                 base = media_type.split(";")[0].strip().lower()
@@ -328,7 +333,7 @@ def _build_extractor_chain() -> list[ContentExtractor]:
 
             def extract(self, data: IO[bytes], media_type: str) -> str:
                 doc = docx.Document(data)
-                return "\n".join(p.text for p in doc.paragraphs)
+                return read_word_text(doc)
 
         chain.append(_DocxExtractor())
         logger.debug("FilePlatform: python-docx extractor registered")
@@ -392,6 +397,7 @@ CREATE TABLE IF NOT EXISTS files (
 
 _FILES_MIGRATIONS: list[tuple[str, str]] = [
     ("scan_status", "TEXT NOT NULL DEFAULT 'unscanned'"),
+    ("problem", "TEXT"),
 ]
 
 
@@ -464,16 +470,17 @@ class FileMetaStore:
         file_id: str,
         status: FileStatus,
         extracted_text_ref: str | None = None,
+        problem: str | None = None,
     ) -> None:
-        """Update *status* (and optionally *extracted_text_ref*) for *file_id*."""
+        """Update *status* and *problem* (and optionally *extracted_text_ref*) for *file_id*."""
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 UPDATE files
-                SET status = ?, extracted_text_ref = COALESCE(?, extracted_text_ref)
+                SET status = ?, extracted_text_ref = COALESCE(?, extracted_text_ref), problem = ?
                 WHERE file_id = ?
                 """,
-                (status, extracted_text_ref, file_id),
+                (status, extracted_text_ref, problem, file_id),
             )
 
 

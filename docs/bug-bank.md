@@ -4723,6 +4723,304 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When you skip something that a person sent, tell them.
   Escape text from outside before it goes to a Rich console.
 - Locked by: `tests/integration/test_chat_channels.py`.
+
+### BB-453: An attached file that Hachi couldn't read was sent without a word
+
+- Symptom: You attached a PDF, a Word file, or a `.log` file in the web UI, and Hachi asked for the file or tried to read a made-up path.
+  Neither you nor the model was told that the file's text was missing, or that PDF and Word files need the `files` extra.
+- Root cause: The type of a file came from the browser, which calls a `.ts` file a video and doesn't know `.log`.
+  A type without a reader and a failed extraction only left a line in the log.
+- Fix: `src/hachi/core/storage/_file_text.py` takes the type from the file's name, reads a file of an unknown type if it holds text, and gives a reason for every file it can't read.
+  The reason is saved in the `problem` column of `files.db`, and it names the command that fits the installation (`install_command`).
+  The web UI shows it below the attachment before you send the message, the model gets it in one line, and `hachi doctor` lists the kinds of files that Hachi can read.
+- Avoid: When a step can't do its work, give the reason to the person and to the model, not only to the log.
+- Locked by: `tests/integration/test_attached_files.py`, `tests/unit/core/storage/test_file_text.py`, `tests/unit/core/config/test_install_command.py`, `tests/unit/cli/test_doctor_readable_files.py`, and `ConversationComposer.attachments.test.tsx`.
+
+### BB-454: The end of a long attachment was missing
+
+- Symptom: Hachi answered from the first page of an attached text file as if it was the whole file.
+- Root cause: The text was cut after 4,096 characters, and nothing told the model how to get the rest.
+  `read_attachment` had no way to start later in the file.
+- Fix: `src/hachi/gateway/attached_files.py` brings in up to 32,000 characters for all files of a message together.
+  Short files come in whole, and long ones share what is left.
+  A note below a cut text says how long the file is, and which call of `read_attachment` reads on.
+  A file over the limit of 5 per message is named too.
+- Avoid: Where you cut text for the model, say how much is missing and how to read it.
+- Locked by: `tests/integration/test_attached_files.py` and `tests/unit/tools/test_reading_long_files.py`.
+
+### BB-455: Your own message showed the text around an attached file
+
+- Symptom: After a turn or a reload, your message in the web UI held the whole text of the attached file, with the warning for the model that surrounds it.
+- Root cause: The web UI only recognized the block of a picture.
+- Fix: `frontend/src/lib/data/domains/messageAttachments.ts` reads every block that the gateway writes, and the message shows your words and the names of the files.
+  It takes blocks only off the end of a message, so your own words stay even if they look like one.
+- Avoid: When the gateway changes what it adds to a message, change `splitSentMessage` with it.
+- Locked by: `messageAttachments.test.ts`.
+
+### BB-456: The agent couldn't read past the start of a file, or read a PDF
+
+- Symptom: `read_file` returned the first 8,000 characters of a file, and the agent fell back to terminal commands for the rest.
+  For a PDF or Word file it returned an error about the encoding.
+- Root cause: The tool had no parameter for a position, and it didn't use the readers that attachments have.
+- Fix: `read_file` and `read_attachment` take `offset` and `limit`, and each part ends with its position and how much is left.
+  `read_file` reads PDF, Word, and Excel files with `extract_text`.
+- Avoid: Give a tool that can cut its result a way to read on, and count the positions in the text that the model sees.
+- Locked by: `tests/unit/tools/test_reading_long_files.py`.
+
+### BB-457: A file that the agent attached never had text
+
+- Symptom: After `attach_file`, `read_attachment` always said to try again after the extraction.
+- Root cause: Only the upload route of the gateway extracted the text.
+- Fix: `attach_file` and the upload route both call `extract_now`.
+- Avoid: When two ways lead to the same store, let both call the same function.
+- Locked by: `tests/unit/tools/test_reading_long_files.py`.
+
+### BB-458: Tables in .docx files were left out
+
+- Symptom: Hachi didn't see the content of a table in a Word file, and didn't say so.
+- Root cause: The reader went through the paragraphs of the document, and a table isn't one.
+- Fix: `read_word_text` goes through paragraphs and tables in their order, with one line for each row.
+- Avoid: Test a document reader with a table, not only with paragraphs.
+- Locked by: `tests/unit/core/storage/test_document_extraction.py`, which the `optional-extras` job in CI runs.
+
+### BB-474: Reading your own attachment needed an approval
+
+- Symptom: You attached a long file, and Hachi asked to read a path that doesn't exist, such as `<current folder>/d386d574...`.
+  In the sandbox tier it couldn't read the rest of the file, or list your attachments.
+- Root cause: `register_file_tools` gave the file's id to `check_path`, which took it for a file in the current folder.
+- Fix: `read_attachment` and `list_attachments` don't ask, because they reach only the files that you attached or allowed Hachi to attach.
+  `attach_file` still checks its path.
+- Avoid: Give a permission check the thing that is accessed, not an id that looks like a path.
+- Locked by: `tests/unit/tools/test_attachment_permissions.py`.
+
+### BB-418: An MCP server that restarted stayed unreachable
+
+- Symptom: After an MCP server with an HTTP address restarted, every call to it failed with a 404 until you opened a new chat.
+  The list of servers still said that it was ready.
+- Root cause: The server gives each client a session id, and a restarted server doesn't know the old one.
+  `HttpTransport` turned the 404 into an ordinary error, stayed "alive", and kept sending the old id.
+- Fix: A 404 to a request with a session id raises `SessionEndedError` and ends the transport.
+  `in_session` starts a new session and sends the request once more, which is safe because the server didn't run it.
+- Avoid: Read what the protocol says about each status, and don't turn all of them into one error text.
+- Locked by: `tests/integration/test_mcp_server_changes.py`.
+
+### BB-419: Hachi never noticed that an MCP server's tools changed
+
+- Symptom: A tool that a server added while a chat was open didn't exist for the model.
+  A tool that it removed was still offered, and calls to it failed.
+- Root cause: The readers dropped every message without an id, so `notifications/tools/list_changed` was lost.
+  A reconnect did fetch the new list, but nothing registered it.
+- Fix: The readers set a flag, and `OfferedTools.follow` fetches and registers the new list after a tool call and at the start of a turn.
+  It uses the code that registers tools at the start, so the names, the untrusted label, and the check for sending are the same.
+- Avoid: When you copy a list from another process, decide how the copy learns about changes.
+- Locked by: `tests/integration/test_mcp_server_changes.py`.
+
+### BB-420: A failed MCP tool looked like a success
+
+- Symptom: A server answered "the record is locked" with `isError`, and the model got that text as the tool's normal result.
+- Root cause: `_call_tool_once` read only the content of the answer.
+- Fix: It raises `ToolFailedError`, so the result reaches the model as an error, with the server's text labeled as untrusted.
+  Such a failure doesn't count against the server's health, because a server that reports it works.
+- Avoid: When you read a reply, look for every field that says how it went.
+- Locked by: `tests/integration/test_mcp_server_changes.py`.
+
+### BB-421: One silent MCP server delayed every start
+
+- Symptom: `hachi run` took 38 seconds with nothing on the screen when a configured server never answered.
+  Two such servers took twice as long.
+- Root cause: `_configure_mcp_servers` started one server after another, and nothing in `hachi run` listened to the events that say so.
+- Fix: The servers start side by side.
+  After 8 seconds, `hachi run` says on stderr which servers it still waits for, and later that it goes on without them.
+- Avoid: When you wait for something outside Hachi, say what you wait for, and don't make independent things wait for each other.
+- Locked by: `tests/unit/gateway/test_mcp_boot.py` and `tests/unit/cli/test_waiting_notice.py`.
+
+### BB-422: A server added in the web UI was missing in open chats and on the command line
+
+- Symptom: With two chats open, only the first got the new server.
+  `hachi mcp list` said that no servers were configured, `hachi mcp remove` didn't find it, and `hachi doctor` didn't count it.
+- Root cause: `register_mcp_server` connected only the first open chat, although each chat has its own connections.
+  The commands read only the skill files, and the web UI writes `settings.toml`.
+- Fix: Every open chat connects, and the answer names the chats that couldn't.
+  Adding a server again ends its old connection first.
+  `configured_servers` in `src/hachi/core/mcp/` lists the servers from both places, and the commands and the agent's `list_mcp_servers` use it.
+- Avoid: When something can be saved in two places, give both a single reader.
+- Locked by: `tests/integration/test_mcp_servers_from_the_web_ui.py`.
+
+### BB-423: The main agent took a cut or missing answer for a whole one
+
+- Symptom: A sub-agent's answer of 3,000 characters reached the main agent as its first 1,000, and nothing said that the rest was missing.
+  An empty answer arrived as "Status: success".
+  Among parallel tasks, one for a role that doesn't exist counted as done.
+- Root cause: `to_orchestrator_string` sliced the answer to keep the main agent's context small.
+  `_finished_status` and `reports_failure` each knew only some of the ways to fail.
+- Fix: A report shows up to 6,000 characters, which fits into the 8,000 that the loop allows for one result.
+  `shorten` adds how many characters are missing.
+  Parallel answers share the 8,000, and the longest are cut first, so their JSON arrives whole.
+  An empty answer and a task that never started are errors.
+- Avoid: When you cut a text that someone will act on, say so in the text.
+- Locked by: `tests/integration/test_delegated_results.py`.
+
+### BB-424: One slow parallel task lost the results of all the others
+
+- Symptom: `delegate_parallel_tasks` with a quick task and one of 130 seconds returned only "Tool execution timed out after 120.0s".
+  With a shorter `timeout_sec`, the slow sub-agent went on after it was reported as timed out, and wrote its file.
+  Tasks that waited for a free place lost that time from their own limit, and those beyond the tenth vanished without a word.
+- Root cause: Three clocks ran without knowing each other: 120 seconds for every tool call, `timeout_sec` for all tasks together, and 120 seconds for each sub-agent.
+  Nothing told a sub-agent that nobody waited for it any more.
+  The worker threads started with an empty context, so a Stop didn't reach them either, and the delegation log didn't know which conversation they belonged to.
+- Fix: The tool asks for the time that it needs with `take_time`, and gets what the turn has left.
+  Each task has its own clock.
+  A task that is given up starts no further model call or tool.
+  The workers run in a copy of the turn's context.
+- Avoid: When a limit surrounds another one, let the inner one end first.
+  A thread that works for a turn needs the turn's context variables.
+- Locked by: `tests/integration/test_delegated_results.py`.
+
+### BB-406: Schedules ran only while the first chat was open
+
+- Symptom: After the daemon started, no schedule ran until somebody opened a chat.
+  Deleting the chat that was opened first, or saving the provider or an ask-before switch, stopped every schedule until a restart, while they still showed as enabled.
+  Without an open chat, the web UI couldn't pause, delete, or run one.
+- Root cause: BB-45 gave the process one runner, but the first session started it and stopped it when it closed.
+  The flag that said "started" stayed set, so no later session started another.
+- Fix: `ScheduleService` belongs to the gateway, which starts it once it serves requests and stops it when it stops.
+  Agents now start and end without a chat, which exposed three more things of this kind.
+  Every agent that started marked the durable runs in progress as crashed, so only the first one in a process does that recovery.
+  The weekly failure report read from the first session's database, which was closed by then, so it opens its own.
+  The worker that serves the job queue while no chat is open knew only one kind of job and failed all others for good, so every worker gets its handlers from `build_job_registry`.
+- Avoid: What the whole process needs belongs to the process, not to the first session that comes along.
+  When you share something between sessions, test what happens after the session that made it closes.
+- Locked by: `tests/integration/test_schedules_in_the_gateway.py`.
+
+### BB-407: A scheduled task read somebody's chat
+
+- Symptom: A schedule ran in the chat that was opened first.
+  The model got that chat's history with the task, the messages appeared in the chat, and the task waited until the chat's turn had ended.
+  Two schedules that `hachi schedule run-due` found due shared one history too.
+- Root cause: The runner called `session.chat` of the session that had started it.
+- Fix: `boot_for_run` starts an agent for each run, and saves its messages in a conversation that belongs to the schedule.
+- Avoid: Work that nobody typed into a chat doesn't run in one.
+  An agent that carries on a conversation reads its history, so clear it when the task doesn't need it.
+- Locked by: `tests/integration/test_schedules_in_the_gateway.py` and `tests/integration/test_schedule_commands.py`.
+
+### BB-408: A schedule that you added next to a running gateway disappeared
+
+- Symptom: `hachi schedule add` said "Scheduled" while the gateway ran, but the job never fired, and minutes later it was gone from `schedules.json`.
+  `hachi schedule remove` said "Removed", but the job went on and came back.
+  This is the other half of BB-45, which covered only sessions in one process.
+- Root cause: `Scheduler` read the file once and wrote its whole copy back after each run.
+  The file lock covered each read and each write, but not the time between them.
+- Fix: Every method of `Scheduler` reads the file again, and a change holds the lock from the read to the write.
+  A damaged file is moved aside first, so the next write doesn't replace it.
+- Avoid: A lock around a read and another around a write protect nothing.
+  Hold one lock from the read to the write, and test with two objects that don't share memory.
+- Locked by: `tests/unit/jobs/test_schedules_in_two_processes.py`.
+
+### BB-409: A schedule ran twice
+
+- Symptom: After a crash or a restart during a run, the whole run was repeated, with the messages that it had sent already.
+  `hachi schedule run-due` next to a running gateway ran a job that the gateway was running.
+- Root cause: A run was written down only after it had ended.
+  Until then, the schedule looked due to every process and to the next start.
+- Fix: A run is claimed in `schedules-runs.json` before it starts, and its process holds an operating system lock for as long as the run goes on.
+  When the lock is free but the run never ended, its process died: the run is recorded as interrupted, and the schedule goes on with its next time.
+- Avoid: Write down that something with side effects starts, before it starts.
+  A run that may have sent something is reported, not repeated.
+- Locked by: `tests/unit/jobs/test_schedules_in_two_processes.py` and `tests/unit/jobs/test_schedule_runs.py`.
+
+### BB-410: A schedule that did nothing counted as completed
+
+- Symptom: A run that Hachi refused, that reached a spending cap before the first model call, or that failed looked the same as one that worked.
+  The list of failed jobs had an empty error.
+- Root cause: The runner looked only at whether `session.chat` raised.
+  A stopped turn returns a text that says so, and a refused tool returns its refusal to the model, so neither raises.
+- Fix: `read_result` reads the turn's ending with `read_ending`, and the results of its tools for refusals.
+  The scheduler keeps the outcome and the reason of the last 20 runs, and `/schedules`, `/jobs/failed`, the web UI's list of routines, and `hachi schedule show` show them.
+- Avoid: A turn that returned isn't a turn that worked.
+  Read its `TurnOutcome` before you report success.
+- Locked by: `tests/integration/test_schedules_in_the_gateway.py`, `tests/integration/test_schedule_commands.py`, `tests/unit/jobs/test_schedule_runs.py`, and `frontend/src/lib/data/domains/work.test.ts`.
+
+### BB-411: A refusal didn't say which setting to change
+
+- Symptom: A schedule that wasn't allowed to delete a file or send a message said that "Before deleting files" was on.
+  That is a label in the web UI, and nothing named the key or the file for a person who has only the command line.
+- Root cause: `AskBefore` knew the labels of its switches, but not where they are saved.
+- Fix: The reason names the key, its section, and the path of `settings.toml`.
+- Avoid: A refusal that nobody can answer names the setting and its file.
+- Locked by: `tests/unit/core/security/test_ask_before.py` and `tests/integration/test_schedules_in_the_gateway.py`.
+
+### BB-412: About 100 API requests locked everyone out of the gateway
+
+- Symptom: After about 99 streamed requests to `/v1/chat/completions`, the gateway refused every new chat, channel sender, and API request with "Maximum active sessions reached (100)".
+  By then it held about 100 threads and 1 GB of memory, and the conversation list had one entry per request.
+- Root cause: Each streamed request opened a session under a key of its own, and nothing closed it.
+- Fix: A request opens a session, runs one turn in it, and closes it in the same generator's `finally`, also after an error or a hang-up.
+  Its agent stays apart from the agents of the live sessions, and nothing of its conversation is saved.
+  The runtime runs the garbage collector after every tenth request, because the parts of an ended agent refer to each other and hold about 10 MB and two open files that the collector doesn't see.
+- Avoid: Whatever opens a session closes it, in the same function.
+  Send more requests than there are places, and compare threads, memory, and open files at the start and at the end.
+- Locked by: `tests/integration/test_openai_requests.py` and `tests/unit/gateway/test_openai_chat.py`.
+
+### BB-413: API clients shared one conversation, and their history was ignored
+
+- Symptom: A request to `/v1/chat/completions` that wasn't streamed continued one conversation that all clients shared, so a new client's model saw what the previous client had said.
+  A streamed request forgot the history that its client had sent.
+- Root cause: The route used only the last user message, and `complete_chat` had a default session key that the route never replaced.
+  In the OpenAI protocol the client sends the whole conversation each time, and the server keeps nothing.
+- Fix: The agent of a request starts from the messages that the client sent, and only from those.
+  Every one of them is the client's text: a system message reaches the model as a labeled message of the user, and a tool's result is labeled as data.
+  `complete_chat` and `get_or_create_session` need a key now, and only channels use them.
+- Avoid: Don't give a key that separates people a default value.
+  When you implement someone else's protocol, test it with two clients and with a conversation of several messages.
+- Locked by: `tests/integration/test_openai_requests.py` and `tests/unit/gateway/test_openai_messages.py`.
+
+### BB-414: Hanging up on an API request didn't stop its turn
+
+- Symptom: A client that closed the connection of a streamed request left the turn running to its end.
+  In a test, all six files of the turn were still written.
+- Root cause: The code that stops the turn ran after a check of `request.is_disconnected()`.
+  When a client hangs up, Starlette cancels the generator of the response, so that check was never reached, and canceling the generator doesn't stop the turn's thread.
+  The agent also forgets a stop that arrives before its turn begins.
+- Fix: The generator's `finally` stops the turn, repeats that until the turn has ended, and then closes the session.
+  `ChatStream` closes the generator whenever the response ends.
+  A request that isn't streamed also looks for a hang-up while it waits.
+- Avoid: Put the cleanup of a stream in `finally`, never after a check in its loop.
+  Test a hang-up with a real connection, because a fake request that says "disconnected" doesn't cancel anything.
+- Locked by: `tests/integration/test_openai_request_endings.py` and `tests/unit/gateway/test_openai_chat.py`.
+
+### BB-415: API clients got an empty answer instead of an error
+
+- Symptom: When the model failed or a spending cap stopped a streamed request, the client got an empty answer that ended with `finish_reason: "stop"`.
+  Without streaming, a cap was a normal answer with the text "[BUDGET LIMIT REACHED]", and other errors had a format that OpenAI clients can't read.
+  An answer that the output limit cut off also ended with "stop".
+- Root cause: The stream dropped the exception of its turn, and neither mode looked at the turn's `outcome`.
+- Fix: A stream starts with the model's first text, so an earlier error is an HTTP error in OpenAI's format.
+  A later one is an `error` event, on which the OpenAI clients raise, without an end chunk.
+  `UNANSWERED` in `openai_errors.py` gives each way to end without an answer a status and a code, and a cut-off answer ends with "length".
+  A turn that had used a tool, or that a limit stopped, tells the client not to retry by itself.
+- Avoid: Never end a stream normally in a `finally` or after a swallowed exception.
+  When a result has an outcome, handle every value of it, and let a test go through all of them.
+- Locked by: `tests/integration/test_openai_request_endings.py` and `tests/unit/gateway/test_openai_chat.py`.
+
+### BB-416: The API reported zero tokens for every request
+
+- Symptom: `usage` was 0 in every answer of `/v1/chat/completions`, and `stream_options.include_usage` did nothing.
+- Root cause: The zeros were constants in the code.
+- Fix: The counts come from the turn's `usage.updated` events.
+  Cached tokens count as prompt tokens, as they do in OpenAI's API.
+- Avoid: Leave a value out rather than fill in a made-up one.
+- Locked by: `tests/integration/test_openai_requests.py`.
+
+### BB-417: Every local MCP server took seven seconds to start
+
+- Symptom: With one local MCP server in the settings, each new session waited 7 seconds before its first turn, and so did each request to `/v1/chat/completions`.
+- Root cause: The start of a local server slept for 5 seconds to see whether the process exits, and for 2 more in case `npx` was still downloading.
+- Fix: It doesn't wait.
+  The first request stays in the pipe until the server reads it, and the end of the server's output tells that it exited.
+  The answer to that request may take the 7 seconds longer, so a first download has as much time as before.
+- Avoid: Don't sleep to give something time to get ready.
+  Wait for its answer, with a limit.
+- Locked by: `tests/integration/test_mcp_server_start.py`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

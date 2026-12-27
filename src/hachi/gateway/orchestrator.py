@@ -18,10 +18,11 @@ import importlib.util
 import logging
 import os
 import threading
-import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from hachi.core.agent import (
@@ -120,7 +121,10 @@ from hachi.core.sessions import SessionStore, generate_title
 from hachi.core.storage import CheckpointManager
 from hachi.gateway._running_turns import report_failure, start_turn
 from hachi.gateway._session_conversation import open_conversation
-from hachi.gateway._turn_log import FinishedTurn, log_turn
+from hachi.gateway._turn_log import FinishedTurn, is_kept, log_turn
+from hachi.gateway.job_registry import build_job_registry
+from hachi.gateway.mcp_boot import ServerStart, start_side_by_side
+from hachi.gateway.schedule_runs import run_in_chat
 from hachi.gateway.shared_services import (
     ProcessSharedServices,
     open_run_state_store,
@@ -149,13 +153,7 @@ from hachi.jobs import (
     JobWorker,
     ResidentWorkerThread,
 )
-from hachi.jobs.scheduler import (
-    Schedule,
-    Scheduler,
-    ScheduleRunner,
-    ScheduleStore,
-    deliver_result,
-)
+from hachi.jobs.scheduler import Scheduler, ScheduleRunner, ScheduleStore
 from hachi.og_engine.engine import SkillEngine
 from hachi.tools.catalog import TOOL_SPECS
 from hachi.tools.google_tools import GOOGLE_TOOL_NAMES
@@ -419,6 +417,7 @@ class AgentSession(TurnRewindMixin):
 
     # The memory backend: it searches, and builds each turn's long-term memory block.
     _memory_provider: MemoryProvider | None = None
+    surface: str = "cli"  # Where the session's messages are typed.
 
     def __init__(
         self,
@@ -488,7 +487,7 @@ class AgentSession(TurnRewindMixin):
         # (role, content) pairs, oldest first; empty unless booted with resume.
         self._resumed_transcript: list[tuple[str, str]] = []
 
-        # Scheduler reference, set by boot_agent after ScheduleRunner starts.
+        # Scheduler reference, set by boot_agent.
         self._scheduler: Any = None
         self._shared_services: ProcessSharedServices | None = None
 
@@ -779,29 +778,10 @@ class AgentSession(TurnRewindMixin):
         """Recent permission request/decision audit entries."""
         return self._read_models.permission_audit(limit=limit)
 
-    def snapshot_schedules(self) -> list[dict[str, Any]]:
-        """Current schedules serialized for the companion web UI."""
-        if self._scheduler is None:
-            return []
-        return [s.to_dict() for s in self._scheduler.list_schedules()]
-
-    def cancel_schedule(self, schedule_id: str) -> bool:
-        """Cancel a schedule by id. Returns True if cancelled."""
-        if self._scheduler is None:
-            return False
-        return self._scheduler.cancel(schedule_id)
-
-    def toggle_schedule_enabled(self, schedule_id: str, *, enabled: bool) -> bool:
-        """Enable or disable a schedule. Returns True if updated."""
-        if self._scheduler is None:
-            return False
-        return self._scheduler.set_enabled(schedule_id, enabled=enabled)
-
     def run_schedule_now(self, schedule_id: str) -> bool:
         """Force-trigger a schedule immediately (Work screen "Run now").
 
-        Dispatches the same ``fire`` callback the resident :class:`ScheduleRunner`
-        uses (``session.chat(task, surface="schedule")`` + :func:`deliver_result`),
+        Runs the task in this chat (:func:`~hachi.gateway.schedule_runs.run_in_chat`),
         via the existing background job queue so the HTTP request returns without
         waiting for the agent turn to finish. This mirrors ``_enqueue_title_job``'s
         ``func=`` closure path (BB-36).
@@ -895,6 +875,8 @@ class AgentSession(TurnRewindMixin):
 
         _emit = emit or (lambda *_: None)
         _emit(MCP_SERVER_STARTING, {"server": cfg.name})
+        # A server that is added again gets a new connection, so the old one ends.
+        self.mcp_manager.unregister_server_tools(cfg.name, registry)
         try:
             started = self.mcp_manager.setup_from_config(cfg)
         except Exception as exc:
@@ -1118,6 +1100,8 @@ class AgentSession(TurnRewindMixin):
         return results
 
     def _enqueue_prefetch_job(self, query: str, turn_id: str) -> None:
+        if not is_kept(self.surface):  # There is no next turn.
+            return
         # Record the turn_id so _pop_prefetch can validate provenance
         with self._prefetch_lock:
             self._last_prefetch_turn_id = turn_id
@@ -1205,6 +1189,8 @@ class AgentSession(TurnRewindMixin):
         When ``_durable_title=False`` (default), the ``func=`` path runs and
         produces an LLM-generated title.
         """
+        if not is_kept(self.surface):
+            return
         if not self._job_queue:
             self._run_title_job(session_id, user_input, response)
             return
@@ -1357,7 +1343,7 @@ class AgentSession(TurnRewindMixin):
         per-turn tool names, the active model, the per-turn cost/token deltas) onto one
         durable eval/audit row. A logging failure is swallowed: it must never break a turn.
         """
-        if not (self._session_store and self._session_id):
+        if not (self._session_store and self._session_id and is_kept(self.surface)):
             return
         try:
             self._session_store.log_interaction(
@@ -1388,7 +1374,7 @@ class AgentSession(TurnRewindMixin):
         persistence failure must never break the turn.
         """
         suspend = getattr(self.loop, "last_suspend", None)
-        if suspend is None or not self._session_id:
+        if suspend is None or not self._session_id or not is_kept(self.surface):
             return
         try:
             import uuid as _uuid
@@ -1535,6 +1521,9 @@ class AgentSession(TurnRewindMixin):
             surface=surface,  # derived from the caller's request surface
         )
 
+        if self.mcp_manager.server_count:
+            self.mcp_manager.follow_tool_changes(self.loop.registry)
+
         # 5. Add user message and run with TurnContext (no mutation)
         checkpoint = self.memory.capture_turn_checkpoint()
         user_message = self.loop.add_user_message(user_input)
@@ -1567,7 +1556,7 @@ class AgentSession(TurnRewindMixin):
                     {
                         "turn_id": turn_id,
                         "session_id": self._session_id,
-                        "messages_written": 2,
+                        "messages_written": 2 if is_kept(surface) else 0,
                     },
                 )
             except Exception:
@@ -1813,6 +1802,7 @@ def _configure_mcp_servers(
     # Track which server names were launched from .og nodes so TOML entries for
     # the same name are skipped (de-dup: .og wins).
     og_server_names: set[str] = set()
+    starts: list[ServerStart] = []
     for node in skill_engine.get_nodes_by_role("mcp"):
         if not _mcp_enabled_map.get(node.name, True):
             logger.info("_configure_mcp_servers: skipping disabled MCP server %r", node.name)
@@ -1853,24 +1843,8 @@ def _configure_mcp_servers(
                 continue
 
         # Start the server (filesystem with dynamic paths, or other MCP servers unchanged)
-        started = mcp_manager.setup_from_node(node)
+        starts.append(ServerStart(node.name, partial(mcp_manager.setup_from_node, node)))
         og_server_names.add(node.name)
-        if started:
-            emit(
-                MCP_SERVER_READY,
-                {
-                    "server": node.name,
-                    "tool_count": mcp_manager.get_server_tool_count(node.name),
-                },
-            )
-        else:
-            emit(
-                MCP_SERVER_FAILED,
-                {
-                    "server": node.name,
-                    "reason": "startup failed",
-                },
-            )
 
     # Load TOML [mcp_servers] entries so servers registered via the API
     # (written to settings.toml by POST /runtime/mcp/register) survive a restart.
@@ -1919,17 +1893,14 @@ def _configure_mcp_servers(
             mcp_manager.register_boot_failure(server_name, decision.reason)
             continue
 
-        started = mcp_manager.setup_from_config(cfg)
+        starts.append(ServerStart(server_name, partial(mcp_manager.setup_from_config, cfg)))
+
+    for name, started in start_side_by_side(starts):
         if started:
-            emit(
-                MCP_SERVER_READY,
-                {
-                    "server": server_name,
-                    "tool_count": mcp_manager.get_server_tool_count(server_name),
-                },
-            )
+            tool_count = mcp_manager.get_server_tool_count(name)
+            emit(MCP_SERVER_READY, {"server": name, "tool_count": tool_count})
         else:
-            emit(MCP_SERVER_FAILED, {"server": server_name, "reason": "startup failed"})
+            emit(MCP_SERVER_FAILED, {"server": name, "reason": "startup failed"})
 
 
 # ==========================================
@@ -2063,6 +2034,15 @@ def _start_timeout_sweep(
 # ==========================================
 
 
+def _read_interactions(*, limit: int) -> list[dict[str, Any]]:
+    """Return the newest rows of the interaction log, from a store opened for this call."""
+    store = SessionStore()
+    try:
+        return store.get_interactions(limit=limit)
+    finally:
+        store.shutdown()
+
+
 def _start_eval_report_scheduler(
     store: Any,
     paths: Any,
@@ -2078,8 +2058,8 @@ def _start_eval_report_scheduler(
     not leave the process unkillable for an hour if the thread gets stuck.
 
     Args:
-        store:    :class:`~hachi.core.sessions.SessionStore` already open
-                  in the calling ``boot_agent`` scope.
+        store:    Object with a ``get_interactions(limit=int)`` method that works
+                  for as long as the process runs.
         paths:    :class:`~hachi.core.config.HachiPaths` from ``get_hachi_paths()``.
         settings: :class:`~hachi.core.config.EvalReportSettings` validated from
                   config.
@@ -3102,21 +3082,7 @@ def boot_agent(
     # machinery (the WaitConditionRegistry + restart recovery + timeout sweep)
     # stays gated behind [jobs] durable_handlers=true.
     # ------------------------------------------------------------------
-    from functools import partial
-
-    from hachi.core.runtime.job_handlers import (
-        handle_auto_extract,
-        handle_generate_title,
-        handle_resume_run,
-        retry_extract_fact,
-    )
-
-    _job_registry: JobRegistry = JobRegistry()
-    _job_registry.register("extract_fact", retry_extract_fact)
-    _job_registry.register("generate_title", handle_generate_title)
-    _job_registry.register("resume_run", handle_resume_run)
-    # The handler announces each extraction on this session's bus (BB-158).
-    _job_registry.register("auto_extract", partial(handle_auto_extract, event_bus=_event_bus))
+    _job_registry = build_job_registry(_event_bus)
 
     if _jobs_cfg.durable_handlers:
         from hachi.core.runtime.waits import get_wait_registry
@@ -3126,8 +3092,10 @@ def boot_agent(
         _wait_registry = get_wait_registry()
         _shared.wait_registry = _wait_registry
 
-        # Restart recovery: re-arm WAITING runs; transition crash-RUNNING runs.
-        _boot_recover_runs(job_queue, _job_registry, _wait_registry, emit_runtime_event)
+        # Restart recovery: re-arm WAITING runs; transition crash-RUNNING runs. Only the
+        # first agent does it, because later ones would take a run in progress for a crash.
+        if _shared.claim_background_task("boot_recover_runs"):
+            _boot_recover_runs(job_queue, _job_registry, _wait_registry, emit_runtime_event)
 
         logger.info("boot_agent: durable-run machinery active (durable_handlers=true)")
     else:
@@ -3204,46 +3172,11 @@ def boot_agent(
     _resident_worker.start()
     session.set_resident_worker(_resident_worker)
 
-    # Start the background schedule runner now that session.chat() is available.
-    # The fire callback calls session.chat() so the agent executes the task and
-    # delivers the result via the session's normal event pipeline.
-    def _fire_schedule(s: Schedule) -> None:
-        job_id = f"schedule:{s.schedule_id}:{uuid.uuid4().hex[:8]}"
-        emit_runtime_event(
-            "job.started",
-            {"job_id": job_id, "job_name": s.name, "kind": "schedule", "label": s.name},
-        )
-        try:
-            result_text = session.chat(s.task, surface="schedule")
-            # The resident runner must honor deliver_to/webhook_url too, the same as
-            # `hachi schedule run-due`. deliver_result redacts outbound secrets before
-            # any webhook POST.
-            deliver_result(s, result_text)
-            emit_runtime_event(
-                "job.completed",
-                {"job_id": job_id, "job_name": s.name, "kind": "schedule", "label": s.name},
-            )
-        except Exception:
-            import logging as _logging
-
-            _logging.getLogger(__name__).exception("Schedule fire error for '%s'", s.name)
-            emit_runtime_event(
-                "job.failed",
-                {
-                    "job_id": job_id,
-                    "job_name": s.name,
-                    "kind": "schedule",
-                    "label": s.name,
-                    "status": "failed",
-                },
-            )
-
-    _schedule_runner = ScheduleRunner(scheduler, fire=_fire_schedule)
-    # Only one runner ticks the shared Scheduler at a time; on shutdown, a live
-    # waiting sibling takes over (or the next booted session starts a new one).
-    _shared.register_schedule_runner(_schedule_runner)
-    session._shared_services = _shared
-    session._schedule_runner = _schedule_runner  # stopped & handed off in shutdown()
+    # "Run now" in this chat uses this runner's callback. Its thread never starts, because
+    # the schedules that are due run in agents of their own (ScheduleService).
+    session._schedule_runner = ScheduleRunner(
+        scheduler, partial(run_in_chat, session, emit_runtime_event)
+    )
     session._scheduler = scheduler  # exposed for the companion web UI
 
     # ------------------------------------------------------------------
@@ -3263,8 +3196,10 @@ def boot_agent(
     # ------------------------------------------------------------------
     _eval_cfg = EvalReportSettings.model_validate(config.get("eval_reports", {}))
     if _eval_cfg.enabled:
+        # The thread outlives this session, whose store closes with it.
+        _interactions = SimpleNamespace(get_interactions=_read_interactions)
         _start_eval_report_scheduler(
-            session_store, get_hachi_paths(), _eval_cfg, emit_runtime_event, shared=_shared
+            _interactions, get_hachi_paths(), _eval_cfg, emit_runtime_event, shared=_shared
         )
 
     emit_runtime_event(
