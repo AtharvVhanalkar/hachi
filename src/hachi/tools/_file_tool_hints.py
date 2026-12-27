@@ -1,0 +1,37 @@
+"""Name the file tool that does what a refused command was meant to do."""
+
+from __future__ import annotations
+
+import re
+
+_DOCUMENT_WORDS = re.compile(
+    r"pdf|docx|xlsx|openpyxl|reportlab|weasyprint|pandoc|libreoffice|soffice|enscript|groff",
+    re.IGNORECASE,
+)
+_PROGRAMS_THAT_LIST = re.compile(r"\s*(?:ls|find|dir|tree|du|stat|locate|mdfind)\b")
+_PROGRAMS_FOR_TEXT = re.compile(
+    r"\b(?:awk|sed|sort|uniq|wc|cut|tr|grep|egrep|cat|head|tail|jq|perl|ruby|node|python[0-9.]*|"
+    r"csvsql|sqlite3)\b"
+)
+_LIST = "find_files finds files by name, or by words in them."
+_CALCULATE = (
+    "query_file counts, sums, sorts, and filters what is in a file, and finds duplicates. "
+    "With save_as, it saves what it finds as a file."
+)
+_WRITE_DOCUMENT = (
+    "Don't look for other programs. For a new Word document or PDF, save a .html file with "
+    "write_file, which Word opens and a browser prints as a PDF. For a spreadsheet, save a .csv "
+    "file, which Excel opens. Then tell the user so. read_file reads the text of a document."
+)
+
+
+def suggest_file_tool(command: str) -> str:
+    """Return a sentence about the file tool that fits *command*, or an empty text.
+
+    A model that isn't told gives up, or tries one program after the other (BB-791).
+    """
+    if _PROGRAMS_THAT_LIST.match(command):
+        return _LIST
+    if _DOCUMENT_WORDS.search(command):
+        return _WRITE_DOCUMENT
+    return _CALCULATE if _PROGRAMS_FOR_TEXT.search(command) else ""

@@ -331,6 +331,10 @@ def test_undoing_a_change_asks_before_it_removes_a_file(open_chat: OpenChat) -> 
         ("read_file", {"path": "{victim}"}),
         ("write_file", {"path": "{folder}/new.txt", "content": "rm x"}),
         ("edit_file", {"path": "{victim}", "old_text": "x", "new_text": "rm x"}),
+        (
+            "query_file",
+            {"path": "{victim}", "sql": "SELECT text FROM lines", "save_as": "{folder}/rm.txt"},
+        ),
         ("run_terminal_command", {"command": "ls {folder}"}),
         ("run_terminal_command", {"command": "cat {victim}"}),
         ("web_search", {"query": "how to delete a file and send it"}),

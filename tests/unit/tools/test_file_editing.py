@@ -156,6 +156,95 @@ def test_a_file_that_is_not_utf_8_text_is_left_alone(desk: Desk, data: bytes) ->
     assert file.read_bytes() == data
 
 
+@pytest.mark.parametrize("tool", ["edit_file", "write_file"])
+@pytest.mark.parametrize(
+    ("name", "instead"),
+    [("letter.docx", ".html"), ("Invoice.PDF", ".html"), ("budget.xlsx", ".csv"), ("a.png", "")],
+)
+def test_a_document_is_not_replaced_with_plain_text(
+    desk: Desk, tool: str, name: str, instead: str
+) -> None:
+    """BB-791: the text became a file that Word can't open, and the old document was gone."""
+    file = desk.save(b"PK\3\4 not text \xff", name)
+    new = {"old_text": "a", "new_text": "b"} if tool == "edit_file" else {"content": "Dear Ann"}
+
+    answer = desk.call(tool, path=str(file), **new)
+
+    assert answer.startswith("Error")
+    assert instead in answer
+    assert "write_file can" not in answer
+    assert file.read_bytes() == b"PK\3\4 not text \xff"
+    assert "Nothing to roll back" in desk.call("rollback_changes")
+
+
+def test_a_new_document_is_not_made_of_plain_text(desk: Desk) -> None:
+    answer = desk.call("write_file", path=str(desk.folder / "letter.docx"), content="Dear Ann")
+
+    assert ".html" in answer
+    assert not (desk.folder / "letter.docx").exists()
+
+
+@pytest.mark.parametrize(
+    ("text", "old"), [("(0, 0, 0)", "0, 0"), ("====", "==="), ("a\na\na\n", "a\na\n")]
+)
+def test_places_that_overlap_count_as_more_than_one(desk: Desk, text: str, old: str) -> None:
+    file = desk.save(text)
+
+    assert "2 times" in desk.edit(file, old, "new")
+    assert file.read_text("utf-8") == text
+
+
+def test_a_passage_across_old_line_ends_is_found(desk: Desk) -> None:
+    """read_file shows each of these line ends as a line feed."""
+    file = desk.save(b"one\rtwo\rthree\r\r\nfour")
+
+    desk.edit(file, "one\ntwo", "1\n2")
+    desk.edit(file, "three\n\nfour", "3")
+
+    assert file.read_bytes() == b"1\r2\r3"
+
+
+@pytest.mark.parametrize(
+    ("content", "old", "new", "expected"),
+    [
+        ("one\r\ntwo\r\nthree\r\n", "\ntwo\n", "\nTWO\n", "one\r\nTWO\r\nthree\r\n"),
+        ("a\r\n\r\nb\r\n", "\n\nb", "\n\nc", "a\r\n\r\nc\r\n"),
+        ("title\r\ntext\r\n", "title\n\ntext", "title\n\nTEXT", None),
+        ("a" + "\r\n" * 60 + "c", "a" + "\n" * 60 + "b", "x", None),
+    ],
+    ids=["starts with one", "starts with two", "one is not two", "many without a match"],
+)
+def test_a_windows_line_end_is_one_line_end(
+    desk: Desk, content: str, old: str, new: str, expected: str | None
+) -> None:
+    """BB-795: it also matched two line ends, and trying every way took forever."""
+    file = desk.save(content)
+
+    answer = desk.edit(file, old, new)
+
+    assert file.read_bytes().decode() == (expected or content)
+    assert ("isn't in the file" in answer) == (expected is None)
+
+
+def test_an_empty_line_of_a_windows_file_can_go(desk: Desk) -> None:
+    file = desk.save("a\r\nb\r\n\r\nc\r\n")
+
+    desk.edit(file, "\n\n", "", replace_all=True)
+
+    assert file.read_bytes() == b"a\r\nbc\r\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "lines"),
+    [("a\nb\n", "2 lines"), ("a\nb", "2 lines"), ("a", "1 line"), ("", "0 lines")],
+)
+def test_the_answer_counts_the_lines(desk: Desk, content: str, lines: str) -> None:
+    """BB-793: sarvam-105b wrote 69 rows, and told the user that there were 38."""
+    answer = desk.call("write_file", path=str(desk.folder / "rows.txt"), content=content)
+
+    assert f"Successfully wrote {len(content)} characters in {lines} to" in answer
+
+
 def test_a_missing_file_and_a_folder_are_named(desk: Desk) -> None:
     assert "does not exist" in desk.edit(desk.folder / "absent.txt", "a", "b")
     assert "not a regular file" in desk.edit(desk.folder, "a", "b")

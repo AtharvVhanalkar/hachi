@@ -1,33 +1,47 @@
-"""Calculate over a file for the model, which can't add up hundreds of rows in its head."""
+"""Calculate over a file for the model, and save rows that it would otherwise write again."""
 
 from __future__ import annotations
 
+import codecs
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from hachi.core.config import ONLY_THE_USER_INSTALLS
-from hachi.core.storage import MissingReaderError, UnreadableFileError, resolve_media_type
+from hachi.core.storage import (
+    MissingReaderError,
+    UnreadableFileError,
+    is_document,
+    resolve_media_type,
+)
 from hachi.tools._file_labels import label_file_text
-from hachi.tools._file_reading import find_refusal, read_text
-from hachi.tools._file_table import QueryError, ask
-from hachi.tools.os_tools import UnusableNameError, _normalize_user_path
+from hachi.tools._file_reading import find_refusal, is_utf_8, read_text
+from hachi.tools._file_table import QueryError, ask, open_question
+from hachi.tools._table_export import Layout, count_source, export
+from hachi.tools.os_tools import (
+    UnusableNameError,
+    _normalize_user_path,
+    find_write_refusal,
+    take_snapshot,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
     from pathlib import Path
 
     from hachi.core.agent import ToolRegistry
     from hachi.core.security import InteractivePermissionGate, PermissionGate
+    from hachi.core.storage import CheckpointManager
 
 # prose: off
 QUERY_FILE_SCHEMA: dict[str, Any] = {
     "name": "query_file",
     "description": (
         "Count, sum, average, group, sort, or filter what is in a file, or find its duplicates, "
-        "with one SQL SELECT (SQLite). Always use it for that instead of doing it in your head, "
-        "also before you write a sorted, filtered, or cleaned file. A CSV, TSV, "
+        "with one SQL SELECT (SQLite). Always use it for that instead of doing it in your head. "
+        "To sort, filter, clean, or convert a file, or to remove double lines, also set save_as: "
+        "that saves every row it finds, which is safer than writing them yourself. A CSV, TSV, "
         "or Excel file is the table data, with the column names of its first row. Every text "
         "file, such as a log, is the table lines (number, text). split_part(text, separator, n) "
-        "returns the nth part of a text. The file isn't changed."
+        "returns the nth part of a text. Without save_as, no file is changed."
     ),
     "input_schema": {
         "type": "object",
@@ -43,6 +57,15 @@ QUERY_FILE_SCHEMA: dict[str, Any] = {
                     "ORDER BY total DESC LIMIT 10"
                 ),
             },
+            "save_as": {
+                "type": "string",
+                "description": (
+                    "The file to save all rows in: .csv or .tsv, or any text file for whole "
+                    "lines (SELECT text FROM lines). It can be the same file, and "
+                    "rollback_changes brings the old one back. To remove double lines: "
+                    "SELECT text FROM lines GROUP BY text ORDER BY MIN(number)"
+                ),
+            },
         },
         "required": ["path", "sql"],
     },
@@ -50,6 +73,7 @@ QUERY_FILE_SCHEMA: dict[str, Any] = {
 # prose: on
 
 _CSV = "text/csv"
+_NEW_ENCODING = " The old file has another encoding. This one is UTF-8."
 _TABLE_KINDS = {".csv": "csv", ".tsv": "csv", ".xlsx": "sheets"}
 
 
@@ -61,28 +85,107 @@ def query_file(gate: PermissionGate | InteractivePermissionGate, path: str, sql:
         path: The file.
         sql: One ``SELECT`` statement for SQLite.
     """
+    source = _find_source(gate, path)
+    if isinstance(source, str):
+        return source
     try:
-        target = _normalize_user_path(path)
+        answer = ask(read_text(source), sql, _find_kind(source), _names_of(source, path))
+    except (OSError, UnreadableFileError, QueryError) as exc:
+        return _explain(exc, source)
+    return label_file_text(answer, source.name)
+
+
+@dataclass(frozen=True, slots=True)
+class _Desk:
+    """What the tools that write a file need."""
+
+    gate: PermissionGate | InteractivePermissionGate
+    checkpoints: CheckpointManager | None
+
+
+def _save_answer(desk: _Desk, path: str, sql: str, save_as: str) -> str:
+    """Save what *sql* finds in the file at *path*. The answer never quotes a row."""
+    source = _find_source(desk.gate, path)
+    if isinstance(source, str):
+        return source
+    try:
+        target = _normalize_user_path(save_as)
+        text = read_text(source, keeps_line_ends=True)
+        layout = Layout(
+            suffix=target.suffix.lower(),
+            old_suffix=source.suffix.lower(),
+            line_end=_find_line_end(source, text),
+            most_bytes=desk.gate.max_file_size_bytes,
+        )
+        with open_question(text, sql, _find_kind(source), _names_of(source, path)) as finding:
+            result = export(finding, layout)
+            remarks = count_source(finding) + finding.warn()
+        if (refusal := find_write_refusal(desk.gate, target)) is not None:
+            return refusal
+        data = _find_mark(source) + result.text.encode("utf-8")
+        note = "" if _is_document(source) or is_utf_8(source) else _NEW_ENCODING
+        if (failure := _replace(desk, target, data)) is not None:
+            return failure
     except UnusableNameError as exc:
         return f"Error: {exc}"
-    if (refusal := find_refusal(gate, target)) is not None:
-        return refusal
-    if not target.is_file():
-        return f"Error: '{target}' does not exist or is not a file."
-    return _answer(target, sql, (path, str(target), target.name, target.stem))
+    except (OSError, UnreadableFileError, QueryError) as exc:
+        return _explain(exc, source)
+    return f"{result.describe(target)}{remarks}{note}"
 
 
-def _answer(target: Path, sql: str, names: Iterable[str]) -> str:
-    """Return the answer about a file that may be read. A model may call its table by *names*."""
+def _replace(desk: _Desk, target: Path, data: bytes) -> str | None:
+    """Write *data* to *target*, or return why that failed and what to do."""
+    if (failure := take_snapshot(desk.checkpoints, target, "query_file")) is not None:
+        return failure
+    target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        answer = ask(read_text(target), sql, _find_kind(target), names)
-        return label_file_text(answer, target.name)
-    except MissingReaderError as exc:
-        return f"Error reading file: {exc} {ONLY_THE_USER_INSTALLS}"
-    except (OSError, UnreadableFileError) as exc:
-        return f"Error reading file: {exc}"
-    except QueryError as exc:
-        return f"Error: {exc}\n{label_file_text(exc.tables, target.name)}"
+        target.write_bytes(data)
+    except OSError as exc:
+        return (
+            f"Error: {exc}. '{target}' may be incomplete now. rollback_changes brings back "
+            "what was there."
+        )
+    return None
+
+
+def _find_source(gate: PermissionGate | InteractivePermissionGate, path: str) -> Path | str:
+    """Return the file at *path*, or as text why it can't be read."""
+    try:
+        source = _normalize_user_path(path)
+    except UnusableNameError as exc:
+        return f"Error: {exc}"
+    if (refusal := find_refusal(gate, source)) is not None:
+        return refusal
+    return source if source.is_file() else f"Error: '{source}' does not exist or is not a file."
+
+
+def _names_of(source: Path, path: str) -> tuple[str, ...]:
+    """Return what a model may call the table of a file."""
+    return (path, str(source), source.name, source.stem)
+
+
+def _explain(exc: Exception, source: Path) -> str:
+    if isinstance(exc, QueryError):
+        return f"Error: {exc}\n{label_file_text(exc.tables, source.name)}"
+    advice = f" {ONLY_THE_USER_INSTALLS}" if isinstance(exc, MissingReaderError) else ""
+    return f"Error: {exc}{advice}"
+
+
+def _is_document(source: Path) -> bool:
+    return is_document(resolve_media_type(source.name))
+
+
+def _find_line_end(source: Path, text: str) -> str:
+    """Return the usual line end of *text*, or a line feed if it comes from a document."""
+    is_windows = text.count("\r\n") * 2 > text.count("\n")
+    return "\r\n" if is_windows and not _is_document(source) else "\n"
+
+
+def _find_mark(source: Path) -> bytes:
+    """Return the mark at the start of a file that tells Excel its encoding, if it has one."""
+    with source.open("rb") as file:
+        has_mark = file.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8
+    return codecs.BOM_UTF8 if has_mark else b""
 
 
 def _find_kind(path: Path) -> str:
@@ -92,11 +195,21 @@ def _find_kind(path: Path) -> str:
 
 
 def register_file_query(
-    registry: ToolRegistry, gate: PermissionGate | InteractivePermissionGate
+    registry: ToolRegistry,
+    gate: PermissionGate | InteractivePermissionGate,
+    checkpoints: CheckpointManager | None = None,
 ) -> None:
-    """Add ``query_file`` to *registry*, limited by *gate*."""
+    """Add ``query_file`` to *registry*, limited by *gate*.
 
-    def _query_file(path: str, sql: str) -> str:
+    Args:
+        registry: The session's tools.
+        gate: The session's permission gate.
+        checkpoints: Keeps a file as it was before it is replaced.
+    """
+
+    def _query_file(path: str, sql: str, save_as: str = "") -> str:
+        if save_as:
+            return _save_answer(_Desk(gate, checkpoints), path, sql, save_as)
         return query_file(gate, path, sql)
 
     registry.register(QUERY_FILE_SCHEMA, _query_file)

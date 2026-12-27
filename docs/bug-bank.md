@@ -8422,6 +8422,8 @@ The agent pays far more attention to a comment beside the function than to a doc
   The gateway writes the file first, and then restarts the open chats (BB-764).
 - Fix: After a failed apply, `rejectAuthoring` reads the file, and takes the change back if it's there.
   Taking it back can restore the file and still fail in the same way, so it reads the file once more.
+  After a restart, the gateway no longer has the old text, so the page saves the old lines of the patch.
+  If the file has neither text, the page says so instead of claiming that nothing was written.
 - Avoid: Before a page says what is in a file after an error, read the file.
 - Locked by: `rejectAuthoring` in `authoring.test.ts`, and `usePatchDraft.test.ts`.
 
@@ -8500,6 +8502,218 @@ The agent pays far more attention to a comment beside the function than to a doc
   The keychain store reads the entry back after it deletes it.
 - Avoid: Test a delete with each store absent, and check afterwards that the key is gone.
 - Locked by: `test_keys_without_a_keychain.py`.
+
+### BB-786: An overloaded Claude server ended the turn sooner than before
+
+- Symptom: A Claude server that was overloaded and sent `Retry-After: 1` failed a turn after 3 seconds, although it was back after 6.
+  With `Retry-After: 120` the turn failed at once.
+  Both were answered before BB-778.
+- Root cause: For any status with `Retry-After`, `AnthropicHttpClient` turned off the SDK's own tries, which were 9 in all.
+  `plan_retry` replaced them with 3, and with none when more than a minute was asked, which is right only for a limit on requests.
+- Fix: `plan_retry` allows 9 tries for a server that names a wait with another status than 429, and ignores a wait of more than a minute there.
+  The waits of one call take at most 65 seconds together.
+  The loop also repeats a server error that names a wait, and `retry-after-ms` counts as one.
+- Avoid: When you take over the retries of a library, count its tries and the statuses that it repeats, and give at least as many.
+- Locked by: `tests/integration/test_rate_limit_waits.py`.
+
+### BB-787: A list of models made a rate limit worse
+
+- Symptom: With a second model in `[routing.capabilities]`, a Stop had no effect while a second Claude model was limited.
+  If both asked for a minute, one turn waited more than 10 minutes.
+  If the second model was not running or refused its key, the turn ended at once, although waiting for the first would have answered it.
+- Root cause: `ResilientClient` asks a fallback for its answer in one piece, and the SDK waited by itself for those.
+  It raised the error of the last model, so the loop didn't see that another one was only limited.
+- Fix: Inside `leave_waits_to_caller`, the SDK leaves the wait to the loop.
+  A chain raises the error of a model that is limited for a time, also while its circuit breaker keeps it from being asked.
+- Avoid: Try each way of waiting with a list of models, where the second one is limited, dead, or has a wrong key.
+- Locked by: `tests/integration/test_rate_limit_waits.py`.
+
+### BB-788: After a wait, the reason was lost or the wait started over
+
+- Symptom: With 5 seconds left and a provider that asked for 30, the turn waited and said only that its time was up.
+  `/v1/chat/completions` answered 429 after Hachi's waits, and an OpenAI client then repeated all of them by itself.
+- Root cause: The loop didn't look at the time that was left before it chose a wait.
+  The answer lacked `x-should-retry: false`, which the OpenAI SDK obeys.
+- Fix: The loop gives up when a wait doesn't fit in the turn's time, so the provider's error reaches the person.
+  `plan_retry` marks an error that asked for a wait when it gives up, and the `/v1` route tells the client not to repeat.
+- Avoid: When Hachi waits for a provider, tell the layers above that it did, so that they don't wait again.
+- Locked by: `test_a_wait_that_cannot_fit_names_the_limit` and `test_a_client_does_not_repeat_by_itself_a_wait_that_hachi_gave_up`.
+
+### BB-791: Asked for a document in an office format, Hachi made none, and could ruin one
+
+- Symptom: Asked to write a letter as a Word document, an invoice as a PDF, or a budget as an Excel file, sarvam-105b made no usable file in 8 of 9 runs.
+  It tried up to 30 programs one after the other, and most runs ended at the token limit.
+  `write_file` also accepted plain text for `letter.docx`, which Word can't open, and `edit_file` told the model to do that to an existing document.
+- Root cause: No tool said that Hachi writes only plain text, or what works instead.
+  The refusal of a program recommended `query_file`, whatever the program was for.
+- Fix: `write_file` and `edit_file` refuse a file whose format isn't plain text, and name a `.html` or `.csv` file as the way that works.
+  `suggest_file_tool` gives the same advice when a refused command is about a document.
+  With that, 9 of 9 runs end with a file that opens, and the answer says which.
+- Avoid: When you refuse something, name what works for that task, at the place where the model meets the refusal.
+- Locked by: `test_a_document_is_not_replaced_with_plain_text`, `test_a_new_document_is_not_made_of_plain_text`, `test_a_refused_try_at_a_document_names_the_way_that_works`.
+
+### BB-792: edit_file took overlapping places for one, and missed old line ends
+
+- Symptom: In `(0, 0, 0)`, `edit_file` replaced the first `0, 0` without saying that the passage is there twice.
+  A passage across lines wasn't found in a file whose lines end with a lone carriage return, although `read_file` showed it.
+- Root cause: The places were counted with a search that goes on after each hit.
+  Only `\n` and `\r\n` counted as line ends.
+- Fix: `replace_passage` counts with a look ahead, and every line end that `read_file` turns into a line feed matches one.
+- Avoid: Count overlapping places when a passage has to be unique.
+- Locked by: `test_places_that_overlap_count_as_more_than_one`, `test_a_passage_across_old_line_ends_is_found`.
+
+### BB-793: Rows for a new file went through the model, which lost or miscounted some
+
+- Symptom: Asked to sort, filter, or clean a file, sarvam-105b got it right in 5 of 9 runs.
+  It read the rows with `query_file` and wrote all of them again with `write_file`, and lines were lost on the way.
+  It also told the user a wrong number of rows, such as 38 for a file with 69.
+  More than 200 rows couldn't be saved at all.
+- Root cause: No tool could put rows from one file into another.
+  Neither `query_file` nor `write_file` said how many rows there were.
+- Fix: With `save_as`, `query_file` saves everything that a question finds, with the permission checks and the undo of `write_file`.
+  A tool of its own did it as well, but it took the core tools over their limit.
+  In a group that opens on request, the model copied the rows by hand again in 4 of 9 runs.
+  `query_file` ends with the number of rows, and `write_file` names the number of lines.
+- Avoid: Don't let a model copy data by hand.
+  Tell it the figures that it's likely to report.
+- Locked by: `tests/unit/tools/test_saved_queries.py`, `test_the_answer_counts_the_lines`, `test_apply_dry_run_annotates_a_question_that_saves_a_file`.
+
+### BB-794: Every date in a workbook ended with 00:00:00
+
+- Symptom: `read_file` and `query_file` showed the day 2 January 2026 in a workbook as `2026-01-02 00:00:00`, and a comparison with `2026-01-02` found nothing.
+- Root cause: Excel keeps a day as midnight of that day, and the cell was turned into text as it came.
+- Fix: `write_cell` leaves midnight out.
+- Avoid: Look at a date from a workbook as the person sees it there.
+- Locked by: `test_a_day_in_a_workbook_has_no_time`.
+
+### BB-795: In a file with Windows line ends, edit_file took one line end for two
+
+- Symptom: A passage that starts with a line break was refused, because it was "in the file 2 times".
+  Deleting the empty lines of a Windows file joined all of its lines.
+  A passage with many line breaks that isn't in the file kept Hachi busy for minutes, and every chat waited.
+- Root cause: The pattern from BB-792 matched `\r\n` as one line end, and also as a `\r` and a `\n`.
+  With each more line break in the passage, there were more ways to try.
+- Fix: Each line end matches in one way only: a `\r` before a `\n` and a `\n` after a `\r` aren't line ends of their own.
+- Avoid: In a pattern that repeats, make sure that a text can match in one way only.
+- Locked by: `test_a_windows_line_end_is_one_line_end`, `test_an_empty_line_of_a_windows_file_can_go`.
+
+### BB-796: Saving the rows of a file changed values that nobody asked to change
+
+- Symptom: Sorting a table with the versions 3.1 and 3.10 saved 3.10 twice.
+  Removing double lines from a CSV file with a column called `text`, or with line breaks in its cells, saved a damaged file, and the answer said that it worked.
+  Spaces around cells, marks such as `n/a`, columns with the same name, and quotes between tabs were lost.
+  `ROUND(price) AS price` changed some prices and not others.
+- Root cause: A saved value was looked up by its number and its column's name, and different spellings can have both in common.
+  Whether an answer is whole lines was decided by the name of its column.
+- Fix: `find_origins` looks up the whole row that an answer comes from, and `export` writes the text that this row has in the file.
+  A calculated column is recognized by the name that the question gives it.
+  `lines` holds each row of a CSV file whole, and an answer is lines if the question reads only that table.
+  If values are written in more than one way and the question doesn't tell which one it means, the answer says so.
+- Avoid: When you copy data, copy the text that is there, and don't build it again from a parsed value.
+- Locked by: `test_what_is_not_calculated_stays_as_it_was`, `test_a_changed_column_is_saved_the_way_it_was_asked`, `test_the_lines_of_a_table_are_whole_rows`, `test_rows_that_differ_only_in_their_spelling_are_mentioned`.
+
+### BB-797: Some tables were misread, and the figures were wrong without an error
+
+- Symptom: A table with months as names, such as `2026-10`, lost its names, and a sum had the month in it.
+  A file with tabs whose names have commas was split at the commas.
+  `1.200` in a German file counted as 1.2, `2.5e-11` was shown as 0, and the sum of a mistyped column was 0.
+- Root cause: The names and the separator were decided by the first row alone.
+  SQLite takes an unknown name in double quotes for a text.
+- Fix: The rows below decide too: a text above numbers is a name, and the separator is the one that divides the first rows equally.
+  A point between groups of three digits in a file with semicolons makes the column a text that has to be converted.
+  From Python 3.12 on, a mistyped name is an error.
+  The answer mentions a division that drops the rest.
+- Avoid: A tool that calculates has to refuse or explain what it can't read for certain.
+- Locked by: `test_tables_that_are_easy_to_misread`, `test_a_point_between_thousands_is_no_decimal_point`, `test_a_wrong_name_in_double_quotes_is_a_mistake`, `test_a_division_that_drops_the_rest_is_mentioned`.
+
+### BB-798: A refused command got advice that didn't fit it
+
+- Symptom: `ls *.pdf | wc -l` was refused with advice on how to write a PDF, and `npm test` with advice on how to calculate over a file.
+- Root cause: The advice from BB-791 depended on the word "pdf" alone, and every other command got the advice about `query_file`.
+- Fix: `suggest_file_tool` looks at the program: one that lists files gets `find_files`, one that works on text gets `query_file`, and others get no advice.
+- Avoid: Give advice only for the task that you recognize.
+- Locked by: `test_advice_fits_the_refused_command`.
+
+### BB-799: The answers of query_file left the model without what it needed next
+
+- Symptom: Asked for the most frequent error in a log, sarvam-105b said in 5 of 12 runs that there is none, because every line has a number of its own.
+  After a correct save, it checked the file again with up to 14 more calls.
+  It joined the columns with `||` for a CSV file, and each row became one quoted cell.
+- Root cause: The tool answered the question as asked, and said nothing about what is unusual in it.
+- Fix: The answer says when almost every line is different and how to group by a part of it.
+  An answer about a saved file has the number of rows or lines in the source too.
+  Columns that are joined with a separator aren't saved as a table, and the refusal says how to ask instead.
+  After that, 5 of 6 runs named the right error, and the file tasks took 2 to 4 calls.
+- Avoid: Read the real calls of a model after a tool worked, and not only after it failed.
+- Locked by: `test_lines_that_are_all_different_need_another_question`, `test_columns_are_not_glued_together_for_a_table`, `test_a_list_is_sorted_in_its_own_file_and_can_be_put_back`.
+
+### BB-815: Reject in the skill editor said things about the file that weren't true
+
+- Symptom: If somebody changed the file while Hachi took a patch back, the page said "the file is as before".
+  If only the gateway's answer got lost, the page said that a chat couldn't restart.
+  Reject while Apply still ran said "Nothing was written", although the file had the change.
+  After a restart, a line with a form feed came back as two lines.
+- Root cause: After BB-781, any text other than the patch's counted as the old one, and any error as a chat that couldn't restart.
+  The page didn't wait for an apply that was still running.
+  The gateway split lines at more characters than a line feed, and the patch didn't show which one it was.
+- Fix: `rejectAuthoring` compares the file with the old text, and repeats the error that it got.
+  Reject waits for a running apply, and then takes the change back.
+  `authoring_generate` splits a text at line feeds only, so the patch has every other character of it.
+- Avoid: Say what you have compared, and not what is left when other cases are ruled out.
+- Locked by: `rejectAuthoring` in `authoring.test.ts`, `waits for an apply that still runs` in `usePatchDraft.test.ts`, and `test_the_patch_has_every_character_of_the_old_text`.
+
+### BB-800: A deleted key was reported as removed while an older copy stayed
+
+- Symptom: A key saved over SSH and again at the desk was "Removed", exit 0, and the older copy could still be read in the other place.
+  `hachi unset` left an older line in Hachi's `.env`, and `list-keys` then showed `SET (env)`.
+  After "Set HACHI_SECRET_STORE=dotenv and delete it again", the copy in the keychain was still there.
+  A key that setup had put in `.env` was "Not found".
+  With `HACHI_SECRET_STORE=dotenv`, a key that was only in the keychain was "Removed" too.
+- Root cause: The record of a key named only its last store, so `delete_from_stores` took every other closed store for one without the key.
+  It stopped at a key in `.env` before it reached the other stores, and nothing looked in `.env` otherwise.
+- Fix: The record lists every store that a key was saved in, and each store takes only itself out of it.
+  A delete goes through the keychain, the encrypted file, and Hachi's `.env`, and `KeyCopyLeftError` names each one that still holds a copy.
+  For a key from an earlier version, whose record has no such list, it names a closed store that may hold one.
+  `HACHI_SECRET_STORE=dotenv` still never opens the keychain, so the answer says how to delete the copy there.
+- Avoid: Don't ignore a store that can't be opened without knowing what was saved in it.
+  Repeat a delete that left something, and check that the second answer still says so.
+- Locked by: `test_older_copies_of_a_key.py`.
+
+### BB-801: A key that the provider refused stayed in the keychain
+
+- Symptom: Setup said that it had cleared a rejected key, and an older copy in the keychain was used again.
+- Root cause: `forget_provider_api_key` asked the stores first, and they refused a key whose last place was `.env` before they reached the keychain.
+- Fix: It removes the line in `.env` first, and then clears every store that Hachi can open.
+- Avoid: When a key has to be gone, read it back from each store, not only from the last one.
+- Locked by: `test_a_rejected_key_stays_in_no_store_that_hachi_can_open`.
+
+### BB-802: A key in a locked keychain was called not set
+
+- Symptom: Over SSH, `hachi get` said "[not set]" for a key that was saved in the keychain.
+- Root cause: `check_secret_readable` looked only at the encrypted file.
+- Fix: It reads the store that the key was last saved in, so the command says that the keychain can't be used.
+- Avoid: When a read finds nothing, check every kind of store before you say that nothing is there.
+- Locked by: `test_a_key_in_a_locked_keychain_isnt_called_unset`.
+
+### BB-803: The note after unset blamed the shell for a line in a file
+
+- Symptom: `hachi unset` said that the variable was "still set in the current shell session" when it came from Hachi's own `.env`, so a new shell couldn't help.
+- Root cause: Hachi loads its `.env` and the one of the current folder into its environment when it starts, and the note looked only at the environment.
+- Fix: The note compares the value with both files.
+  It says nothing about a line that was just removed, and it names the `.env` file of the folder.
+- Avoid: Before you tell a person where a variable comes from, check the files that Hachi loads.
+- Locked by: `test_a_line_that_was_removed_isnt_called_a_variable_of_the_shell`, `test_a_line_in_the_env_file_of_the_folder_is_named_as_that`.
+
+### BB-804: Routes that couldn't delete a key said something else
+
+- Symptom: Without the passphrase, `POST /integrations/github/disconnect` answered that the key "wasn't saved".
+  `DELETE /integrations/tavily/credentials` and `DELETE /config/providers/other` answered 200, and the key stayed.
+- Root cause: The handler took "saved" or "deleted" from the HTTP method, and the two other routes only logged the refusal.
+- Fix: The error itself says what became of the key.
+  The two routes answer 400 with `key_store_unusable`.
+  A connector's other fields are still cleared, and a provider stays in the settings until its key is deleted.
+- Avoid: Let the code that fails say what it was doing, and don't log a failure in place of reporting it.
+- Locked by: `test_a_route_that_cant_delete_a_key_says_so`, `test_a_provider_stays_until_its_key_is_deleted`, `test_the_other_fields_of_a_connector_are_cleared`.
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

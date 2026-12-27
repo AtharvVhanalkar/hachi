@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -46,8 +48,10 @@ def files(tmp_path: Path) -> _Files:
 
 
 def _rows(answer: str) -> list[str]:
-    """Return the lines below the description of the table, without the label's end."""
-    return answer.split("\n\n", 1)[1].splitlines()[:-1]
+    """Return the lines below the description of the table, without the count and the label."""
+    *rows, count, _label = answer.split("\n\n", 1)[1].splitlines()
+    assert count == f"({len(rows) - 1} {'row' if len(rows) == 2 else 'rows'})"
+    return rows
 
 
 def test_a_table_is_summed_by_its_column_names(files: _Files) -> None:
@@ -192,6 +196,81 @@ def test_each_sheet_of_a_workbook_is_a_table(files: _Files) -> None:
     assert _rows(answer) == ["s | n | who", "7.5 | 2 | Ann"]
 
 
+def test_the_first_sheet_with_rows_is_the_data(files: _Files) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    workbook = openpyxl.Workbook()
+    workbook.create_sheet("Costs").append(("item", "price"))
+    workbook["Costs"].append(("tea", 4.5))
+    workbook.save(files.folder / "shop.xlsx")
+
+    answer = files.ask("shop.xlsx", None, "SELECT SUM(price) AS s FROM data")
+
+    assert _rows(answer) == ["s", "4.5"]
+
+
+def test_a_day_in_a_workbook_has_no_time(files: _Files) -> None:
+    """Excel keeps a day as midnight, so every date ended with 00:00:00."""
+    openpyxl = pytest.importorskip("openpyxl")
+    workbook = openpyxl.Workbook()
+    workbook.active.append(("day", "start"))
+    workbook.active.append((datetime(2026, 1, 2), datetime(2026, 1, 2, 9, 30)))
+    workbook.save(files.folder / "days.xlsx")
+
+    answer = files.ask("days.xlsx", None, "SELECT * FROM data")
+
+    assert _rows(answer) == ["day | start", "2026-01-02 | 2026-01-02 09:30:00"]
+
+
+@pytest.mark.parametrize(
+    ("table", "sql", "rows"),
+    [
+        ("region,2026-01\nWest,5\nEast,7\n", 'SELECT SUM("2026-01") AS s FROM data', "12"),
+        ("n,18-24\nWest,5\n", 'SELECT SUM("18-24") AS s FROM data', "5"),
+        ("version\n3.1\n3.10\n", "SELECT COUNT(DISTINCT version) AS s FROM data", "2"),
+        ("x,n\na,2.5e-11\n", "SELECT n AS s FROM data", "2.5e-11"),
+        ("x,n\na,0.1\nb,0.2\n", "SELECT SUM(n) AS s FROM data", "0.3"),
+        ("n\tPrice, net, EUR\nx\t5\n", 'SELECT MAX("Price, net, EUR") AS s FROM data', "5"),
+        ('"Last, First, Title";n\n"Bo, Ann, Dr.";5\n', "SELECT SUM(n) AS s FROM data", "5"),
+        ("a;b\n1,5;2\n3,5;4\n", "SELECT SUM(b) AS s FROM data", "6"),
+    ],
+)
+def test_tables_that_are_easy_to_misread(files: _Files, table: str, sql: str, rows: str) -> None:
+    """BB-797: a wrong figure without an error is worse than none."""
+    assert _rows(files.ask("t.csv", table, sql)) == ["s", rows]
+
+
+def test_a_point_between_thousands_is_no_decimal_point(files: _Files) -> None:
+    table = "name;cost\na;1.200\nb;3.450\nc;950\n"
+
+    answer = files.ask("t.csv", table, "SELECT SUM(cost) AS s FROM data")
+
+    assert "cost (text such as '1.200', so use REPLACE and CAST" in answer
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Python 3.11 can't switch it off")
+def test_a_wrong_name_in_double_quotes_is_a_mistake(files: _Files) -> None:
+    answer = files.ask("sales.csv", _SALES, 'SELECT SUM("Amount_") AS s FROM data')
+
+    assert "no such column" in answer
+
+
+@pytest.mark.parametrize(
+    ("sql", "is_mentioned"),
+    [
+        ("SELECT SUM(b) / COUNT(*) AS s FROM data", True),
+        ("SELECT SUM(b) * 1.0 / COUNT(*) AS s FROM data", False),
+        ("SELECT AVG(b) / 2 AS s FROM data", False),
+        ("SELECT '1/2' AS s FROM data", False),
+    ],
+)
+def test_a_division_that_drops_the_rest_is_mentioned(
+    files: _Files, sql: str, is_mentioned: bool
+) -> None:
+    answer = files.ask("t.csv", "a,b\nx,1\ny,2\n", sql)
+
+    assert ("drops the rest" in answer) == is_mentioned
+
+
 def test_a_mistake_in_the_question_shows_the_columns(files: _Files) -> None:
     answer = files.ask("sales.csv", _SALES, "SELECT price FROM data")
 
@@ -212,10 +291,26 @@ def test_a_huge_value_is_refused(files: _Files) -> None:
     assert answer.startswith("Error: ")
 
 
+@pytest.mark.parametrize(
+    ("line", "is_mentioned"), [("{n} ERROR disk full", True), ("ERROR disk full", False)]
+)
+def test_lines_that_are_all_different_need_another_question(
+    files: _Files, line: str, is_mentioned: bool
+) -> None:
+    """BB-799: sarvam-105b said that a log has no most frequent error."""
+    log = "".join(f"{line.format(n=n)}\n" for n in range(50))
+    sql = "SELECT text, COUNT(*) AS n FROM lines GROUP BY text ORDER BY n DESC LIMIT 1"
+
+    answer = files.ask("app.log", log, sql)
+
+    assert ("Almost every line is different" in answer) == is_mentioned
+
+
 def test_a_long_answer_says_that_it_is_cut(files: _Files) -> None:
     answer = files.ask("n.txt", "x\n" * 5_000, "SELECT number FROM lines")
 
     assert "Only the first 200 rows are shown" in answer
+    assert "save_as" in answer
     assert len(answer) < 8_000
 
 

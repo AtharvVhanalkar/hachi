@@ -224,6 +224,25 @@ Until 1.0, a minor version can include breaking changes.
   Answers over HTTP no longer include the path of the `.env` file.
 - You can delete a key without a keychain, or without a passphrase on a computer with a keychain.
   A delete that fails now says so and exits with status 1.
+- A turn waits for an overloaded Claude server at least as long as before, unless that would take more than about a minute.
+- With a list of models, a Stop ends every wait, and a second model that is down or refuses its key no longer ends the wait for the first.
+- The waits for one model call take about a minute at most.
+  When a wait doesn't fit in the turn's time, the answer names the provider's limit.
+- `/v1/chat/completions` tells a client not to repeat a request after Hachi has waited for a rate limit, or for as long as the provider asked.
+- Asked for a Word document, a PDF, or an Excel file, Hachi now saves a web page or a CSV file that Word, a browser, or Excel opens, and says so.
+  Before, it tried one program after the other until it reached its token limit.
+- `write_file` and `edit_file` no longer replace a document or a picture with plain text.
+- Hachi sorts, filters, cleans, and converts tables and lists of any length itself, and every value that you don't ask to change stays as it was.
+  Before, the model wrote the rows again itself, and could lose some.
+- A date in an Excel file no longer ends with `00:00:00` when Hachi reads it.
+- Deleting a key also removes older copies of it from the keychain, the encrypted file, and Hachi's own `.env`.
+  If one of them can't be opened, the answer names it and says what to do.
+  Before, `hachi unset` said "Removed" while an older copy stayed.
+- A key that the provider refused during setup no longer comes back from the keychain.
+- `hachi get` says that the keychain is locked, instead of "[not set]" for a key in it.
+- The note after `hachi unset` no longer blames the shell for a line in Hachi's own `.env`, and it names the `.env` file of the current folder.
+- Removing a provider or a connector's key in the web UI says so when Hachi can't delete the key, instead of reporting success.
+  The provider stays until its key is deleted.
 - An answer that begins with words such as `[CANCELLED]` or `[INCOMPLETE]` is an answer like any other, not a stopped task.
 - The plain terminal chat (`hachi run --repl`) says why an answer stopped and what to do, instead of printing a marker such as `[INCOMPLETE]`.
 - Commands refuse values that can't work instead of saving them: `hachi config-set` an empty model, 0 tokens, or something that isn't an address, `hachi schedule add` an unknown or incomplete delivery, `hachi setup` an unknown tier, and `hachi set` an empty value.
