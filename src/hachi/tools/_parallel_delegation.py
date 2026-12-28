@@ -14,7 +14,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from dataclasses import asdict, dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from hachi.core.agent import (
     TOOL_RESULT_CHARS,
@@ -27,7 +27,8 @@ from hachi.core.agent import (
 from hachi.core.llm import record_late_spend, stop_requested
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Mapping, Sequence
+    from typing import Any
 
     from hachi.core.llm import CostTracker
 
@@ -55,30 +56,66 @@ class TaskResult:
     output: str
 
 
+@dataclass(frozen=True, slots=True)
+class DelegationCaps:
+    """Parent budget caps forwarded to delegated sub-agents."""
+
+    max_cost_usd: float = 0.0
+    max_tokens: int = 0
+    max_cost_per_turn: float = 0.0
+    max_tokens_per_turn: int = 0
+
+
+class TaskDelegate(Protocol):
+    """Runs one delegated task, with optional write targets and a model."""
+
+    def __call__(
+        self,
+        role: str,
+        task: str,
+        context: str = "",
+        *,
+        write_targets: list[str] | None = None,
+        model: str | None = None,
+    ) -> str: ...
+
+
 class _Assignment:
     """One task, the sub-agent that works on it, and whether anyone still waits for it."""
 
-    def __init__(self, index: int, spec: dict[str, str]) -> None:
+    def __init__(self, index: int, spec: Mapping[str, Any]) -> None:
         self._index = index
         self._role = str(spec.get("role", "researcher"))
         self._task = str(spec.get("task", ""))
         self._context = str(spec.get("context", ""))
+        raw_targets = spec.get("write_targets")
+        self._write_targets = (
+            [str(target) for target in raw_targets] if isinstance(raw_targets, list) else None
+        )
+        raw_model = spec.get("model")
+        self._model = raw_model if isinstance(raw_model, str) and raw_model else None
         self._given_up = threading.Event()
         self._started_at: float | None = None
         self._given_up_after = 0.0
         self.future: Future[str] = Future()
 
-    def start(
-        self, pool: ThreadPoolExecutor, delegate: Callable[[str, str, str], str], limit: float
-    ) -> None:
+    def start(self, pool: ThreadPoolExecutor, delegate: TaskDelegate, limit: float) -> None:
         """Run the task on *pool*, in the context of the turn, so that a Stop reaches it."""
         terms = DelegationTerms(limit + _LAST_CALL_SECONDS, sys.maxsize, self._given_up)
         self.future = pool.submit(contextvars.copy_context().run, self._work, delegate, terms)
 
-    def _work(self, delegate: Callable[[str, str, str], str], terms: DelegationTerms) -> str:
+    def _work(self, delegate: TaskDelegate, terms: DelegationTerms) -> str:
         self._started_at = time.monotonic()
         with delegate_on(terms):
-            return delegate(self._role, self._task, self._context)
+            if self._write_targets is None and self._model is None:
+                return delegate(self._role, self._task, self._context)
+            return delegate(
+                self._role,
+                self._task,
+                self._context,
+                write_targets=self._write_targets,
+                model=self._model,
+            )
 
     def seconds(self) -> float:
         """Return how long the sub-agent has worked."""
@@ -120,8 +157,8 @@ class _Assignment:
 
 
 def run_tasks(
-    delegate: Callable[[str, str, str], str],
-    specs: Sequence[dict[str, str]],
+    delegate: TaskDelegate,
+    specs: Sequence[Mapping[str, Any]],
     limit: float,
     max_workers: int,
     cost_tracker: CostTracker | None,
@@ -130,7 +167,8 @@ def run_tasks(
 
     Args:
         delegate: Runs a sub-agent for a role, a task, and a context, and returns its report.
-        specs: The ``role``, ``task``, and ``context`` of each task.
+        specs: The ``role``, ``task``, optional ``context``, ``write_targets``, and ``model``
+            of each task.
         limit: How many seconds each task gets, counted from its own start.
         max_workers: How many run at the same time.
         cost_tracker: Counts what a sub-agent spends after it is given up.

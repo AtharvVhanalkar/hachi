@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 import sqlite3
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from hachi.core.config import SettingsFileError, load_effective_config
 from hachi.core.events import RUN_SUSPENDED, now_iso
 from hachi.core.runtime import store, waits
 from hachi.core.runtime.resume import can_resume
 from hachi.core.runtime.state import RunState, RunStatus, WaitCondition, WaitKind
 from hachi.gateway._waiting_runs import run_so_far
-from hachi.gateway.shared_services import open_run_state_store
+from hachi.gateway.shared_services import ProcessSharedServices, open_run_state_store
 from hachi.jobs import Job
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from hachi.core.agent import SuspendWorkflow
+    from hachi.core.config import ResolvedConfig
+    from hachi.core.events import EventBus, RuntimeEvent
+    from hachi.core.runtime.waits import WaitConditionRegistry
+    from hachi.gateway.control_plane import GatewayControlPlane
     from hachi.gateway.orchestrator import AgentSession
     from hachi.jobs import JobQueue
 
@@ -162,3 +170,129 @@ def queue_missing_wakes(queue: JobQueue) -> None:
     for run in waiting:
         if run.wait and run.wait.kind is WaitKind.TIME and run.run_id not in queued:
             queue.enqueue(timed_wake_job(run, run.wait.key))
+
+
+class EventWaitBridge:
+    """Wake durable EVENT waits whose pattern matches an event on the EventBus."""
+
+    def __init__(self, wait_registry: WaitConditionRegistry, job_queue: JobQueue) -> None:
+        self._wait_registry = wait_registry
+        self._job_queue = job_queue
+        self._subscriptions: list[tuple[EventBus, Any]] = []
+
+    def attach(self, event_bus: EventBus) -> None:
+        """Subscribe to *event_bus* once so events from later sessions are heard too."""
+        if any(bus is event_bus for bus, _subscription in self._subscriptions):
+            return
+        subscription = event_bus.subscribe(
+            "*", self._on_event, mode="sync", name="durable_event_wait_bridge"
+        )
+        self._subscriptions.append((event_bus, subscription))
+
+    def stop(self) -> None:
+        """Unsubscribe from every attached event bus."""
+        for event_bus, subscription in self._subscriptions:
+            event_bus.unsubscribe(subscription)
+        self._subscriptions.clear()
+
+    def _matching_keys(self, event_name: str) -> list[str]:
+        """Return armed EVENT wait keys whose pattern matches *event_name*."""
+        keys: list[str] = []
+        for key, run_id in self._wait_registry.list_armed():
+            if key in keys:
+                continue
+            condition = self._wait_registry.get_condition(run_id)
+            if condition is None or condition.kind is not WaitKind.EVENT:
+                continue
+            if fnmatch.fnmatchcase(event_name, key):
+                keys.append(key)
+        return keys
+
+    def _on_event(self, event: RuntimeEvent) -> None:
+        """Resolve matching EVENT waits and enqueue one wake job for every run."""
+        keys = self._matching_keys(event.name)
+        if not keys:
+            return
+        result: dict[str, Any] = {
+            "reason": "event",
+            "event_name": event.name,
+            "payload": dict(event.payload),
+        }
+        run_ids: list[str] = []
+        for key in keys:
+            run_ids.extend(self._wait_registry.resolve_all(key, result))
+        if not run_ids:
+            return
+        with open_run_state_store() as runs:
+            for run_id in run_ids:
+                run = runs.get(run_id)
+                if run is None:
+                    logger.warning(
+                        "EventWaitBridge: run %r is missing; skipping event %r",
+                        run_id,
+                        event.name,
+                    )
+                    continue
+                job = wake_job(run, result)
+                self._job_queue.enqueue(job)
+                logger.info("EventWaitBridge: event %r woke run %r", event.name, run_id)
+
+
+def start_event_wait_bridge(
+    event_bus: EventBus | None,
+    wait_registry: WaitConditionRegistry,
+    job_queue: JobQueue,
+    shared: ProcessSharedServices | None = None,
+) -> EventWaitBridge | None:
+    """Attach the process EventWaitBridge to *event_bus* when a bus is active.
+
+    Args:
+        event_bus: The session's event bus, or None when the bus is off.
+        wait_registry: The process wait registry.
+        job_queue: The queue that carries the wake jobs.
+        shared: The process shared services that hold the one bridge.
+
+    Returns:
+        The process bridge, or None when no event bus is active.
+    """
+    if event_bus is None:
+        return None
+    bridge: EventWaitBridge | None = shared.event_wait_bridge if shared is not None else None
+    if bridge is None:
+        bridge = EventWaitBridge(wait_registry, job_queue)
+        if shared is not None:
+            shared.event_wait_bridge = bridge
+    bridge.attach(event_bus)
+    return bridge
+
+
+def _boot_gateway_durable_runs(
+    control_plane: GatewayControlPlane,
+    config_loader: Callable[[], ResolvedConfig] | None = None,
+) -> None:
+    """Start the event wait bridge at gateway boot when durable handlers are enabled.
+
+    Args:
+        control_plane: The gateway control plane that supplies the wake queue.
+        config_loader: Optional config reader, used by tests.
+    """
+    loader = config_loader or load_effective_config
+    try:
+        config = loader()
+    except SettingsFileError:
+        return
+    if not config.jobs.durable_handlers:
+        return
+    queue = control_plane.resolve_wake_queue()
+    if queue is None:
+        return
+    wait_registry = waits.get_wait_registry()
+    shared = ProcessSharedServices.instance()
+    if shared is not None:
+        shared.wait_registry = wait_registry
+    start_event_wait_bridge(
+        shared.event_bus if shared is not None else None,
+        wait_registry,
+        queue,
+        shared=shared,
+    )

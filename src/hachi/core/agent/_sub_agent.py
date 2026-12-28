@@ -524,13 +524,15 @@ class RoleResolver:
 
 
 def _finished_status(reply: str, steps: int) -> SubAgentStatus:
-    """Return ERROR without an answer, or when a spending cap came before a whole step.
+    """Return ERROR without an answer, when cancelled, or when a spending cap came first.
 
     An answer that the time limit cut short is a TIMEOUT.
     """
     outcome = _turn_outcome.turn_outcome(reply)
     if outcome is TurnOutcome.TIME_LIMIT:
         return SubAgentStatus.TIMEOUT
+    if outcome is TurnOutcome.CANCELLED:
+        return SubAgentStatus.ERROR
     refused = steps == 0 and outcome is TurnOutcome.SPENDING_LIMIT
     failed = refused or _turn_outcome.lacks_answer(reply)
     return SubAgentStatus.ERROR if failed else SubAgentStatus.SUCCESS
