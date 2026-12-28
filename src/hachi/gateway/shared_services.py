@@ -131,6 +131,7 @@ class ProcessSharedServices:
         wait_registry: Optional :class:`~hachi.core.runtime.waits.WaitConditionRegistry`.
                        Set by ``boot_agent`` when ``[jobs] durable_handlers=true``
                        so the scheduler sweep and wake endpoint share one registry.
+        event_wait_bridge: The process bridge that wakes runs waiting for events.
     """
 
     skill_engine: Any  # SkillEngine
@@ -161,6 +162,8 @@ class ProcessSharedServices:
 
     # Process-level WaitConditionRegistry (None when durable_handlers off).
     wait_registry: Any = field(default=None)  # WaitConditionRegistry | None
+    # Process-level EventWaitBridge (None until an event bus is active).
+    event_wait_bridge: Any = field(default=None)  # EventWaitBridge | None
     # Set by get_or_create. Every instance has the same one, so a save reaches each session.
     routing_store: RoutingConfigStore | None = field(default=None)
     # ProviderRegistry published at boot and on live search reload, so the
