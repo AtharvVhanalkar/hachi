@@ -28,6 +28,7 @@ from collections.abc import Callable
 from typing import Any
 
 from hachi.core.agent import (
+    LeaseManager,
     RoleResolver,
     SubAgentReport,
     SubAgentRuntime,
@@ -40,8 +41,9 @@ from hachi.core.memory import Delegation, FactSource, MemoryProvider, delegation
 from hachi.core.obs.trace import current as current_trace
 from hachi.core.security import PermissionGate
 from hachi.jobs import Job, JobStatus
+from hachi.og_engine.engine import SkillEngine
 from hachi.og_engine.parser import parse_og_file
-from hachi.tools._parallel_delegation import render_results, run_tasks
+from hachi.tools._parallel_delegation import DelegationCaps, render_results, run_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -662,10 +664,9 @@ def _make_delegate_parallel_tasks(
     job_queue: Any = None,
     sub_agent_llm: Any = None,
     cost_tracker: Any = None,
-    max_cost_usd: float = 0.0,
-    max_tokens: int = 0,
-    max_cost_per_turn: float = 0.0,
-    max_tokens_per_turn: int = 0,
+    skill_engine: SkillEngine | None = None,
+    lease_manager: LeaseManager | None = None,
+    caps: DelegationCaps | None = None,
 ) -> Callable[..., str]:
     """Factory: creates the delegate_parallel_tasks tool handler.
 
@@ -681,15 +682,18 @@ def _make_delegate_parallel_tasks(
         job_queue:       Optional job queue.
         sub_agent_llm:   Credential-resolved LLM client for sub-agents.
         cost_tracker:    Shared cost tracker (thread-safe).
-        max_cost_usd:        The parent session's per-session cost cap, inherited
-                             by every spawned sub-agent (0 = unlimited).
-        max_tokens:          The parent session's per-session token cap.
-        max_cost_per_turn:   The parent session's per-turn cost cap.
-        max_tokens_per_turn: The parent session's per-turn token cap.
+        skill_engine:    Optional SkillEngine; when provided, parallel sub-agent
+                         OG skill tools are rebound to each role's scope-filtered
+                         engine view, preventing scope=orchestrator leaks.
+        lease_manager:   Optional LeaseManager for write-target leases, so two
+                         concurrent tasks can't write to the same resource.
+        caps:            The parent session's budget caps, inherited by every
+                         spawned sub-agent (0 = unlimited).
 
     Returns:
         A callable that accepts ``tasks`` and returns a JSON result string.
     """
+    effective = caps or DelegationCaps()
     # Build a single-task dispatcher we can call from threads.
     _single = _make_delegate_task(
         parent_registry,
@@ -699,25 +703,27 @@ def _make_delegate_parallel_tasks(
         job_queue,
         sub_agent_llm,
         cost_tracker,
-        max_cost_usd=max_cost_usd,
-        max_tokens=max_tokens,
-        max_cost_per_turn=max_cost_per_turn,
-        max_tokens_per_turn=max_tokens_per_turn,
+        skill_engine=skill_engine,
+        lease_manager=lease_manager,
+        max_cost_usd=effective.max_cost_usd,
+        max_tokens=effective.max_tokens,
+        max_cost_per_turn=effective.max_cost_per_turn,
+        max_tokens_per_turn=effective.max_tokens_per_turn,
     )
 
     def delegate_parallel_tasks(
-        tasks: list[dict[str, str]],
+        tasks: list[dict[str, Any]],
         timeout_sec: int = _PARALLEL_DEFAULT_TIMEOUT,
     ) -> str:
         """Run up to 3 sub-agent tasks in parallel and return all results.
 
         Each item in ``tasks`` must have ``role`` and ``task`` keys and may have
-        an optional ``context`` key.  Sub-agents run concurrently (max 3 at a
-        time).  Slower tasks do not block faster ones from completing.
+        optional ``context``, ``write_targets``, and ``model`` keys.  Sub-agents
+        run concurrently (max 3 at a time).  Slower tasks do not block faster
+        ones from completing.
 
         Args:
-            tasks: List of ``{"role": "...", "task": "...", "context": "..."}``
-                   dicts, at most 10 items.
+            tasks: List of task dicts, at most 10 items.
             timeout_sec: Seconds for each task, counted from its own start (default 300).
                          The time that is left in the turn limits all of them.
 
@@ -784,6 +790,10 @@ DELEGATE_PARALLEL_TASKS_SCHEMA: dict[str, Any] = {
                         "context": {
                             "type": "string",
                             "description": "Optional background context string.",
+                        },
+                        **{
+                            key: DELEGATE_TASK_SCHEMA["input_schema"]["properties"][key]
+                            for key in ("write_targets", "model")
                         },
                     },
                     "required": ["role", "task"],
@@ -992,10 +1002,9 @@ def register_delegation_tools(
             job_queue,
             sub_agent_llm,
             cost_tracker,
-            max_cost_usd=max_cost_usd,
-            max_tokens=max_tokens,
-            max_cost_per_turn=max_cost_per_turn,
-            max_tokens_per_turn=max_tokens_per_turn,
+            skill_engine=skill_engine,
+            lease_manager=lease_manager,
+            caps=DelegationCaps(max_cost_usd, max_tokens, max_cost_per_turn, max_tokens_per_turn),
         ),
     )
     registry.register(
