@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from hachi.cli.main import app
 from hachi.core.config import HachiPaths, get_hachi_paths
 from hachi.core.runtime.forgetting import open_stores
+from hachi.core.runtime.maintenance import prune_old_sessions, run_storage_maintenance
 from hachi.core.runtime.state import RunState, RunStatus
 from hachi.core.runtime.store import RunStateStore
 from hachi.core.sessions import SessionStore
@@ -24,9 +25,7 @@ from hachi.core.storage import (
     checkpoint_and_compact_sqlite,
     prune_dead_letter_jobs,
     prune_files_and_orphan_blobs,
-    prune_old_sessions,
     prune_terminal_runs,
-    run_storage_maintenance,
 )
 from hachi.jobs.queue import Job, JobStatus, SQLiteJobQueue
 

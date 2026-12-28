@@ -7,7 +7,8 @@ from rich.console import Console
 from rich.panel import Panel
 
 from hachi.core.config import get_hachi_paths
-from hachi.core.storage import MaintenancePolicy, run_storage_maintenance
+from hachi.core.runtime.maintenance import run_storage_maintenance
+from hachi.core.storage import MaintenancePolicy
 
 console = Console()
 

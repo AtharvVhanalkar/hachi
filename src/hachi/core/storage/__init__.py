@@ -79,9 +79,7 @@ if TYPE_CHECKING:
         checkpoint_and_compact_sqlite,
         prune_dead_letter_jobs,
         prune_files_and_orphan_blobs,
-        prune_old_sessions,
         prune_terminal_runs,
-        run_storage_maintenance,
     )
     from hachi.core.storage._word_forms import (
         find_words,
@@ -151,9 +149,7 @@ _EXPORTS = {
     "checkpoint_and_compact_sqlite": "_retention",
     "prune_dead_letter_jobs": "_retention",
     "prune_files_and_orphan_blobs": "_retention",
-    "prune_old_sessions": "_retention",
     "prune_terminal_runs": "_retention",
-    "run_storage_maintenance": "_retention",
 }
 
 __all__ = [
@@ -206,7 +202,6 @@ __all__ = [
     "match_any_word",
     "prune_dead_letter_jobs",
     "prune_files_and_orphan_blobs",
-    "prune_old_sessions",
     "prune_terminal_runs",
     "quarantine_corrupt_file",
     "read_content",
@@ -215,7 +210,6 @@ __all__ = [
     "read_words",
     "resolve_media_type",
     "resolve_scanner",
-    "run_storage_maintenance",
     "set_aside_database",
     "split_unspaced",
     "split_unspaced_words",
