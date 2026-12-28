@@ -22,13 +22,14 @@ from hachi.cli.stop_signals import finish_first, ignore_repeats, stop_as_with_ct
 from hachi.core.config import (
     default_api_key_env_for,
     get_hachi_paths,
+    load_effective_config,
     load_usable_config,
     read_env,
     set_env_default,
 )
 from hachi.core.security import create_default_secret_store
 from hachi.gateway.control_plane import GatewayControlPlane, GatewayHTTPServer
-from hachi.gateway.run_wakes import queue_missing_wakes
+from hachi.gateway.run_wakes import _boot_gateway_durable_runs, queue_missing_wakes
 from hachi.gateway.workspace import ensure_workspace
 
 if TYPE_CHECKING:
@@ -594,4 +595,5 @@ def _build_gateway_control_plane(
             )
         )
         _bind_runtime_wake_queue(cp, support)
+        _boot_gateway_durable_runs(cp, load_effective_config)
     return cp

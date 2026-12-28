@@ -11465,6 +11465,33 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: added `MaintenancePolicy` (with `orphan_blob_grace_seconds`), `MaintenanceReport`, `prune_old_sessions` (which delegates to `forget_conversations_before` so paused or waiting runs and other leftovers of expired sessions are removed too), `prune_terminal_runs`, `prune_dead_letter_jobs`, `prune_files_and_orphan_blobs` (skipping sweeps when `files.db` is missing or unreadable, honoring the orphan age grace, and skipping both sweeps when retention days is zero), `checkpoint_and_compact_sqlite`, and `run_storage_maintenance` in `src/hachi/core/storage/_retention.py` (exported through `src/hachi/core/storage/__init__.py`), added the `hachi maintain` CLI command (including `--dead-letter-days`) in `src/hachi/cli/commands/maintenance.py` (registered in `src/hachi/cli/main.py`), and added best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after periodic retention sweeps in `src/hachi/jobs/queue/_worker.py`.
 - Avoid: keep dead-letter job pruning separate from `cleanup_completed()`, never prune active `running` or `waiting` runs unless their expired session is forgotten through `forget_conversations_before`, never sweep orphan blobs when `files.db` cannot be read, always honor an orphan age grace so in-progress uploads are not deleted, honor zero retention days by disabling file and orphan sweeps, validate blob paths stay inside `blobs_dir` before unlinking, and run `PRAGMA wal_checkpoint(TRUNCATE)` after retention sweeps so WAL files stay bounded.
 - Locked by: `tests/test_sqlite_retention_and_vacuum.py` and `tests/unit/jobs/test_retention_sweep_steps.py`.
+### BB-1452: Tasks that waited for an event never went on
+
+- Symptom: A durable run suspended on `WaitKind.EVENT` never woke when its event was published.
+  When two runs waited on the same event pattern, arming the second run replaced the first, and after a later session replaced the process event bus the bridge stopped hearing events.
+- Root cause: Nothing subscribed `EventBus` events to `WaitKind.EVENT` patterns, `WaitConditionRegistry` stored one run per key, and the bridge listened only to the first bus.
+- Fix: `EventWaitBridge` in `src/hachi/gateway/run_wakes.py` listens on every bus that `boot_agent` creates, including when `_boot_gateway_durable_runs` starts it at gateway boot, `WaitConditionRegistry` keeps every run armed on a key, and each wake goes through `wake_job` so the job carries `session_id`.
+- Avoid: Keep every waiter armed on a shared key, and attach the event wait bridge to every bus a session opens.
+- Locked by: `tests/test_event_waits.py`.
+
+### BB-1453: A quiet gateway SSE turn polled about 20 times a second
+
+- Symptom: While a turn ran and the model was quiet, `session_event_stream` read the session event log every 50 ms.
+  When a client disconnected, `_handle_disconnect` called `control_plane.interrupt` on the asyncio event loop thread.
+- Root cause: `session_event_stream` in `src/hachi/gateway/session_stream.py` slept for `_BUSY_PAUSE_SECONDS` whenever a session was running, even when no events arrived, and called `_handle_disconnect` directly from its async loop.
+- Fix: The stream waits on the `RunningTurns.bell()` event for up to `window.poll_interval` while a turn is quiet, yields when `poll_interval <= 0`, and offloads `_handle_disconnect` through `anyio.to_thread.run_sync`.
+- Avoid: Don't busy-poll a running turn while its stream is quiet, and don't call `control_plane.interrupt` on the asyncio event loop.
+- Locked by: `tests/test_gateway_stream_wait.py`.
+
+### BB-1454: Parallel delegation leaked orchestrator skills, skipped leases, dropped schema options, and saved stopped sub-agents as facts
+
+- Symptom: `delegate_parallel_tasks` ran sub-agents with the orchestrator's `SkillEngine`, so they could read `scope=orchestrator` skill nodes, and ignored `write_targets`, so parallel tasks took no write leases.
+  The parallel schema listed only `role`, `task`, and `context`, so the model could not pass `write_targets` or `model`.
+  A stopped sub-agent reported `SUCCESS`, and its partial answer was saved as a fact.
+- Root cause: `_make_delegate_parallel_tasks` called `_make_delegate_task` without `skill_engine` or `lease_manager`; `_parallel_delegation` kept only `role`, `task`, and `context`; `DELEGATE_PARALLEL_TASKS_SCHEMA` omitted `write_targets` and `model`; and `SubAgentRuntime._finished_status` mapped `TurnOutcome.CANCELLED` to `SUCCESS`.
+- Fix: `_make_delegate_parallel_tasks` passes `skill_engine` and `lease_manager` to `_make_delegate_task`; `DELEGATE_PARALLEL_TASKS_SCHEMA` exposes `write_targets` and `model` and `_parallel_delegation` forwards both to each task; `_finished_status` maps `TurnOutcome.CANCELLED` to `SubAgentStatus.ERROR`, so `_persist_delegation_result` saves no fact for a stopped sub-agent.
+- Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
+- Locked by: `tests/test_cancellation_and_subagent_isolation.py` (including `test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager`, which asserts `shared_info` is visible and `orch_only` is hidden), `tests/test_parallel_delegation.py::test_schema_structure`, and `tests/test_og_rbac.py::test_register_delegation_tools_passes_engine`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

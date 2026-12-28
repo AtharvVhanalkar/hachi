@@ -1833,6 +1833,7 @@ def _configure_mcp_servers(
             :func:`~hachi.gateway.workspace.load_config`).  When provided,
             ``config.get("mcp_servers", {})`` entries are parsed and started
             after the ``.og`` pass, subject to the same permission gate.
+        definitions: Shared MCP server definitions keyed by server name.
     """
     packs_root = str(get_hachi_paths().skills_dir / "packs")
 
@@ -3146,6 +3147,10 @@ def boot_agent(
         # first agent does it, because later ones would take a run in progress for a crash.
         if _shared.claim_background_task("boot_recover_runs"):
             _boot_recover_runs(job_queue, _job_registry, _wait_registry, emit_runtime_event)
+
+        from hachi.gateway.run_wakes import start_event_wait_bridge
+
+        start_event_wait_bridge(_event_bus, _wait_registry, job_queue, _shared)
 
         logger.info("boot_agent: durable-run machinery active (durable_handlers=true)")
     else:
