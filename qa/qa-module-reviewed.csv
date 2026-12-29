@@ -571,6 +571,10 @@ tests/integration/test_unanswered_questions.py,Memory & Context
 tests/integration/test_unfinished_calls.py,LLM & Providers
 tests/integration/test_unreadable_settings_pages.py,API & Gateway
 tests/test_approval_session_ownership.py,API & Gateway
+tests/unit/benchmarks/desktop/test_figures.py,QA Infrastructure
+tests/unit/benchmarks/desktop/test_processes.py,QA Infrastructure
+tests/unit/benchmarks/desktop/test_results.py,QA Infrastructure
+tests/unit/benchmarks/desktop/test_sampling.py,QA Infrastructure
 tests/unit/benchmarks/longmemeval/test_answer.py,AI Evaluation
 tests/unit/benchmarks/longmemeval/test_code_version.py,AI Evaluation
 tests/unit/benchmarks/longmemeval/test_dataset.py,AI Evaluation
