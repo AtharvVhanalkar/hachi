@@ -18,6 +18,7 @@ import { apiGet, apiSend, USE_MOCKS } from '../client';
 import { dedupe } from '../dedupe';
 import { registerLoader } from '../live';
 import { useStore } from '../../store/store';
+import { findRetry } from './workRetry';
 import type { Run, FailedTask, FinishedTask, Routine, RoutineRun } from '../types';
 import { EMPTY_VALUE } from '../../ui/format';
 
@@ -138,22 +139,6 @@ function adaptJob(raw: GatewayJob): Run {
   };
 }
 
-/** Return the routine that can run a failed job again, or why there is none. */
-function retryOf(
-  { job_id, kind }: GatewayJobFailure,
-  schedules: GatewaySchedule[],
-): Pick<FailedTask, 'scheduleId' | 'noRetry'> {
-  // The job of a routine is named "schedule:", its id, and a part that differs for each run.
-  const routine = schedules.find((s) => job_id.startsWith(`schedule:${s.schedule_id}:`));
-  if (routine) return { scheduleId: routine.schedule_id };
-  if (kind === 'schedule') {
-    return { noRetry: "This routine was deleted, so it can't run again." };
-  }
-  return {
-    noRetry: "Hachi can't run this job again. If you still need it, ask for it in a conversation.",
-  };
-}
-
 function adaptJobFailure(raw: GatewayJobFailure, schedules: GatewaySchedule[]): FailedTask {
   const numId = _idCounter(raw.job_id);
   const when = raw.timestamp
@@ -171,7 +156,7 @@ function adaptJobFailure(raw: GatewayJobFailure, schedules: GatewaySchedule[]): 
     cost: 0,
     error: raw.error ?? 'Unknown error',
     owner: raw.kind ?? undefined,
-    ...retryOf(raw, schedules),
+    ...findRetry(raw, schedules),
   };
 }
 
