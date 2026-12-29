@@ -11701,7 +11701,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Cut off the parameters of a media type before you compare it.
 - Locked by: `test_a_recording_keeps_the_name_of_its_format` in `tests/integration/test_speech_provider.py`, and `test_what_you_say_while_you_hold_the_button_is_sent` in `tests/e2e/web_ui/test_voice.py`.
 
-### BB-1487: "Test" on the card of a working Ollama said "Connection failed"
+### BB-1487: The card of a working Ollama said that the connection failed
 
 - Symptom: For an Ollama whose address ends in `/v1`, "Test connection" in the dialog said "Connected" and chats worked.
   "Test" on the card of the same provider said "HTTP 404".
