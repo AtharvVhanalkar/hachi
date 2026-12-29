@@ -33,7 +33,12 @@ const OWN_ADDRESS: &str = if cfg!(windows) {
 } else {
     "tauri://localhost/"
 };
-const STARTING_PAGE: &str = "starting.html";
+const STARTING_PAGE: &str = include_str!("../../pages/starting.html");
+const STYLE: &str = include_str!("../../pages/style.css");
+const MARK: &str = include_str!("../../pages/mark.svg");
+/// Where the start page is written. The web UI then loads in the process that WebKit started for
+/// it, while a page with an address of its own would keep that process and need a second one.
+const BLANK: &str = "about:blank";
 const HOME_PAGE: &str = "/";
 
 /// Opens the main window and chooses what it shows.
@@ -125,10 +130,11 @@ impl MainWindow {
     fn open(&self, app: &AppHandle) -> tauri::Result<()> {
         let popups = self.popups.clone();
         let (opener, navigator) = (app.clone(), app.clone());
-        let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(STARTING_PAGE.into()))
+        let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(blank_page()?))
             .title("Hachi")
             .inner_size(SIZE.0, SIZE.1)
             .min_inner_size(MIN_SIZE.0, MIN_SIZE.1)
+            .initialization_script(starting_script())
             .initialization_script(&self.scripts)
             // The page takes dropped files itself, as in a browser.
             .disable_drag_drop_handler()
@@ -153,7 +159,7 @@ impl MainWindow {
             }
             return false;
         }
-        if url.as_str().starts_with(OWN_ADDRESS) || url.as_str() == "about:blank" {
+        if url.as_str().starts_with(OWN_ADDRESS) || url.as_str() == BLANK {
             return true;
         }
         match choose_destination(url, &self.gateway) {
@@ -167,7 +173,7 @@ impl MainWindow {
     }
 
     fn try_again(&self, app: &AppHandle) {
-        if let Err(error) = own_page(STARTING_PAGE).and_then(|page| navigate(app, page)) {
+        if let Err(error) = blank_page().and_then(|page| navigate(app, page)) {
             log::error!("Could not show the start page: {error}");
         }
         (self.start)(app);
@@ -178,6 +184,21 @@ fn navigate(app: &AppHandle, address: Url) -> tauri::Result<()> {
     // Without a window there is nothing to show: opening it asks for a gateway again.
     app.get_webview_window(LABEL)
         .map_or(Ok(()), |window| window.navigate(address))
+}
+
+fn blank_page() -> tauri::Result<Url> {
+    Url::parse(BLANK).map_err(tauri::Error::InvalidUrl)
+}
+
+/// Return the script that fills the blank page while Hachi starts.
+fn starting_script() -> String {
+    let page = STARTING_PAGE.replace("<!-- mark.svg -->", MARK);
+    let page = serde_json::Value::from(format!("<title>Hachi</title><style>{STYLE}</style>{page}"));
+    format!(
+        "if (location.href === '{BLANK}') addEventListener('DOMContentLoaded', () => {{ \
+         document.documentElement.lang = 'en'; \
+         document.documentElement.innerHTML = {page}; }});"
+    )
 }
 
 fn own_page(name: &str) -> tauri::Result<Url> {
