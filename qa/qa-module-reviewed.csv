@@ -404,6 +404,7 @@ tests/unit/core/runtime/test_job_handlers.py,Jobs & Scheduling
 tests/unit/core/security/test_command_policy.py,Security & Trust
 tests/unit/core/security/test_process_containment.py,Security & Trust
 tests/unit/core/sessions/test_session_links.py,Persistence & Data Integrity
+tests/unit/desktop/test_bundle_runtime.py,QA Infrastructure
 tests/unit/core/sessions/test_turn_search.py,Memory & Context
 tests/unit/core/storage/test_document_extraction.py,Files & Workspace
 tests/unit/core/storage/test_full_text.py,Memory & Context
