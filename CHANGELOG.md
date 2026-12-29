@@ -10,6 +10,8 @@ Until 1.0, a minor version can include breaking changes.
 
 - `hachi gateway --web-ui` serves the web UI too, as `hachi serve` does.
   Without the option, `hachi gateway` serves only the API, as before.
+- The background service serves the web UI at `http://127.0.0.1:8787`, and the desktop app can use it.
+  Run `hachi daemon install` once more to update a service that you installed before.
 
 ### Fixed
 

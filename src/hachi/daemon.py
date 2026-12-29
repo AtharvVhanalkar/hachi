@@ -197,6 +197,8 @@ def _build_argv(config: DaemonConfig) -> list[str]:
         "--port",
         str(config.port),
         "--runtime",
+        # The desktop app shows the web UI of the gateway that already runs.
+        "--web-ui",
     ]
 
 

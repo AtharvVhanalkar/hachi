@@ -814,6 +814,8 @@ They authenticate over `httpx` (a base dependency) via OAuth (Google) or pasted 
 ## Always-on background daemon
 
 Hachi can run the gateway as a persistent background service that starts automatically when you log in.
+The service also serves the web UI, at `http://127.0.0.1:8787` unless you choose another address or port.
+The page asks you to sign in with the gateway token, as described in [the gateway section](#gateway-hachi-gateway).
 This powers proactive scheduling: the `schedule run-due` tick happens continuously without a manual `hachi schedule run-due` call.
 
 ### Install / manage
@@ -838,6 +840,10 @@ hachi daemon stop
 # Remove the daemon completely
 hachi daemon uninstall
 ```
+
+Install again to change the address or the port, or to update a service that an older Hachi installed.
+This replaces the service and restarts it, and an address or port that you don't name goes back to the default.
+A service that an older Hachi installed serves only the API until you do.
 
 ### Platform details
 
