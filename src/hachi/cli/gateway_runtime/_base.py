@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import AbstractContextManager
 from dataclasses import asdict
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -110,6 +111,8 @@ class _RuntimeBase:
         # Opens the chat of a task that waited. The control plane sets it, so that the chat
         # counts as open (BB-708).
         self.open_for_task: Callable[[str], AbstractContextManager[str]] | None = None
+        # Wakes the streams of a session that has recorded an event. The control plane sets it.
+        self.wake_streams: Callable[[str], None] | None = None
         # Set by _start_gateway_server so the first session boot resumes it.
         self._pending_resume_session_id: str | None = None
         # Authoring state: pending patches and revert snapshots, per instance.
@@ -192,7 +195,7 @@ class _RuntimeBase:
     ) -> AgentSession:
         """Boot a fresh agent, optionally replaying *resume_session_id* history."""
         agent = boot_agent(
-            on_event=self._on_event,
+            on_event=partial(self._note_event, session_id),
             resume_session_id=resume_session_id,
             session_id=session_id,
         )
@@ -203,6 +206,13 @@ class _RuntimeBase:
         if worker is not None:
             _GATEWAY_RESIDENT_WORKER = worker
         return agent
+
+    def _note_event(self, session_id: str, name: str, payload: dict[str, Any]) -> None:
+        """Tell the session's streams about an event, which is in its log by now."""
+        if self.wake_streams is not None:
+            self.wake_streams(session_id)
+        if self._on_event is not None:
+            self._on_event(name, payload)
 
     def _get_agent(self, session_id: str) -> AgentSession:
         with self._agents_lock:

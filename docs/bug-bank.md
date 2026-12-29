@@ -11573,6 +11573,15 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: `PageError` in `frontend/src/components/shell/PageError.tsx` shows inside the page area, asks for the gateway, and once it answers, fetches the page's scripts anew and loads the page again.
 - Avoid: Give every fetch that can fail while the gateway is away a way back, also the ones that the router makes.
 - Locked by: `frontend/src/components/shell/PageError.test.tsx`.
+### BB-1465: Chat text reached the browser in lumps of about a second
+
+- Symptom: With a model that writes 5 or 10 tokens a second, the web chat showed new text about once a second.
+  With a model that thought for 0.8 s first, the first words came another 0.3 s later at any speed.
+- Root cause: `session_event_stream` waits on `RunningTurns.bell()` while the log has nothing new, and the bell rang only when a turn started, so an event recorded during the wait stayed unread for up to `poll_interval` (1 s).
+- Fix: The runtime calls `RunningTurns.note_event` after an agent has put an event in its log, which wakes the streams of that session, and `_BUSY_PAUSE_SECONDS` is 0.033, for 30 updates a second.
+  A wake-up that finds nothing new is followed by the same pause, and doesn't count as an idle poll.
+- Avoid: Wake a waiting reader when there is something to read, after it can be read, and clear the wake-up before you look, not after.
+- Locked by: `test_the_end_of_a_quiet_turn_reaches_every_stream_at_once` and `test_a_stream_under_the_saved_id_gets_a_resumed_turn_at_once` in `tests/integration/test_turn_events.py`, and `tests/unit/gateway/test_session_stream.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
