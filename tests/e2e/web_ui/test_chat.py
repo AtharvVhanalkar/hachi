@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from playwright.sync_api import expect
 
@@ -16,6 +16,7 @@ from tests.e2e.web_ui.actions import (
     send,
     start_chat,
     wait_for_reply,
+    wait_until_stored,
 )
 from tests.e2e.web_ui.served import Answer
 
@@ -285,3 +286,74 @@ def test_a_suggestion_starts_a_conversation(page: Page, web_ui: ServedWebUi) -> 
     button(page, "Create a routine").click()
 
     expect(reply_with(page, "Let us begin.")).to_be_visible()
+
+
+def test_a_file_that_was_not_uploaded_holds_the_message_back(
+    page: Page, web_ui: ServedWebUi
+) -> None:
+    start_chat(page, web_ui)
+    chats = len(web_ui.model.chats)
+    page.route(re.compile("/api/files[^/]*$"), lambda route: route.abort())
+    file = {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"The secret is blue."}
+    page.locator("input[type=file]").set_input_files(file)  # type: ignore[arg-type]
+    message_box(page).fill("What is this?")
+    warning = page.get_by_text("Remove failed attachments before sending.")
+
+    expect(warning).to_be_visible()
+    expect(button(page, "Send message")).to_be_disabled()
+    message_box(page).press("Enter")
+    assert len(web_ui.model.chats) == chats
+    button(page, "Remove notes.txt").click()
+
+    expect(warning).to_have_count(0)
+    send(page, web_ui, "Never mind", Answer("All right."))
+    expect(reply_with(page, "All right.")).to_be_visible()
+
+
+def test_the_menu_of_commands_works_with_the_mouse_and_opens_the_conversations(
+    page: Page, web_ui: ServedWebUi
+) -> None:
+    start_chat(page, web_ui)
+    box = message_box(page)
+    menu = page.get_by_role("listbox", name="Slash commands")
+
+    box.press_sequentially("/")
+    menu.get_by_role("option").filter(has_text="/memory").click()
+    expect(box).to_have_value("/memory ")
+    box.fill("")
+    box.press_sequentially("/")
+    for _step in range(3):
+        box.press("ArrowDown")
+    box.press("Enter")
+
+    expect(page.get_by_role("group", name="Recent sessions")).to_be_visible()
+    expect(box).to_have_value("")
+
+
+def test_deleting_a_conversation_can_forget_what_it_taught(page: Page, web_ui: ServedWebUi) -> None:
+    web_ui.model.title = f"Taught {threading.get_native_id()}{id(page)}"
+    start_chat(page, web_ui)
+    # Only a fact that no other conversation taught can be forgotten along with this one.
+    fact = f"The shelf number is {id(page)}."
+    wait_until_stored(web_ui, "/jobs/active", [], lambda jobs: jobs)
+    before = web_ui.model.facts
+    web_ui.model.facts = {"nodes": [{"name": "shelf", "role": "fact", "dense": fact}]}
+    send(page, web_ui, f"{fact} Please remember it.", Answer("Noted."))
+    wait_for_reply(page)
+
+    def knows_it(memory: dict[str, Any]) -> bool:
+        return fact in [known["text"] for group in memory["groups"] for known in group["facts"]]
+
+    wait_until_stored(web_ui, "/memory", True, knows_it)
+    web_ui.model.facts = before
+    page.get_by_role("button", name=f"{web_ui.model.title}: switch conversation").click()
+    button(page, f"Delete {web_ui.model.title}").click()
+    dialog = page.get_by_role("dialog", name="Delete this conversation?")
+    button(dialog, "Show the fact").click()
+    expect(dialog.get_by_text(fact)).to_be_visible()
+    dialog.locator("label", has_text="Also forget this fact").click()
+    button(dialog, "Delete").click()
+
+    expect_toast(page, "Conversation deleted, and its facts forgotten")
+    wait_until_stored(web_ui, "/memory", False, knows_it)
+    assert web_ui.model.title not in web_ui.api().get("/sessions").text
