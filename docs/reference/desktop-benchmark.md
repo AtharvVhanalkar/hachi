@@ -48,7 +48,7 @@ uv run python -m benchmarks.desktop --output benchmarks/DESKTOP_BASELINE.json
 
 `benchmarks/desktop/budgets.py` holds the most that a figure may be, as the median of the trials.
 A limit is the highest of at least three trials plus 10%.
-The stages after 100 and 300 turns, and the soak, have no limits yet.
+The stages after 100 and 300 turns, and the soak, have too few trials for limits.
 
 ## Results
 
@@ -71,8 +71,27 @@ It took 3.8 seconds (2.7 to 7.3) until the web UI could be used, and 1.0 second 
 - The Mac was busy with other work, with a load of 15 to 39 on 15 cores.
   That changes the times much more than the memory.
 - The trials ran one at a time, with the program outside its bundle, because macOS refused to start new bundles that night.
-- Chats of 100 and 300 turns, the soak, and Chrome were not measured.
-  So nothing is known yet about growth over many hours.
+- Chrome was not measured.
+
+### Long chats and leaks
+
+One trial had a longer chat, so these figures have no range.
+
+| Stage | App with all of WebKit | Gateway |
+|:--|--:|--:|
+| 100 turns | 243 | 112 |
+| 300 turns | 323 | 117 |
+
+The soak held 40 conversations and then rested with a hidden window.
+
+| Process | MB per 100 turns | MB per hour at rest |
+|:--|--:|--:|
+| App | 0.1 | 0.4 |
+| Page | 2.2 | 0.8 |
+| Gateway | 6.2 | 0.0 |
+
+Nothing grew much at rest.
+The gateway grew with use, and why isn't known yet.
 
 ### What made it smaller
 

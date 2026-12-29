@@ -1,6 +1,6 @@
 [package]
 name = "hachi-desktop"
-version = "0.4.1"
+version = "0.5.0"
 description = "Hachi in a desktop window"
 authors = ["Open Gigantic"]
 license = "Apache-2.0"

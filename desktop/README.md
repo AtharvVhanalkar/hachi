@@ -38,8 +38,8 @@ Set `HACHI_DESKTOP_PORT` to use another port than 8787, for example when Hachi a
 
 ## Build the app for other people
 
-This works on macOS.
-It was tested on Apple silicon only.
+The commands are the same on macOS (Apple silicon), Windows, and Linux, and build for the system they run on.
+`.github/workflows/desktop-installers.yml` builds and starts the app on Windows and Linux, and lists the packages that Linux needs.
 You need Rust, Node 22, and uv.
 Start in the root of the repository:
 
