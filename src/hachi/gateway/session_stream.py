@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 # How long a stream lets events gather after it woke up. Text arrives in small pieces, and a
 # browser draws the whole message again for each batch.
-_BUSY_PAUSE_SECONDS = 0.05
+_BUSY_PAUSE_SECONDS = 0.033
 
 
 @dataclass(frozen=True, slots=True)
