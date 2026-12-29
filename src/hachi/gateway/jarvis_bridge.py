@@ -10,15 +10,17 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
 
 from hachi.core.config import read_env
 from hachi.gateway.schemas.jarvis import (
@@ -26,6 +28,7 @@ from hachi.gateway.schemas.jarvis import (
     JarvisLocalModelStatus,
     JarvisPermissionsStatus,
     JarvisPreviewResponse,
+    JarvisSettingsPane,
     JarvisStatusResponse,
 )
 
@@ -35,6 +38,7 @@ DEFAULT_JARVIS_VERSION = "1.1.0"
 DEFAULT_LOCAL_MODEL = "mlx-community/Qwen3.5-9B-4bit"
 GITHUB_RELEASE_BASE = "https://github.com/NaMan6122/hachi-desktop-use/releases/latest/download"
 APP_BUNDLE_NAME = "Hachi Desktop Helper.app"
+_DOWNLOAD_CHUNK_BYTES = 256 * 1024
 
 
 def _install_root() -> Path:
@@ -71,7 +75,7 @@ def find_jarvis_binary() -> Path | None:
 
 
 def _run_jarvis_json(binary: Path, args: list[str], *, timeout: float = 20.0) -> dict[str, object]:
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603 -- helper path found by Hachi, argument list, no shell
         [str(binary), *args],
         capture_output=True,
         text=True,
@@ -149,6 +153,12 @@ def get_jarvis_status() -> JarvisStatusResponse:
     )
 
 
+def _archive_version(archive: Path) -> tuple[int, ...]:
+    """Return the version in an archive's name, or an empty tuple when it has no number."""
+    match = re.match(r"hachi-desktop-helper-v(\d+(?:\.\d+)*)", archive.name)
+    return tuple(int(part) for part in match[1].split(".")) if match else ()
+
+
 def _find_local_archive() -> Path | None:
     env_archive = read_env("HACHI_JARVIS_ARCHIVE_PATH")
     if env_archive:
@@ -163,9 +173,10 @@ def _find_local_archive() -> Path | None:
     for root in search_roots:
         if not root.is_dir():
             continue
-        archives = sorted(root.glob("hachi-desktop-helper-v*-macos-arm64.tar.gz"), reverse=True)
-        if archives:
-            return archives[0]
+        archives = root.glob("hachi-desktop-helper-v*-macos-arm64.tar.gz")
+        newest = max(archives, key=_archive_version, default=None)
+        if newest is not None:
+            return newest
     return None
 
 
@@ -202,6 +213,59 @@ def _extract_app_archive(archive_path: Path, target_dir: Path) -> Path:
     return jarvis_bin
 
 
+def _progress(stage: str, percent: int, message: str) -> dict[str, object]:
+    return {"event": "progress", "stage": stage, "percent": percent, "message": message}
+
+
+def _download_archive(url: str, target: Path) -> Iterator[dict[str, object]]:
+    """Save the archive at ``url`` to ``target`` and yield progress events."""
+    if urlsplit(url).scheme not in {"https", "http"}:
+        raise ValueError("The archive URL must start with https:// or http://.")
+    # The archive is compressed already, and its size has to match Content-Length.
+    headers = {"User-Agent": "hachi-gateway/0.4", "Accept-Encoding": "identity"}
+    with (
+        httpx.stream("GET", url, headers=headers, timeout=120, follow_redirects=True) as response,
+        target.open("wb") as file,
+    ):
+        response.raise_for_status()
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        for chunk in response.iter_raw(_DOWNLOAD_CHUNK_BYTES):
+            file.write(chunk)
+            done += len(chunk)
+            if total > 0:
+                done_mb = done / (1024 * 1024)
+                total_mb = total / (1024 * 1024)
+                yield _progress(
+                    "download",
+                    min(68, 22 + int((done / total) * 46)),
+                    f"Downloaded {done_mb:.1f} MB of {total_mb:.1f} MB.",
+                )
+
+
+def _install_archive(archive: Path, version: str, source: str) -> Iterator[dict[str, object]]:
+    """Install the helper from ``archive``, start its service, and yield progress events."""
+    yield _progress("extract", 76, "Installing Hachi Desktop Helper into Application Support.")
+    jarvis_bin = _extract_app_archive(archive, _install_root())
+    manifest = {"version": version, "source": source, "binary": str(jarvis_bin)}
+    (_install_root() / "jarvis-manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+
+    yield _progress("verify", 92, "Verifying Jarvis companion binary.")
+    _run_jarvis_json(jarvis_bin, ["status"], timeout=15.0)
+    _run_jarvis_json(jarvis_bin, ["service", "install"], timeout=15.0)
+    yield {
+        "event": "complete",
+        "stage": "installed",
+        "percent": 100,
+        "binary_path": str(jarvis_bin),
+        "version": version,
+        "source": source,
+        "message": "Jarvis is installed and running on watch (hold Right Option anytime).",
+    }
+
+
 def iter_install_events(
     *,
     archive_url: str | None = None,
@@ -218,102 +282,26 @@ def iter_install_events(
         return
 
     target_version = (version or DEFAULT_JARVIS_VERSION).strip()
-    yield {
-        "event": "progress",
-        "stage": "locate",
-        "percent": 12,
-        "message": "Looking for the signed macOS Jarvis companion package.",
-    }
+    yield _progress("locate", 12, "Looking for the signed macOS Jarvis companion package.")
 
     local_archive = _find_local_archive() if not archive_url else None
-    temp_download: Path | None = None
-    source_label = ""
-
     try:
         if local_archive is not None:
-            archive_path = local_archive
-            source_label = f"local:{local_archive.name}"
-            yield {
-                "event": "progress",
-                "stage": "download",
-                "percent": 48,
-                "message": f"Using verified local package {local_archive.name}.",
-            }
-        else:
-            archive_name = f"hachi-desktop-helper-v{target_version}-macos-arm64.tar.gz"
-            url = archive_url or f"{GITHUB_RELEASE_BASE}/{archive_name}"
-            source_label = url
-            yield {
-                "event": "progress",
-                "stage": "download",
-                "percent": 22,
-                "message": "Downloading Hachi Desktop Helper for Apple Silicon.",
-            }
-            fd, raw_tmp = tempfile.mkstemp(prefix="hachi-jarvis-", suffix=".tar.gz")
-            os.close(fd)
-            temp_download = Path(raw_tmp)
-            req = urllib.request.Request(url, headers={"User-Agent": "hachi-gateway/0.4"})
-            with urllib.request.urlopen(req, timeout=120) as resp, temp_download.open("wb") as fh:
-                total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    done += len(chunk)
-                    if total > 0:
-                        pct = min(68, 22 + int((done / total) * 46))
-                        done_mb = done / (1024 * 1024)
-                        total_mb = total / (1024 * 1024)
-                        yield {
-                            "event": "progress",
-                            "stage": "download",
-                            "percent": pct,
-                            "message": f"Downloaded {done_mb:.1f} MB of {total_mb:.1f} MB.",
-                        }
-            archive_path = temp_download
+            yield _progress("download", 48, f"Using verified local package {local_archive.name}.")
+            source = f"local:{local_archive.name}"
+            yield from _install_archive(local_archive, target_version, source)
+            return
 
-        yield {
-            "event": "progress",
-            "stage": "extract",
-            "percent": 76,
-            "message": "Installing Hachi Desktop Helper into Application Support.",
-        }
-        jarvis_bin = _extract_app_archive(archive_path, _install_root())
-
-        manifest = _install_root() / "jarvis-manifest.json"
-        manifest.write_text(
-            json.dumps(
-                {"version": target_version, "source": source_label, "binary": str(jarvis_bin)},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        yield {
-            "event": "progress",
-            "stage": "verify",
-            "percent": 92,
-            "message": "Verifying Jarvis companion binary.",
-        }
-        _run_jarvis_json(jarvis_bin, ["status"], timeout=15.0)
-        _run_jarvis_json(jarvis_bin, ["service", "install"], timeout=15.0)
-        yield {
-            "event": "complete",
-            "stage": "installed",
-            "percent": 100,
-            "binary_path": str(jarvis_bin),
-            "version": target_version,
-            "source": source_label,
-            "message": "Jarvis is installed and running on watch (hold Right Option anytime).",
-        }
-    except (OSError, ValueError, urllib.error.URLError, tarfile.TarError) as exc:
+        archive_name = f"hachi-desktop-helper-v{target_version}-macos-arm64.tar.gz"
+        url = archive_url or f"{GITHUB_RELEASE_BASE}/{archive_name}"
+        yield _progress("download", 22, "Downloading Hachi Desktop Helper for Apple Silicon.")
+        with tempfile.TemporaryDirectory(prefix="hachi-jarvis-") as folder:
+            download = Path(folder) / "helper.tar.gz"
+            yield from _download_archive(url, download)
+            yield from _install_archive(download, target_version, url)
+    except (OSError, ValueError, tarfile.TarError, httpx.HTTPError, httpx.InvalidURL) as exc:
         _log.warning("Jarvis install failed: %s", exc)
         yield {"event": "error", "stage": "failed", "percent": 0, "message": str(exc)}
-    finally:
-        if temp_download is not None and temp_download.exists():
-            temp_download.unlink(missing_ok=True)
 
 
 def install_jarvis_binary(
@@ -339,7 +327,7 @@ def install_jarvis_binary(
 def request_jarvis_permissions(
     *,
     request_prompt: bool = True,
-    open_settings: str | None = None,
+    open_settings: JarvisSettingsPane | None = None,
 ) -> JarvisPermissionsStatus:
     """Probe and optionally trigger macOS permission prompts via the Jarvis binary."""
     binary = find_jarvis_binary()
@@ -363,15 +351,14 @@ def iter_pull_model_events(model_id: str = DEFAULT_LOCAL_MODEL) -> Iterator[dict
         yield {"event": "error", "error": "Jarvis binary is not installed yet."}
         return
 
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # noqa: S603 -- helper path found by Hachi, argument list, no shell
         [str(binary), "models", "--model", model_id, "--pull"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     try:
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
+        for raw_line in proc.stdout or ():
             line = raw_line.strip()
             if not line:
                 continue

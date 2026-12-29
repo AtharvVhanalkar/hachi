@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -40,5 +41,6 @@ with (FOLDER / "starts").open("a") as starts:
     starts.write(f"{os.getpid()}\n")
 if message := os.environ.get("FAKE_FAILURE"):
     sys.exit(message)
+time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
 signal.signal(signal.SIGTERM, save_and_leave)
 ThreadingHTTPServer(("127.0.0.1", PORT), Gateway).serve_forever()

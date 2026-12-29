@@ -11486,6 +11486,84 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
 - Locked by: `tests/test_cancellation_and_subagent_isolation.py` (including `test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager`, which asserts `shared_info` is visible and `orch_only` is hidden), `tests/test_parallel_delegation.py::test_schema_structure`, and `tests/test_og_rbac.py::test_register_delegation_tools_passes_engine`.
 
+### BB-1455: Jarvis setup could not name the permission that was missing
+
+- Symptom: Setup showed Screen Recording and Accessibility as granted, and still never counted Jarvis as ready.
+  Nothing on the page said that Input Monitoring was missing, and nothing opened its settings.
+- Root cause: The helper requires `input_monitoring` before it sets `all_required_granted`, but `JarvisPermissionsStatus` had no such field, so Pydantic dropped it, and `open_settings` refused the value.
+- Fix: `JarvisPermissionsStatus` and `JarvisPermissionsRequest` include `input_monitoring`.
+- Avoid: When a schema copies the output of another program, compare its fields with what that program prints, because Pydantic drops unknown fields without an error.
+- Locked by: `tests/unit/gateway/test_jarvis_bridge.py`.
+
+### BB-1456: Reinstalling the desktop helper could install an older release
+
+- Symptom: With archives of 1.9.1 and 1.47.2 in the releases folder, the install stream used 1.9.1.
+- Root cause: `_find_local_archive` sorted the file names as text, and "9" sorts after "4".
+- Fix: It compares the version in each name as a tuple of integers.
+- Avoid: Compare versions as numbers, never as text.
+- Locked by: `test_install_uses_the_newest_local_release` in `tests/unit/gateway/test_jarvis_bridge.py`.
+
+### BB-1457: Jarvis setup had no padding, gaps, or rounded corners
+
+- Symptom: Text and buttons touched the edges of the dialog and each other, content was wider than its box, and in a short window the buttons scrolled out of view.
+- Root cause: The stylesheets in `frontend/src/features/jarvis` used names such as `--sp-3` and `--r-md`, which no token file declares.
+  A `var()` of an unknown name without a fallback makes its whole declaration invalid, and nothing reports it.
+  The buttons were also inside the part that scrolls.
+- Fix: The dialog uses the real tokens and the shared `Modal`, `Button`, and `StatusPill`, and only the step's content scrolls.
+- Avoid: Take token names from `frontend/src/styles/tokens`, and keep a dialog's buttons outside the part that scrolls.
+- Locked by: `frontend/tests/css-tokens.test.ts` for every stylesheet in `frontend/src`, and the Jarvis rule in `frontend/tests/layout-rules.test.ts`.
+
+### BB-1458: Jarvis model downloads stopped when you closed the dialog
+
+- Symptom: Closing the setup dialog during an install or a download of about 6 GB ended it, and opening the dialog again showed no trace of it.
+- Root cause: `close` in `SummonJarvisModal.tsx` aborted the running stream.
+- Fix: Only Stop aborts a run.
+  The component stays mounted while the dialog is closed, and opens again on the step that is running.
+- Avoid: Don't tie the life of a long job to the dialog that shows it.
+- Locked by: `frontend/src/features/jarvis/components/SummonJarvisModal.test.tsx`.
+
+### BB-1459: Jarvis setup jumped between steps and piled up status checks
+
+- Symptom: The dialog opened on Install and then jumped to another step, a finished install pulled you off the step you had gone to, and a slow gateway got a new status request every 2.5 seconds, also while the page was hidden.
+- Root cause: The first step waited for a new status even when one was stored, the end of an install always set the step, and `setInterval` started checks without waiting for the last one.
+- Fix: The first step comes from the stored status, an install moves on only from Install, and `usePermissionChecks` schedules a check after the last one finished and pauses while the page is hidden.
+- Avoid: Schedule the next poll when the last one finishes, and don't change a step that the user picked.
+- Locked by: `frontend/src/features/jarvis/components/SummonJarvisModal.test.tsx`.
+### BB-1463: Installing the service again left the old one running
+
+- Symptom: `hachi daemon install --port 9000` over an installed service reported success on Linux and Windows, and the gateway stayed on the old port until the next login.
+- Root cause: `systemctl --user enable --now` starts a unit only when it doesn't run, and `schtasks /create /f` replaces a task without ending the program that it started.
+- Fix: `DaemonInstaller` restarts the unit on Linux, and on Windows ends and runs a task that was already there.
+- Avoid: After you replace the file of a service, restart the service.
+- Locked by: `tests/integration/test_service_updates.py`.
+### BB-1460: The gateway kept loading all trusted certificates, and its memory grew with each turn
+
+- Symptom: The gateway's memory grew by 40 to 50 MB over 150 turns.
+- Root cause: Each turn builds about three model clients, and httpx loads every trusted certificate authority into a new TLS context for each one.
+  A client sits in a reference cycle, so its context stays until Python's cyclic garbage collector runs.
+- Fix: `choose_verification` in `src/hachi/core/llm/_shared_tls.py` gives the clients one context for each version of the certificate file.
+  The context ignores httpcore's `set_alpn_protocols` before each connection, because OpenSSL frees the old list while another thread can be copying it.
+- Avoid: Don't build a TLS context for each client, and don't share one that a library still changes.
+- Locked by: `tests/integration/test_encrypted_model_calls.py` and `tests/unit/core/llm/test_shared_tls.py`.
+
+### BB-1461: A session on Anthropic left its connections open when it ended
+
+- Symptom: The model's server still had one open connection for each turn of a session that had ended, until Python's cyclic garbage collector ran.
+- Root cause: `AnthropicClient` had no `close()`, and `AgentSession.shutdown` skips a client without one.
+  It also never closed the clients that `ModelRouter` builds for each turn.
+  The SDK's client sits in a reference cycle, so dropping it doesn't close its connection either.
+- Fix: `AnthropicClient` closes its HTTP client in `close()` and when nothing refers to it any more, and `AgentSession.shutdown` closes the router's clients too.
+- Avoid: Give every model client a `close()`, and check on the server's side that a session leaves no connection open.
+- Locked by: `tests/integration/test_connections_at_the_end.py`.
+
+### BB-1462: The end of a session broke an answer that another thread was still reading
+
+- Symptom: A streamed answer failed with `[Errno 9] Bad file descriptor` when its client was closed.
+- Root cause: `httpx.Client.close` closes connections that another thread reads, and the workers of all sessions can use a session's client for a job, such as its title.
+- Fix: `ModelHttpClient.close` waits for no one: when answers are still arriving, the last one closes the connections as it ends.
+- Avoid: Don't close a model client's connections under a thread that reads from them.
+- Locked by: `test_an_answer_that_still_arrives_is_read_to_its_end` in `tests/integration/test_connections_at_the_end.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

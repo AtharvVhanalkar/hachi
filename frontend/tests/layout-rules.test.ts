@@ -286,3 +286,11 @@ describe('Authoring: a long code line scrolls instead of being clipped (BB-281)'
     expect(view).toMatch(/display\s*:\s*grid\s*;/);
   });
 });
+
+it('Jarvis setup: only the step scrolls, so its buttons stay in view (BB-1457)', () => {
+  const css = stylesheet('../src/features/jarvis/components/JarvisSetupLayout.module.css');
+  expect(ruleBody(css, 'layout')).toMatch(
+    /grid-template-rows\s*:\s*auto auto minmax\(0, 1fr\) auto/,
+  );
+  expect(ruleBody(css, 'body')).toMatch(/overflow\s*:\s*hidden auto/);
+});

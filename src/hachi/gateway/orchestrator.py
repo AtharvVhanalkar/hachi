@@ -1744,9 +1744,9 @@ class AgentSession(TurnRewindMixin):
             # Log tool-pool shutdown failures instead of swallowing them.
             logger.warning("shutdown: failed to shut down loop tool pool", exc_info=True)
 
-        # Close LLM HTTP clients (OpenAICompatibleClient/ollama hold an httpx.Client;
-        # AnthropicClient has no close(); the getattr guard makes both safe).
+        # Close the connections to the models. A client that holds none has no close().
         for client in (
+            getattr(self.loop, "router", None),
             getattr(self.loop, "llm_client", None),
             getattr(self, "_sub_agent_client", None),
             getattr(self, "_title_client", None),

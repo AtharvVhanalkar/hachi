@@ -23,7 +23,8 @@ use tauri::{AppHandle, Manager, Url};
 use crate::window::{LABEL, MainWindow};
 
 const SCRIPT: &str = include_str!("../scripts/notifications.js");
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+/// The window waits for this, so it is short. The page asks again when it gets the focus.
+const ANSWER_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_BODY_CHARS: usize = 1000;
 
@@ -97,7 +98,7 @@ fn notification_center() -> Option<Retained<UNUserNotificationCenter>> {
     Some(UNUserNotificationCenter::currentNotificationCenter())
 }
 
-fn read_permission(answer: impl Fn(&'static str) + 'static) {
+fn read_permission(answer: impl Fn(&'static str) + Send + 'static) {
     let Some(center) = notification_center() else {
         return answer("denied");
     };
@@ -113,7 +114,7 @@ fn read_permission(answer: impl Fn(&'static str) + 'static) {
     center.getNotificationSettingsWithCompletionHandler(&read);
 }
 
-fn ask_for_permission(done: impl Fn() + 'static) {
+fn ask_for_permission(done: impl Fn() + Send + 'static) {
     let Some(center) = notification_center() else {
         return done();
     };
@@ -131,7 +132,7 @@ fn ask_for_permission(done: impl Fn() + 'static) {
     center.requestAuthorizationWithOptions_completionHandler(options, &answered);
 }
 
-fn deliver(id: &str, title: &str, body: &str, done: impl Fn(Result<(), String>) + 'static) {
+fn deliver(id: &str, title: &str, body: &str, done: impl Fn(Result<(), String>) + Send + 'static) {
     let Some(center) = notification_center() else {
         return done(Err("Hachi doesn't run as an app".into()));
     };
