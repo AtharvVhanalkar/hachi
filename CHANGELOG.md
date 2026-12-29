@@ -22,7 +22,7 @@ Until 1.0, a minor version can include breaking changes.
 
 ### Changed
 
-- **Summon Jarvis** shows a preview, because Jarvis is coming soon.
+- The button **Summon Jarvis** shows a preview, because Jarvis is coming soon.
 - The library no longer offers to remove a skill, because the skill came back after a reload.
 
 ### Fixed
@@ -31,8 +31,8 @@ Until 1.0, a minor version can include breaking changes.
   Before, the old gateway ran on until the next login.
 - The memory page shows your facts, and takes new ones, before the first conversation after a start.
 - A page that you open while Hachi starts again loads by itself once Hachi is back, instead of showing an error for good.
-- **Run now** on a routine says whether the routine really runs, and why if it doesn't.
-- **Retry** on a failed routine runs it again, and **Watch live** shows the task that you chose.
+- For a routine, **Run now** says whether it really runs, and why if it doesn't.
+- For a failed routine, **Retry** runs it again, and **Watch live** shows the task that you chose.
 - The last step of setup puts its routine in your message box, ready to send.
   Before, the switch did nothing.
 - MCP servers over `sse` connect.
