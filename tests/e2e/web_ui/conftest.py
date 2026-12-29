@@ -21,8 +21,12 @@ if TYPE_CHECKING:
 # The tests need the browser extra. An installation without it doesn't collect them.
 collect_ignore_glob = [] if find_spec("playwright") else ["test_*.py"]
 
-# How WebKit reports a request that a reload or a new address cancels. It is no script error.
-_CANCELED = "due to access control checks."
+# What engines report like a script error although it is none: a request that WebKit cancels for
+# a reload or a new address, and a layout that takes one more frame to settle.
+_HARMLESS = (
+    "due to access control checks.",
+    "ResizeObserver loop completed with undelivered notifications.",
+)
 
 ENGINES = ("webkit", "chromium")
 OUTSIDE = re.compile(r"^https?://(?!127\.0\.0\.1[:/])")
@@ -93,4 +97,4 @@ def page(browser: Browser, web_ui: ServedWebUi) -> Iterator[Page]:
     tab.on("pageerror", lambda error: errors.append(str(error)))
     yield tab
     context.close()
-    assert [error for error in errors if not error.endswith(_CANCELED)] == []
+    assert [error for error in errors if not error.endswith(_HARMLESS)] == []
