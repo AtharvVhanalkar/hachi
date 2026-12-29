@@ -11591,6 +11591,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Wake a waiting reader when there is something to read, after it can be read, and clear the wake-up before you look, not after.
 - Locked by: `test_the_end_of_a_quiet_turn_reaches_every_stream_at_once` and `test_a_stream_under_the_saved_id_gets_a_resumed_turn_at_once` in `tests/integration/test_turn_events.py`, and `tests/unit/gateway/test_session_stream.py`.
 
+### BB-1476: Stored facts were missing until the first conversation after a start
+
+- Symptom: After each start of the gateway, the Memory page said "Nothing remembered yet." although facts were stored, "Ask memory anything" found nothing, and "Add a fact" failed with "no active session".
+- Root cause: `get_memory`, `get_memory_recall`, and `add_memory_fact` of the in-process runtime used the memory of an open conversation, and answered as if there were no memory when none was open.
+- Fix: `RestingMemory` in `src/hachi/cli/gateway_runtime/_resting_memory.py` opens the memory files once, over the same index, until a conversation starts.
+- Avoid: Don't answer with an empty list when what holds the data isn't there yet; open the data itself.
+- Locked by: `tests/integration/test_memory_without_a_conversation.py`, and `test_facts_are_still_there_after_a_restart` in `tests/e2e/web_ui/test_memory.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

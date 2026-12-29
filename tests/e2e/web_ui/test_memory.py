@@ -34,10 +34,6 @@ def stored_texts(memory: dict) -> list[str]:
 @pytest.fixture(autouse=True)
 def _forget_everything(web_ui: ServedWebUi) -> None:
     with web_ui.api() as api:
-        # Without a conversation, the gateway neither shows nor takes facts. The last test here
-        # is about that.
-        body = {"client_id": "test", "surface": "web", "protocol_version": "1.0"}
-        api.post("/sessions", json=body).raise_for_status()
         for group in web_ui.read("/memory")["groups"]:
             for fact in group["facts"]:
                 api.delete(f"/memory/facts/{fact['id']}").raise_for_status()

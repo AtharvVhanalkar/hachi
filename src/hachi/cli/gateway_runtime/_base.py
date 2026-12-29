@@ -16,6 +16,7 @@ from hachi.cli.gateway_runtime._conversation import catch_up, session_state_of, 
 from hachi.cli.gateway_runtime._deleted_session import forget_late_writes, forget_session
 from hachi.cli.gateway_runtime._ownership import SavedChats
 from hachi.cli.gateway_runtime._reload import reload_agents
+from hachi.cli.gateway_runtime._resting_memory import RestingMemory
 from hachi.cli.gateway_runtime._start import start_agent
 from hachi.cli.gateway_runtime._turn_gate import TurnGate
 from hachi.core.config import get_hachi_paths
@@ -130,6 +131,7 @@ class _RuntimeBase:
         )
         self.gate = TurnGate()
         self._saved_chats = SavedChats(lambda: get_hachi_paths().sessions_db)
+        self._resting_memory = RestingMemory()
 
     def _replace_agent(
         self,
@@ -199,6 +201,7 @@ class _RuntimeBase:
             resume_session_id=resume_session_id,
             session_id=session_id,
         )
+        self._resting_memory.close()
         # Expose the resident worker to the module-level readiness probe so it
         # can check worker liveness without coupling probe ↔ runtime instance.
         global _GATEWAY_RESIDENT_WORKER  # noqa: PLW0603
