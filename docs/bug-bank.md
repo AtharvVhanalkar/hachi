@@ -11599,6 +11599,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't answer with an empty list when what holds the data isn't there yet; open the data itself.
 - Locked by: `tests/integration/test_memory_without_a_conversation.py`, and `test_facts_are_still_there_after_a_restart` in `tests/e2e/web_ui/test_memory.py`.
 
+### BB-1477: A reload after a change showed what was there before it
+
+- Symptom: "Undo" right after deleting a fact saved it again, but the page didn't show it.
+  A safety level saved while the settings were still loading jumped back to the old one, with "Saved, but a stricter safety level still applies."
+- Root cause: `dedupe` in `frontend/src/lib/data/dedupe.ts`, and the copy of it in `loadMemory`, gave a reload the request that was already running, which the gateway had answered before the change.
+- Fix: `client.ts` tells `dedupe` about each request that can change something.
+  A load that comes after a change waits for the running one to end, and then asks again.
+- Avoid: Share a running request only with callers that come before the next change, and use `dedupe` instead of a promise of your own.
+- Locked by: `frontend/src/lib/data/dedupe.test.ts`, and `test_a_quick_undo_shows_the_fact_again` in `tests/e2e/web_ui/test_memory.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
