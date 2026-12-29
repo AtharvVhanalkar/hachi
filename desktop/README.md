@@ -24,6 +24,16 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+The tests of the window itself are not part of `cargo test`, because they open and close the app on your screen for a few minutes.
+Run them when you don't need the computer:
+
+```bash
+cargo test --features window-tests --test native                        # what the page can check
+cargo test --features window-tests --test native -- --include-ignored   # also presses links and menu items
+```
+
+The second command needs the Accessibility permission for your terminal, and takes 6 minutes longer.
+
 Set `HACHI_DESKTOP_PORT` to use another port than 8787, for example when Hachi already runs on this computer.
 
 ## Build the app for other people

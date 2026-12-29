@@ -114,6 +114,22 @@ impl World {
     }
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        // A test that fails leaves its gateways behind.
+        let command = format!("fake_gateway.py serve --port {}", self.port);
+        for pid in self.starts() {
+            let output = Command::new("ps")
+                .args(["-ww", "-o", "command=", "-p", &pid])
+                .output();
+            if output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&command))
+            {
+                let _ = Command::new("kill").args(["-9", &pid]).status();
+            }
+        }
+    }
+}
+
 /// Return a port that no other test gets, and that the OS never gives to a connection.
 fn next_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
