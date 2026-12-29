@@ -66,7 +66,8 @@ UNNEEDED = (
     "lib/itcl*",
     "lib/libtcl*",
     "lib/tcl*",
-    "lib/thread*",
+    # Not `thread*`, which is also Python's own `Lib/threading.py` on Windows.
+    "lib/thread[0-9]*",
     "lib/tk*",
     f"{LIBRARY}/config-*",
     f"{LIBRARY}/ensurepip",

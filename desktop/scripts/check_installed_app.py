@@ -3,7 +3,7 @@
 # ///
 """Start an installed desktop app on Windows or Linux, and check that it works and quits.
 
-It needs a screen, such as the virtual one of ``xvfb-run``.
+It needs a screen, such as the virtual one of ``xvfb-run``, and on Linux a window manager.
 
 Usage:
     uv run desktop/scripts/check_installed_app.py PROGRAM PICTURE
@@ -66,9 +66,7 @@ def close_window(pid: int) -> None:
     if _IS_WINDOWS:
         subprocess.run(["taskkill", "/PID", str(pid)], check=True)
     else:
-        search = ["xdotool", "search", "--onlyvisible", "--name", "^Hachi$"]
-        window = subprocess.run(search, capture_output=True, text=True, check=True)
-        subprocess.run(["xdotool", "windowquit", window.stdout.split()[0]], check=True)
+        subprocess.run(["wmctrl", "-c", "Hachi"], check=True)
 
 
 def main() -> int:

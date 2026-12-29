@@ -45,7 +45,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev \
-            patchelf file xvfb xdotool imagemagick
+            patchelf file xvfb openbox wmctrl imagemagick
 
       - name: Lint
         working-directory: desktop
@@ -75,7 +75,7 @@ jobs:
         run: |
           sudo apt-get install -y ./desktop/target/release/bundle/deb/*.deb
           xvfb-run --server-args="-screen 0 1400x900x24" \
-            uv run desktop/scripts/check_installed_app.py /usr/bin/hachi-desktop linux.png
+            sh -c 'openbox & uv run desktop/scripts/check_installed_app.py /usr/bin/hachi-desktop linux.png'
 
       - name: Keep the installers and the picture
         if: always()
