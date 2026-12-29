@@ -201,7 +201,8 @@ def _follow(log: _Log, write: Callable[[], None], *, events: int, idle: int = 10
         seen: list[str] = []
         async with asyncio.timeout(20), aclosing(cast(Any, stream)) as chunks:
             async for chunk in cast(AsyncIterator[str], chunks):
-                seen += [chunk] if chunk.startswith("id: ") else []
+                # Events that come together share a chunk.
+                seen += [event for event in chunk.split("\n\n") if event.startswith("id: ")]
                 if len(seen) == events:
                     break
         return seen
