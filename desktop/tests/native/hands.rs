@@ -50,6 +50,12 @@ fn the_menu_moves_around_without_loading_the_page_again() {
     let script = "
         await report('loaded', location.pathname);
         const width = innerWidth;
+        // The router of the web UI hears of a new page in the same two ways.
+        const push = history.pushState.bind(history);
+        history.pushState = (...entry) => {
+            push(...entry);
+            report('moved', location.pathname);
+        };
         addEventListener('popstate', () => report('moved', location.pathname));
         await until(() => innerWidth < width);
         await report('larger');

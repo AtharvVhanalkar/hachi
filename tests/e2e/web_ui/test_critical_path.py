@@ -91,7 +91,9 @@ class Person:
         self.clicks("button", SEND)
 
     def reloads(self) -> None:
-        self._evaluate("() => { window.isOldPage = true; setTimeout(() => location.reload()); }")
+        # The delay lets the page answer before it goes.
+        script = "() => { window.isOldPage = true; setTimeout(() => location.reload(), 200); }"
+        self._evaluate(script)
 
         def _is_new() -> bool:
             try:
@@ -108,7 +110,11 @@ def walk_critical_path(person: Person, web_ui: ServedWebUi, outside: Path) -> No
     for link, heading in PAGES.items():
         person.clicks("link", link)
         person.finds("heading", heading)
+    # In the app, the page starts with the theme of the Mac.
+    first_theme = person.theme()
     person.clicks("switch", "Dark mode")
+    person.wait_until("the other theme", lambda: person.theme() != first_theme)
+    chosen_theme = person.theme()
     person.clicks("link", "Home")
 
     end = threading.Event()
@@ -157,7 +163,7 @@ def walk_critical_path(person: Person, web_ui: ServedWebUi, outside: Path) -> No
     person.sees("The file is there.")
     person.clicks("link", "Settings")
     person.finds("heading", "Settings")
-    assert person.theme() == "dark"
+    assert person.theme() == chosen_theme
 
 
 def test_the_critical_path_works_in_an_engine(browser: Browser, tmp_path: Path) -> None:

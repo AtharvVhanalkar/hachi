@@ -56,6 +56,7 @@ class Control(ThreadingHTTPServer):
         self.scripts: queue.Queue[dict[str, Any]] = queue.Queue()
         self.results: queue.Queue[dict[str, Any]] = queue.Queue()
         self.loads: list[str] = []
+        self.unanswered: int | None = None
         self._ids = iter(range(1_000_000))
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -77,18 +78,24 @@ class _ControlHandler(BaseHTTPRequestHandler):
         load = self.path.rpartition("=")[2]
         if load not in self.server.loads:
             self.server.loads.append(load)
+            # The page before this one can have taken a script, and never answers it now.
+            if self.server.unanswered is not None:
+                lost = {"id": self.server.unanswered, "error": "The page was replaced"}
+                self.server.results.put(lost)
         # A page that was replaced must not take the script from the one after it.
         while load == self.server.loads[-1]:
             try:
                 script = self.server.scripts.get(timeout=0.05)
             except queue.Empty:
                 continue
+            self.server.unanswered = script["id"]
             self._answer(json.dumps(script))
             return
         self.send_error(410)
 
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.unanswered = None
         self.server.results.put(json.loads(body))
         self._answer("null")
 
