@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
+import sys
 import tarfile
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -116,3 +121,128 @@ def test_install_uses_the_newest_local_release(
     events = client.post("/jarvis/install/stream", json={}).text
 
     assert f"Using verified local package hachi-desktop-helper-v{newest}-macos" in events
+
+
+def _helper_archive() -> bytes:
+    """Return an archive with a helper app whose program is one line of text."""
+    program = b"#!/bin/sh\n"
+    member = tarfile.TarInfo("Hachi Desktop Helper.app/Contents/MacOS/hachi-jarvis")
+    member.size = len(program)
+    member.mode = 0o755
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        archive.addfile(member, io.BytesIO(program))
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def release_server() -> Iterator[str]:
+    """Serve the archive at /helper, a redirect to it at /latest, and nothing else."""
+    archive = _helper_archive()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/latest":
+                self.send_response(302)
+                self.send_header("Location", "/helper")
+                self.end_headers()
+            elif self.path == "/helper":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(archive)))
+                self.end_headers()
+                self.wfile.write(archive)
+            else:
+                self.send_error(404)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the test output free of request lines."""
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+def _install_from(client: TestClient, archive_url: str) -> list[dict[str, object]]:
+    reply = client.post("/jarvis/install/stream", json={"archive_url": archive_url})
+    lines = [line for line in reply.text.splitlines() if line.startswith("data: ")]
+    return [json.loads(line.removeprefix("data: ")) for line in lines]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the install creates a symbolic link")
+def test_install_downloads_the_helper_and_reports_each_stage(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    release_server: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    helper = FakeHelper({})
+    monkeypatch.setattr("hachi.gateway.jarvis_bridge.subprocess.run", helper.run)
+
+    events = _install_from(client, f"{release_server}/latest")
+
+    assert [(event["event"], event["stage"], event["percent"]) for event in events] == [
+        ("progress", "locate", 12),
+        ("progress", "download", 22),
+        ("progress", "download", 68),
+        ("progress", "extract", 76),
+        ("progress", "verify", 92),
+        ("complete", "installed", 100),
+    ]
+    assert events[2]["message"] == "Downloaded 0.0 MB of 0.0 MB."
+    assert events[-1]["source"] == f"{release_server}/latest"
+    program = Path(str(events[-1]["binary_path"]))
+    assert program.read_bytes() == b"#!/bin/sh\n"
+    assert (tmp_path / ".local" / "bin" / "hachi-jarvis").resolve() == program.resolve()
+    manifest = json.loads((program.parents[3] / "jarvis-manifest.json").read_text("utf-8"))
+    assert manifest["version"] == events[-1]["version"]
+    assert helper.calls == [["status"], ["service", "install"]]
+
+
+def test_install_reports_a_missing_release(client: TestClient, release_server: str) -> None:
+    events = _install_from(client, f"{release_server}/missing")
+
+    assert events[-1]["event"] == "error"
+    assert "404" in str(events[-1]["message"])
+
+
+@pytest.mark.parametrize("url", ["file:///etc/hosts", "ftp://example.com/helper.tar.gz", "helper"])
+def test_install_refuses_an_address_that_is_not_on_the_web(client: TestClient, url: str) -> None:
+    events = _install_from(client, url)
+
+    assert events[-1]["event"] == "error"
+    assert events[-1]["message"] == "The archive URL must start with https:// or http://."
+
+
+class FakeDownload:
+    """Stands in for the helper's download process."""
+
+    def __init__(self, lines: str, *, exit_code: int, error: str = "") -> None:
+        self.stdout = io.StringIO(lines)
+        self.stderr = io.StringIO(error)
+        self.exit_code = exit_code
+
+    def wait(self, timeout: float) -> int:
+        return self.exit_code
+
+    def poll(self) -> int:
+        return self.exit_code
+
+
+def test_model_download_passes_on_progress_and_says_why_it_failed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_helper(monkeypatch, tmp_path, {})
+    download = FakeDownload(
+        '{"event": "progress", "percent": 5}\nnot json\n\n', exit_code=1, error="disk full\n"
+    )
+    monkeypatch.setattr("hachi.gateway.jarvis_bridge.subprocess.Popen", lambda *_a, **_k: download)
+
+    reply = client.post("/jarvis/models/pull/stream", json={"model_id": "a/model"})
+
+    events = [json.loads(line[6:]) for line in reply.text.splitlines() if line]
+    assert events == [
+        {"event": "progress", "percent": 5},
+        {"event": "error", "error": "disk full"},
+    ]

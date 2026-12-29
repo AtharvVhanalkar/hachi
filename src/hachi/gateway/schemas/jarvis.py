@@ -6,6 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# The System Settings panes that the helper can open.
+JarvisSettingsPane = Literal["screen", "accessibility", "input_monitoring", "microphone"]
+
 
 class JarvisPermissionsStatus(BaseModel):
     """Observed macOS privacy grants for the Jarvis companion binary."""
@@ -66,9 +69,7 @@ class JarvisPermissionsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_prompt: bool = True
-    open_settings: Literal["screen", "accessibility", "input_monitoring", "microphone"] | None = (
-        None
-    )
+    open_settings: JarvisSettingsPane | None = None
 
 
 class JarvisModelPullRequest(BaseModel):
