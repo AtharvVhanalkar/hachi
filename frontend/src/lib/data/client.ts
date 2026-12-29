@@ -314,6 +314,16 @@ export function apiSend<T>(
   return request<T>(method, path, { body, signal });
 }
 
+/**
+ * Fetch the scripts of this page anew.
+ *
+ * WebKit remembers that a script failed to load, also after a reload, until this is done.
+ */
+export async function refetchScripts(): Promise<void> {
+  const scripts = document.querySelectorAll<HTMLLinkElement>('link[rel="modulepreload"]');
+  await Promise.allSettled(Array.from(scripts, ({ href }) => fetch(href, { cache: 'reload' })));
+}
+
 /** Ask the gateway whether it is there, and return the answer. It also sets the reconnecting flag. */
 export async function checkGateway(): Promise<boolean> {
   try {
