@@ -52,6 +52,7 @@ User input
 | `src/hachi/tui/cockpit/app.py` | Textual UI ("Hachi Cockpit") |
 | `src/hachi/gateway/fastapi_app.py` | FastAPI control plane (REST + SSE) |
 | `src/hachi/core/events/_taxonomy.py` | Typed event contract consumed by TUI and gateway |
+| `desktop/src/app.rs` | The [desktop app](desktop-app.md): a window around the web UI, with the gateway behind it |
 
 ## Core loop (`src/hachi/core/agent/_loop.py`)
 
@@ -263,11 +264,12 @@ These jobs run in `ci.yml` on every pull request and every push to `main`:
 | `docker-smoke` | `docker compose config` + build the backend & frontend images |
 | `quality-gate` | Stable aggregate check that fails unless every CI quality job succeeds |
 
-Two more workflows report separately, so what they depend on can't change the result of `ci.yml`:
+Three more workflows report separately, so what they depend on can't change the result of `ci.yml`:
 
 - `macos.yml` runs the sqlite memory backend's tests on macOS.
   GitHub cancels the job when it has no macOS machine free.
   Its `macOS result` check then passes with the warning "Not tested on macOS", and it fails when the tests fail or stop halfway.
+- `desktop.yml` formats, lints, and tests the desktop app on macOS when a change touches `desktop/` or what the app relies on.
 - `qa-dashboard.yml` publishes the test report after `ci.yml` passes on `main` ([QA dashboard](../qa-dashboard.md)).
 
 Protect `main` with required pull requests, code-owner approval, and these status checks:
