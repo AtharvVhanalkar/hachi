@@ -11588,6 +11588,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Give a decorative animation an end, and leave endless ones to spinners that go away.
 - Locked by: `frontend/src/components/brand/HachiMascot.test.tsx` and the mascot rule in `frontend/tests/layout-rules.test.ts`.
 
+### BB-1470: A chat sometimes opened 25 px above its end
+
+- Symptom: About 1 in 4 times, a chat opened a line above its end in Chromium, and it could then stop following the next reply.
+- Root cause: Fonts that arrive change the heights by fractions of a pixel, and `useFollowOutput` took any move up at the same height, however small, for you scrolling up.
+- Fix: A move up counts once it adds up to more than a pixel.
+- Avoid: Don't compare scroll positions without a tolerance.
+- Locked by: `frontend/src/features/conversation/useFollowOutput.test.tsx`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
