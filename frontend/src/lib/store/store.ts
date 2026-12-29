@@ -5,7 +5,7 @@
 // ============================================================
 
 import { create } from 'zustand';
-import { persist, createJSONStorage } from 'zustand/middleware';
+import { persist } from 'zustand/middleware';
 import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
 import { type ShellStatus, initialShellStatus } from '../../components/shell/store';
 import { type JarvisSlice, initialJarvisSlice } from '../../features/jarvis/store';
@@ -55,6 +55,7 @@ import {
   initialTaskSpent,
 } from '../data/fixtures';
 import type { DailySpend, SpendCap } from '../data/spendCap';
+import { createPersistStorage } from './persistStorage';
 import type {
   Approval,
   HistoryItem,
@@ -1224,6 +1225,11 @@ export const useStore = create<State & Actions>()(
             ]),
           }));
 
+          // Only the composer shows the previews, and the browser keeps each file until its URL goes.
+          for (const { localUrl } of attachmentSnapshot) {
+            if (localUrl) URL.revokeObjectURL(localUrl);
+          }
+
           // Live mode: delegate to chat.ts via dynamic import to avoid a
           // static circular dependency (store → chat → store).
           if (get().dataMode === 'live') {
@@ -1785,7 +1791,7 @@ export const useStore = create<State & Actions>()(
     },
     {
       name: 'hachi-store',
-      storage: createJSONStorage(() => localStorage),
+      storage: createPersistStorage(),
       partialize: (state) => ({
         operator: state.operator,
         theme: state.theme,

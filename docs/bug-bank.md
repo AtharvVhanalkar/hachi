@@ -11590,6 +11590,37 @@ The agent pays far more attention to a comment beside the function than to a doc
   A wake-up that finds nothing new is followed by the same pause, and doesn't count as an idle poll.
 - Avoid: Wake a waiting reader when there is something to read, after it can be read, and clear the wake-up before you look, not after.
 - Locked by: `test_the_end_of_a_quiet_turn_reaches_every_stream_at_once` and `test_a_stream_under_the_saved_id_gets_a_resumed_turn_at_once` in `tests/integration/test_turn_events.py`, and `tests/unit/gateway/test_session_stream.py`.
+### BB-1467: The page kept the images of sent messages in memory
+
+- Symptom: Each image that you sent stayed in the browser's memory until you closed the tab.
+- Root cause: `startTask` in `store.ts` emptied the list of attachments without revoking their preview URLs, and only the Remove button revoked them.
+- Fix: `startTask` revokes the previews, which nothing but the composer shows.
+- Avoid: Revoke a blob URL in each path that drops the last reference to it.
+- Locked by: `frontend/src/features/conversation/components/composer/ConversationComposer.attachments.test.tsx`.
+
+### BB-1468: Continuous voice cut sentences short on a fast screen
+
+- Symptom: On a 120 Hz screen, a pause of about 0.2 seconds ended your turn, and at 60 Hz it took 0.4 seconds.
+- Root cause: `pollSilence` in `ContinuousVoice.tsx` counted silent animation frames, and their length depends on the screen.
+- Fix: It adds up the time between frames, and counts at most 100 ms of a gap, because a hidden page gets no frames.
+- Avoid: Don't measure time in animation frames.
+- Locked by: `frontend/src/features/conversation/components/ContinuousVoice.silence.test.tsx`.
+
+### BB-1469: Hachi used the processor all the time because of the mascot
+
+- Symptom: An open window with nothing going on used about 10% of a processor core.
+- Root cause: The mascot in the sidebar breathed and blinked in CSS animations without an end, and the browser draws each frame of one.
+- Fix: The mascot breathes four times after each change of state, blinks on a timer, and stops both while the window is not in use.
+- Avoid: Give a decorative animation an end, and leave endless ones to spinners that go away.
+- Locked by: `frontend/src/components/brand/HachiMascot.test.tsx` and the mascot rule in `frontend/tests/layout-rules.test.ts`.
+
+### BB-1470: A chat sometimes opened 25 px above its end
+
+- Symptom: About 1 in 4 times, a chat opened a line above its end in Chromium, and it could then stop following the next reply.
+- Root cause: Fonts that arrive change the heights by fractions of a pixel, and `useFollowOutput` took any move up at the same height, however small, for you scrolling up.
+- Fix: A move up counts once it adds up to more than a pixel.
+- Avoid: Don't compare scroll positions without a tolerance.
+- Locked by: `frontend/src/features/conversation/useFollowOutput.test.tsx`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
