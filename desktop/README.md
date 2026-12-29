@@ -70,11 +70,10 @@ They fail if `hachi --version` fails, or if the gateway doesn't answer `/health`
 `scripts/bundle_runtime.py` downloads the CPython that `PYTHON_VERSION` names, through `uv python install`.
 It installs the wheel with the dependency versions in `uv.lock`, in builds that run on the oldest macOS that `tauri.conf.json` supports.
 
-The runtime has no extras, because `install.sh` installs none either.
-Memory works with keyword search, and Hachi can't read PDF and Office files.
-The `files` extra would add about 25 MB to the app.
-The `memory` extra would add about 112 MB, and its ONNX Runtime needs macOS 14.
 You can't add an extra to the app later, because it is read-only.
+So the runtime has the `files` extra, with which Hachi reads PDF and Office files, although `install.sh` leaves it out.
+The `memory` extra isn't in it: it would add about 112 MB, and its ONNX Runtime needs macOS 14, while the app runs on macOS 13.
+Without it, memory works with keyword search.
 
 `UNNEEDED` in the script lists what is removed: the parts of Python for building, for Tcl/Tk, and for installing packages.
 No module that Hachi can reach imports them.
