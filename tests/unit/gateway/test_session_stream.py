@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import aclosing
 from typing import Any, cast
 
 import pytest
@@ -134,3 +137,140 @@ def test_the_stream_stays_open_while_an_approval_waits() -> None:
     chunks = _stream(plane, idle=1)
 
     assert any(chunk.startswith("id: 7") for chunk in chunks)
+
+
+class _Log(_Plane):
+    """An event log that a test writes to while a stream reads it."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.events: list[dict[str, Any]] = []
+        self.after_read: Callable[[], None] = lambda: None
+
+    def read_session_events(self, session_id: str, after: int, limit: int) -> dict[str, Any]:
+        batch = {"events": self.events[after : after + limit]}
+        self.calls.append(("read", after))
+        self.after_read()
+        return batch
+
+    def record(self) -> None:
+        """Record an event as an agent does: first in the log, then the bell."""
+        self.events.append(_event(len(self.events) + 1))
+        self.running_turns.note_event("sess-1")
+
+    def wait_for_reads(self, count: int) -> None:
+        """Wait until the stream has looked at the log this often."""
+        deadline = time.monotonic() + 20
+        while len(self.calls) < count:
+            assert time.monotonic() < deadline, f"{len(self.calls)} of {count} reads"
+            time.sleep(0.005)
+
+
+def _follow(log: _Log, write: Callable[[], None], *, events: int, idle: int = 10) -> list[str]:
+    """Read some events while a thread runs *write*. Waiting for a poll takes too long."""
+    window = StreamWindow(after=0, poll_interval=60.0, max_idle_cycles=idle)
+
+    async def read() -> list[str]:
+        stream = session_event_stream(
+            cast(GatewayControlPlane, log), cast(Request, _Request(False)), "sess-1", window
+        )
+        seen: list[str] = []
+        async with asyncio.timeout(20), aclosing(cast(Any, stream)) as chunks:
+            async for chunk in cast(AsyncIterator[str], chunks):
+                seen += [chunk] if chunk.startswith("id: ") else []
+                if len(seen) == events:
+                    break
+        return seen
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        return asyncio.run(read())
+    finally:
+        writer.join()
+
+
+def test_no_event_waits_for_the_next_poll() -> None:
+    """BB-1465: each one is recorded at another moment of the stream's round."""
+    log = _Log()
+
+    def write() -> None:
+        for number in range(40):
+            log.wait_for_reads(number + 1)
+            time.sleep(number / 1000)
+            log.record()
+
+    with log.running_turns.answer({"sess-1"}, None):
+        seen = _follow(log, write, events=40)
+
+    assert len(seen) == 40
+
+
+def test_an_event_that_just_missed_a_poll_wakes_the_stream() -> None:
+    """BB-1465: the poll finds nothing, and the bell rings before the stream waits for it."""
+    log = _Log()
+
+    def record_once() -> None:
+        log.after_read = lambda: None
+        log.record()
+
+    log.after_read = record_once
+
+    with log.running_turns.answer({"sess-1"}, None):
+        seen = _follow(log, lambda: None, events=1)
+
+    assert len(seen) == 1
+
+
+def test_events_of_another_session_do_not_wake_the_stream() -> None:
+    log = _Log()
+
+    def write() -> None:
+        log.wait_for_reads(1)
+        for _ in range(20):
+            log.running_turns.note_event("sess-2")
+            time.sleep(0.01)
+        log.record()
+
+    with log.running_turns.answer({"sess-1"}, None):
+        _follow(log, write, events=1)
+
+    assert log.calls == [("read", 0), ("read", 0)]
+
+
+def test_a_wake_up_without_news_uses_up_no_idle_time() -> None:
+    """An agent that replaces the session's agent records events while it starts."""
+    log = _Log()
+
+    def write() -> None:
+        for _ in range(5):
+            log.wait_for_reads(len(log.calls) + 1)
+            time.sleep(0.05)
+            log.running_turns.note_event("sess-1")
+        log.record()
+
+    assert len(_follow(log, write, events=1, idle=2)) == 1
+
+
+def test_a_stream_that_ended_is_not_woken_any_more() -> None:
+    log = _Log()
+    log.events.append(_event(1))
+    calls: list[object] = []
+
+    class _Loop(asyncio.SelectorEventLoop):
+        def call_soon_threadsafe(self, *args: Any, **kwargs: Any) -> asyncio.Handle:
+            calls.append(args)
+            return super().call_soon_threadsafe(*args, **kwargs)
+
+    async def read_and_leave() -> int:
+        window = StreamWindow(after=0, poll_interval=10.0, max_idle_cycles=1)
+        stream = session_event_stream(
+            cast(GatewayControlPlane, log), cast(Request, _Request(False)), "sess-1", window
+        )
+        assert len([chunk async for chunk in stream]) == 2
+        before = len(calls)
+        log.record()
+        return len(calls) - before
+
+    with asyncio.Runner(loop_factory=_Loop) as runner:
+        assert runner.run(read_and_leave()) == 0

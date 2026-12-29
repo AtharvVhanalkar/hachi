@@ -587,6 +587,7 @@ def _build_gateway_control_plane(
 
         cp.saved_sessions = SavedSessions(cp, runtime)
         runtime.open_for_task = cp.saved_sessions.open_for_task
+        runtime.wake_streams = cp.running_turns.note_event
         cp.set_owner_access(
             OwnerAccess(
                 writer=runtime.set_session_owner,
