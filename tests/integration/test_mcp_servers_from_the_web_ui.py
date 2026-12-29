@@ -76,6 +76,17 @@ def test_a_server_that_answers_on_a_stream_of_events_works(chats: _TwoChats, end
     assert answers == ["read_item says hello"] * 2
 
 
+def test_a_stream_cannot_send_the_key_to_another_server(chats: _TwoChats) -> None:
+    """BB-1488: a server names the address for requests, which must be one of its own."""
+    headers = {"X-Pass": "for the first server"}
+    with running_mcp_server(has_stream=True) as server, running_mcp_server() as other:
+        server.other_address = other.url.removesuffix("/mcp")
+        added = chats.register_mcp_server("shop", "sse", url=server.url, headers=headers)
+
+    assert added["live_status"] == "failed"
+    assert other.received == []
+
+
 def test_a_chat_that_cannot_connect_is_named(
     chats: _TwoChats, server: McpServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -11718,8 +11718,9 @@ The agent pays far more attention to a comment beside the function than to a doc
   The stand-in in the unit test returned itself, so it hid this.
   For an address that ends in `/sse`, as the form suggests, it also took the 404 at `/sse/sse` for the stream.
 - Fix: It returns the response too, and goes on to the next address after any status but 200.
+  Because Hachi now follows the address that the stream names for requests, `SseLineParser` ignores one on another server, which would get the headers with the key.
 - Avoid: Test a client of a protocol at least once against a server that listens on a port, not only against a fake of the HTTP library.
-- Locked by: `test_a_server_that_answers_on_a_stream_of_events_works` in `tests/integration/test_mcp_servers_from_the_web_ui.py`, and `test_a_tool_of_a_remote_server_runs_in_a_conversation` in `tests/e2e/web_ui/test_remote_mcp.py`.
+- Locked by: `test_a_server_that_answers_on_a_stream_of_events_works` and `test_a_stream_cannot_send_the_key_to_another_server` in `tests/integration/test_mcp_servers_from_the_web_ui.py`, and `test_a_tool_of_a_remote_server_runs_in_a_conversation` in `tests/e2e/web_ui/test_remote_mcp.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

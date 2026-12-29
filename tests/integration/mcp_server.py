@@ -58,6 +58,8 @@ class McpServer(ThreadingHTTPServer):
         self.path = "/sse" if has_stream else "/mcp"
         # What each request had as its authorization.
         self.authorizations: list[str | None] = []
+        # Where a client with a stream is told to send its requests, if not to this server.
+        self.other_address = ""
         # The answers that wait for the stream of each session.
         self.streams: dict[str, queue.Queue[dict[str, Any]]] = {}
         self.tools = [tool("read_item")]
@@ -175,7 +177,8 @@ class _StreamHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        self.wfile.write(f"event: endpoint\ndata: /messages?session={session}\n\n".encode())
+        address = f"{self.server.other_address}/messages?session={session}"
+        self.wfile.write(f"event: endpoint\ndata: {address}\n\n".encode())
         while True:
             self.wfile.write(f"event: message\ndata: {json.dumps(answers.get())}\n\n".encode())
 
