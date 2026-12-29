@@ -11692,6 +11692,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Fall back to `index.html` only for addresses of pages, and let a browser ask each time for the document that names the scripts.
 - Locked by: `tests/test_serve_frontend_routing.py`, and `test_an_update_reaches_open_and_new_pages` in `tests/e2e/web_ui/test_shell.py`.
 
+### BB-1483: The desktop app suggested pip for parts that can't be added to it
+
+- Symptom: Without a part such as presentations, the browser, or semantic memory, Hachi in the desktop app said to run `pip install 'hachi-og[...]'`, which doesn't change the app.
+- Root cause: `install_command` took the Python inside the app for a pip installation.
+  The hints for semantic memory, Tavily, WebRouter, and OTLP metrics didn't use that function, so an installation with `uv tool` or `pipx` got the wrong command too.
+- Fix: `bundle_runtime.py` leaves `hachi-desktop-app.txt` in the runtime.
+  `how_to_add` in `src/hachi/core/config/_installation.py` looks for that file in `sys.prefix`, and says there how to install Hachi for the command line instead.
+- Avoid: Get the text for a missing extra from `how_to_add`, and don't write an install command into a message.
+- Locked by: `tests/unit/core/config/test_extras_in_the_desktop_app.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
