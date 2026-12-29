@@ -32,11 +32,7 @@ pub fn identify_occupant(port: u16) -> Occupant {
     if TcpStream::connect_timeout(&address, TIMEOUT).is_err() {
         return Occupant::Nothing;
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .proxy(None)
-        .build()
-        .into();
+    let agent = create_agent();
     let origin = format!("http://{address}");
     let is_hachi = agent
         .get(format!("{origin}/health"))
@@ -54,4 +50,25 @@ pub fn identify_occupant(port: u16) -> Occupant {
             .is_some_and(|value| value.starts_with("text/html"))
     });
     Occupant::Hachi { serves_web_ui }
+}
+
+/// Ask the gateway whether `token` lets you in.
+pub fn accepts_token(port: u16, token: &str) -> bool {
+    create_agent()
+        .get(format!(
+            "http://{}:{port}/capabilities",
+            Ipv4Addr::LOCALHOST
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .is_ok()
+}
+
+fn create_agent() -> ureq::Agent {
+    // A proxy from the environment must not see the token.
+    ureq::Agent::config_builder()
+        .timeout_global(Some(TIMEOUT))
+        .proxy(None)
+        .build()
+        .into()
 }

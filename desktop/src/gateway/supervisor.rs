@@ -45,6 +45,12 @@ pub enum StartError {
     /// The program runs, but doesn't answer.
     #[error("Hachi took too long to start.")]
     TooSlow,
+    /// A gateway without the web UI holds the port.
+    #[error(
+        "Hachi runs in the background without its web UI. Run `hachi daemon install` to update \
+         the background service, then try again."
+    )]
+    NoWebUi,
     /// The program ended again and again.
     #[error("Hachi keeps stopping.")]
     KeepsStopping,
@@ -92,6 +98,11 @@ impl Supervisor {
             options,
             state: Mutex::default(),
         })
+    }
+
+    /// The port that the gateway uses.
+    pub fn port(&self) -> u16 {
+        self.options.port
     }
 
     /// Use the gateway on the port, or start one, and wait until it answers.

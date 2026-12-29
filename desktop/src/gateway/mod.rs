@@ -11,7 +11,7 @@ mod token;
 
 pub use command::{HachiCommand, find_hachi};
 pub use environment::{Environment, read_login_environment};
-pub use probe::{Occupant, identify_occupant};
+pub use probe::{Occupant, accepts_token, identify_occupant};
 pub use process::ProcessRecord;
 pub use supervisor::{RunningGateway, StartError, Supervisor, SupervisorOptions};
 pub use token::read_token;
