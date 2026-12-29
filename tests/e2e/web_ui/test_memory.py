@@ -229,7 +229,7 @@ def test_facts_are_still_there_after_a_restart(browser: Browser, tmp_path: Path)
         assert stored_texts(before.read("/memory")) == ["The cat is called Miso"]
 
     page = browser.new_context().new_page()
-    with serve(tmp_path, relayed=True) as web_ui:
+    with serve(tmp_path) as web_ui:
         open_page(page, web_ui, "/memory")
         expect(page.get_by_text("The cat is called Miso", exact=True)).to_be_visible()
     page.context.close()

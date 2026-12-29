@@ -166,7 +166,7 @@ def test_the_critical_path_works_in_an_engine(browser: Browser, tmp_path: Path) 
     context.route("https://**", lambda route: route.abort())
     page = context.new_page()
     (tmp_path / "home").mkdir()
-    with serve(tmp_path / "home", build=build, relayed=True) as web_ui:
+    with serve(tmp_path / "home", build=build) as web_ui:
         page.goto(web_ui.address())
         walk_critical_path(Person(page.evaluate, web_ui), web_ui, tmp_path / "written.txt")
     context.close()

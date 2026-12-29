@@ -18,7 +18,6 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.e2e.web_ui.relay import start_relay
 from tests.integration.model_server import DECOY_KEYS, ModelServer, configure
 
 REPO = Path(__file__).parents[3]
@@ -51,9 +50,7 @@ class Answer:
     """What the model streams to one chat request."""
 
     text: str = "Noted."
-    # With this, the model goes on writing words after the text until it is set. Silence would
-    # not do: Playwright's WebKit holds back all but the first of the HTTP chunks that arrive
-    # together, until more arrive. The webview of the desktop app shows them all.
+    # With this, the model goes on writing words after the text until it is set.
     end: threading.Event | None = None
     call: dict[str, Any] | None = None  # A tool call, in place of the text.
     status: int = 200
@@ -137,13 +134,10 @@ app()
 
 
 @contextmanager
-def serve(
-    home: Path, port: int | None = None, build: Path | None = None, relayed: bool = False
-) -> Iterator[ServedWebUi]:
+def serve(home: Path, port: int | None = None, build: Path | None = None) -> Iterator[ServedWebUi]:
     """Run `hachi serve` with *home* as its home until the block ends.
 
-    It serves the web UI in *build*, or else the one that `npm run build` made. Playwright's
-    engines need it *relayed*.
+    It serves the web UI in *build*, or else the one that `npm run build` made.
     """
     model = ModelServer()
     threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -174,17 +168,11 @@ def serve(
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
-    relay = None
     try:
         web_ui = ServedWebUi(f"http://127.0.0.1:{port}", home, model, process)
         _wait_until_ready(web_ui)
-        if relayed:
-            relay = start_relay(port)
-            web_ui.url = f"http://127.0.0.1:{relay.getsockname()[1]}"
         yield web_ui
     finally:
-        if relay:
-            relay.close()
         process.terminate()
         try:
             process.wait(20)

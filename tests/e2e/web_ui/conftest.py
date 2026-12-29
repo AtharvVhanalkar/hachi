@@ -77,7 +77,7 @@ def web_ui(
     browsers: dict[str, Browser], tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[ServedWebUi]:
     """Serve the web UI for the tests of one file."""
-    with serve(tmp_path_factory.mktemp("home"), relayed=True) as served:
+    with serve(tmp_path_factory.mktemp("home")) as served:
         yield served
         assert served.calls_outside() == []
 

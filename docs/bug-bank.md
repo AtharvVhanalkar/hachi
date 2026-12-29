@@ -11619,6 +11619,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Let a fake vault raise `ValueError` for a missing credential, as `CredentialVault.get_token` does, and test a reader with what the real writer stored.
 - Locked by: `tests/unit/gateway/test_connector_credentials_service.py`.
 
+### BB-1480: An approval request could stay hidden in the web chat
+
+- Symptom: On macOS 26, a request for approval, or the last words of a reply, could be missing in the web chat until the next event came.
+  A page that was opened while a request waited could miss it too.
+- Root cause: When several HTTP chunks of a `fetch` arrive together, WebKit 26 can give the page only the first one until more data comes.
+  `session_event_stream` sent each event as a chunk of its own, and the first events a few milliseconds after `: connected`.
+- Fix: It sends all events that it found at once as one chunk, and lets at least `_BUSY_PAUSE_SECONDS` pass between two chunks.
+- Avoid: Send what belongs together in one chunk, and don't send a chunk right after another one.
+- Locked by: `test_events_that_are_there_together_are_one_chunk_and_the_cursor_follows_them` and `test_no_chunk_follows_right_after_another` in `tests/unit/gateway/test_session_stream.py`, and `tests/e2e/web_ui/test_approvals.py`, which runs in that WebKit.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

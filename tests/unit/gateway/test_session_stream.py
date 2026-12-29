@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing
+from itertools import pairwise
 from typing import Any, cast
 
 import pytest
@@ -67,18 +69,40 @@ def _event(sequence: int) -> dict[str, Any]:
     return {"sequence": sequence, "event_type": "text.stream.delta", "payload": {}}
 
 
-def test_events_are_sent_with_their_ids_and_the_cursor_follows_them() -> None:
+def test_events_that_are_there_together_are_one_chunk_and_the_cursor_follows_them() -> None:
+    """BB-1480: WebKit 26 shows only the first of several chunks that arrive together."""
     plane = _Plane([[_event(3), _event(4)], [_event(6)]])
 
     chunks = _stream(plane, after=2)
 
     assert chunks[0] == ": connected\n\n"
-    assert [c.split("\n")[0] for c in chunks[1:4]] == ["id: 3", "id: 4", "id: 6"]
+    assert [re.findall("^id: .*$", c, re.MULTILINE) for c in chunks[1:3]] == [
+        ["id: 3", "id: 4"],
+        ["id: 6"],
+    ]
+    assert all(c.endswith("\n\n") for c in chunks)
     assert [call for call in plane.calls if call[0] == "read"][:3] == [
         ("read", 2),
         ("read", 4),
         ("read", 6),
     ]
+
+
+def test_no_chunk_follows_right_after_another() -> None:
+    """BB-1480: chunks that are sent at the same moment also arrive together."""
+    plane = _Plane([[_event(1)], [_event(2)], [], [_event(3)], [], GatewayProtocolError("closed")])
+    window = StreamWindow(after=0, poll_interval=0.0, max_idle_cycles=9)
+
+    async def read_times() -> list[float]:
+        stream = session_event_stream(
+            cast(GatewayControlPlane, plane), cast(Request, _Request(False)), "sess-1", window
+        )
+        return [asyncio.get_running_loop().time() async for _chunk in stream]
+
+    times = asyncio.run(read_times())
+
+    assert len(times) == 7
+    assert min(later - earlier for earlier, later in pairwise(times)) > 0.02
 
 
 def test_an_idle_session_gets_keepalives_until_the_idle_limit() -> None:
