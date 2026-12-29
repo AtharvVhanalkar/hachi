@@ -11503,6 +11503,33 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Compare versions as numbers, never as text.
 - Locked by: `test_install_uses_the_newest_local_release` in `tests/unit/gateway/test_jarvis_bridge.py`.
 
+### BB-1457: Jarvis setup had no padding, gaps, or rounded corners
+
+- Symptom: Text and buttons touched the edges of the dialog and each other, content was wider than its box, and in a short window the buttons scrolled out of view.
+- Root cause: The stylesheets in `frontend/src/features/jarvis` used names such as `--sp-3` and `--r-md`, which no token file declares.
+  A `var()` of an unknown name without a fallback makes its whole declaration invalid, and nothing reports it.
+  The buttons were also inside the part that scrolls.
+- Fix: The dialog uses the real tokens and the shared `Modal`, `Button`, and `StatusPill`, and only the step's content scrolls.
+- Avoid: Take token names from `frontend/src/styles/tokens`, and keep a dialog's buttons outside the part that scrolls.
+- Locked by: `frontend/tests/css-tokens.test.ts` for every stylesheet in `frontend/src`, and the Jarvis rule in `frontend/tests/layout-rules.test.ts`.
+
+### BB-1458: Jarvis model downloads stopped when you closed the dialog
+
+- Symptom: Closing the setup dialog during an install or a download of about 6 GB ended it, and opening the dialog again showed no trace of it.
+- Root cause: `close` in `SummonJarvisModal.tsx` aborted the running stream.
+- Fix: Only Stop aborts a run.
+  The component stays mounted while the dialog is closed, and opens again on the step that is running.
+- Avoid: Don't tie the life of a long job to the dialog that shows it.
+- Locked by: `frontend/src/features/jarvis/components/SummonJarvisModal.test.tsx`.
+
+### BB-1459: Jarvis setup jumped between steps and piled up status checks
+
+- Symptom: The dialog opened on Install and then jumped to another step, a finished install pulled you off the step you had gone to, and a slow gateway got a new status request every 2.5 seconds, also while the page was hidden.
+- Root cause: The first step waited for a new status even when one was stored, the end of an install always set the step, and `setInterval` started checks without waiting for the last one.
+- Fix: The first step comes from the stored status, an install moves on only from Install, and `usePermissionChecks` schedules a check after the last one finished and pauses while the page is hidden.
+- Avoid: Schedule the next poll when the last one finishes, and don't change a step that the user picked.
+- Locked by: `frontend/src/features/jarvis/components/SummonJarvisModal.test.tsx`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
