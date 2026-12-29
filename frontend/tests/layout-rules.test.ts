@@ -50,6 +50,21 @@ describe('Toasts: over a chat they stay clear of the message bar', () => {
   });
 });
 
+describe('Mascot: it rests after a few breaths', () => {
+  // An animation without an end draws each frame, on every page, for as long as Hachi is open.
+  const css = stylesheet('../src/components/brand/HachiMascot.module.css');
+
+  it('breathes a set number of times, and stops while the window is not in use', () => {
+    expect(selectorBody(css, '.mascot[data-motion] .sprite')).toMatch(
+      /animation\s*:\s*breathe \d+s ease-in-out \d+\s*;/,
+    );
+    expect(selectorBody(css, '.mascot[data-paused] .sprite')).toMatch(
+      /animation-play-state\s*:\s*paused/,
+    );
+    expect(css).not.toMatch(/blink[^;]*infinite/);
+  });
+});
+
 describe('Phone: the top bar and the activity sheet line up', () => {
   const bar = selectorBody(phoneBlock(stylesheet('../src/styles/responsive.css')), '.hachi-topbar');
   const button = ruleBody(stylesheet('../src/components/ui/RoundIconButton.module.css'), 'button');
