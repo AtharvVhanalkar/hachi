@@ -8,6 +8,10 @@ Until 1.0, a minor version can include breaking changes.
 
 ### Added
 
+- A desktop app for macOS on Apple silicon shows the web UI in a window of its own, and starts, watches, and stops Hachi for you.
+  It carries its own Python, so nothing else has to be installed.
+  There is no download yet: `desktop/README.md` says how to build it.
+- `hachi serve --no-require-key` starts without a provider key, and the web UI opens its setup to ask for one.
 - `hachi gateway --web-ui` serves the web UI too, as `hachi serve` does.
   Without the option, `hachi gateway` serves only the API, as before.
 - The background service serves the web UI at `http://127.0.0.1:8787`, and the desktop app can use it.
@@ -17,6 +21,11 @@ Until 1.0, a minor version can include breaking changes.
 
 - `hachi daemon install` over an installed service restarts it on Linux and Windows too, so a new address or port applies at once.
   Before, the old gateway ran on until the next login.
+- The memory page shows your facts, and takes new ones, before the first conversation after a start.
+- A page that you open while Hachi starts again loads by itself once Hachi is back, instead of showing an error for good.
+- The setup for Jarvis has its spacing back, keeps its buttons in one place, and names every permission that is missing.
+- Long answers and long conversations take less work to draw, and the mascot rests when nothing happens.
+- The gateway no longer holds on to more memory with each turn for its secure connections.
 - The web chat shows an answer as the model writes it.
   Before, the text of a slow model came in lumps, about one a second.
 - Chats, `hachi run` processes, and sub-agents that work at the same time share one daily cap: each call counts for all of them as soon as it ends.
