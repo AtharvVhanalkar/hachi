@@ -840,7 +840,7 @@ hachi daemon uninstall
 | Platform | Mechanism | Service file |
 |----------|-----------|-------------|
 | macOS | launchd user agent (`launchctl load -w`) | `~/Library/LaunchAgents/ai.hachi.gateway.plist` |
-| Linux | systemd user service (`systemctl --user enable --now`) | `~/.config/systemd/user/hachi.service` |
+| Linux | systemd user service (`systemctl --user enable`, then `restart`) | `~/.config/systemd/user/hachi.service` |
 | Windows | Task Scheduler (`schtasks /sc ONLOGON`) | Task name: `Hachi Gateway` |
 
 The daemon writes stdout/stderr to `{state_dir}/gateway.log` (run `hachi config --paths` to find the path).

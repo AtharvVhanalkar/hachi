@@ -8,6 +8,8 @@ Until 1.0, a minor version can include breaking changes.
 
 ### Fixed
 
+- `hachi daemon install` over an installed service restarts it on Linux and Windows too, so a new address or port applies at once.
+  Before, the old gateway ran on until the next login.
 - Chats, `hachi run` processes, and sub-agents that work at the same time share one daily cap: each call counts for all of them as soon as it ends.
   A call counts on the UTC day on which it ends, no longer on the day its turn ends.
 - A price that you gave a model also counts for titles, facts, and summaries, so a cost cap stops them too.
