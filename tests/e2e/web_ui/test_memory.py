@@ -120,7 +120,8 @@ def test_a_deleted_fact_can_be_brought_back(page: Page, web_ui: ServedWebUi) -> 
     assert len(stored_texts(web_ui.read("/memory"))) == 2
 
     button(card, "Delete fact").click()
-    button(dialog, "Delete").click()
+    with page.expect_response(re.compile("/api/memory$")):
+        button(dialog, "Delete").click()
     expect_toast(page, "Fact forgotten")
     expect(page.get_by_text("The key is under the mat", exact=True)).to_have_count(0)
     wait_until_stored(web_ui, "/memory", ["The cat is called Miso"], stored_texts)
@@ -129,6 +130,38 @@ def test_a_deleted_fact_can_be_brought_back(page: Page, web_ui: ServedWebUi) -> 
     expect(page.get_by_text("The key is under the mat", exact=True)).to_be_visible()
     both = ["The cat is called Miso", "The key is under the mat"]
     wait_until_stored(web_ui, "/memory", both, stored_texts)
+
+
+# Holds back what the page reads next from /api/memory until the page has saved a fact again.
+HOLD_THE_NEXT_RELOAD = """
+const original = window.fetch;
+let release;
+window.fetch = async (address, options) => {
+  const answer = await original(address, options);
+  if (options?.method === 'POST' && String(address).endsWith('/memory/facts')) release?.();
+  if (window.holdNext && String(address).endsWith('/api/memory')) {
+    window.holdNext = false;
+    // The reload after the undo starts right after its answer, so wait a moment longer.
+    await new Promise((done) => { release = () => setTimeout(done, 300); });
+  }
+  return answer;
+};
+"""
+
+
+def test_a_quick_undo_shows_the_fact_again(page: Page, web_ui: ServedWebUi) -> None:
+    remember(web_ui, "The key is under the mat", "The cat is called Miso")
+    page.add_init_script(HOLD_THE_NEXT_RELOAD)
+    open_page(page, web_ui, "/memory")
+    button(card_of(page, "The key is under the mat"), "Delete fact").click()
+    page.evaluate("window.holdNext = true")
+
+    button(page.get_by_role("dialog", name="Delete this fact?"), "Delete").click()
+    button(page, "Undo").click()
+
+    both = ["The cat is called Miso", "The key is under the mat"]
+    wait_until_stored(web_ui, "/memory", both, stored_texts)
+    expect(page.get_by_text("The key is under the mat", exact=True)).to_be_visible()
 
 
 def test_the_search_narrows_the_list(page: Page, web_ui: ServedWebUi) -> None:

@@ -39,6 +39,12 @@ def _start_clean(web_ui: ServedWebUi) -> Iterator[None]:
             api.delete(f"/runtime/mcp/{name}")
 
 
+def open_integrations(page: Page, web_ui: ServedWebUi) -> None:
+    """Open the page, and wait for the cards, which move everything below them."""
+    open_page(page, web_ui, "/integrations")
+    expect(page.get_by_text("Telegram", exact=True)).to_be_visible()
+
+
 def open_credentials(page: Page) -> Locator:
     # Opening the dialog asks the provider whether the stored credentials work.
     page.route(
@@ -52,7 +58,7 @@ def open_credentials(page: Page) -> Locator:
 
 
 def test_credentials_are_stored_and_cleared(page: Page, web_ui: ServedWebUi) -> None:
-    open_page(page, web_ui, "/integrations")
+    open_integrations(page, web_ui)
 
     dialog = open_credentials(page)
     dialog.get_by_label("Bot Token").fill(BOT_TOKEN)
@@ -87,7 +93,7 @@ def test_credentials_are_stored_and_cleared(page: Page, web_ui: ServedWebUi) -> 
 
 
 def test_an_account_without_a_client_offers_no_sign_in(page: Page, web_ui: ServedWebUi) -> None:
-    open_page(page, web_ui, "/integrations")
+    open_integrations(page, web_ui)
     waiting = page.get_by_role("button", name="Needs setup")
     expect(waiting.first).to_be_disabled()
     expect(button(page, "Connect with OAuth")).to_have_count(0)
@@ -98,7 +104,7 @@ def test_an_mcp_server_is_added_switched_off_and_on_and_removed(
 ) -> None:
     program = tmp_path / "server.py"
     program.write_text(LOCAL_SERVER, encoding="utf-8")
-    open_page(page, web_ui, "/integrations")
+    open_integrations(page, web_ui)
 
     button(page, "Add MCP server").click()
     dialog = page.get_by_role("dialog", name="Add MCP server")
@@ -139,7 +145,7 @@ def test_an_mcp_server_is_added_switched_off_and_on_and_removed(
 
 
 def test_leaving_the_mcp_dialog_adds_nothing(page: Page, web_ui: ServedWebUi) -> None:
-    open_page(page, web_ui, "/integrations")
+    open_integrations(page, web_ui)
     dialog = page.get_by_role("dialog", name="Add MCP server")
     for way in ("Close dialog", "Cancel", "Escape"):
         button(page, "Add MCP server").click()
