@@ -114,20 +114,13 @@ class ServedWebUi:
         return httpx.Client(base_url=self.url, headers=headers, timeout=60)
 
 
-# Runs `hachi` with the folder in the first argument as the build of the web UI. It also keeps
-# idle connections open for longer than uvicorn's 5 seconds. WebKit loses a change that it sends
-# at the very moment when the gateway closes one, so a test would fail now and then.
+# Runs `hachi` with the folder in the first argument as the build of the web UI.
 _HACHI = """
 import sys
 from pathlib import Path
-import uvicorn
 import hachi.webui
 build = Path(sys.argv.pop(1))
 hachi.webui.resolve_frontend_dist = lambda *_args, **_options: build
-start = uvicorn.Config.__init__
-def start_patiently(self, *args, **options):
-    start(self, *args, **{**options, "timeout_keep_alive": 600})
-uvicorn.Config.__init__ = start_patiently
 from hachi.cli.main import app
 app()
 """

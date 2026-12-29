@@ -11629,6 +11629,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Send what belongs together in one chunk, and don't send a chunk right after another one.
 - Locked by: `test_events_that_are_there_together_are_one_chunk_and_the_cursor_follows_them` and `test_no_chunk_follows_right_after_another` in `tests/unit/gateway/test_session_stream.py`, and `tests/e2e/web_ui/test_approvals.py`, which runs in that WebKit.
 
+### BB-1478: A change made after five quiet seconds was sometimes lost
+
+- Symptom: Now and then, saving something in the desktop app or Safari failed with "Load failed", although the gateway was running.
+  In Playwright's WebKit, 25 of 360 writes failed that left about 5 seconds after the last answer.
+- Root cause: uvicorn closes a connection after 5 idle seconds.
+  WebKit sent the write on it at the same moment, and doesn't send a write again.
+- Fix: `_KEEP_ALIVE_SECONDS` in `src/hachi/gateway/_startup.py` is 600, so the browser closes an idle connection first.
+- Avoid: Let the client close idle connections: keep the server's limit above the longest one of any browser.
+- Locked by: `tests/unit/gateway/test_idle_connections.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
