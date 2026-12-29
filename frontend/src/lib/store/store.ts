@@ -9,6 +9,7 @@ import { persist } from 'zustand/middleware';
 import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
 import { type ShellStatus, initialShellStatus } from '../../components/shell/store';
 import { type JarvisSlice, initialJarvisSlice } from '../../features/jarvis/store';
+import { watchDurableRun } from '../../features/run/data';
 import { USE_MOCKS, registerReconnectCallback } from '../data/client';
 import {
   allowLeashLive,
@@ -1512,8 +1513,7 @@ export const useStore = create<State & Actions>()(
 
           // Live mode: don't seed mock data or start the mock interval.
           if (get().dataMode === 'live') {
-            const rv = get().runView;
-            if (!rv) {
+            if (!watchDurableRun(runId) && !get().runView) {
               toast('Nothing live right now. Start a task in the conversation', 'success');
             }
             // If runView exists it was already seeded by startTaskLive; leave it.

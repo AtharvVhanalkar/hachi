@@ -11808,6 +11808,28 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Test a client of a protocol at least once against a server that listens on a port, not only against a fake of the HTTP library.
 - Locked by: `test_a_server_that_answers_on_a_stream_of_events_works` and `test_a_stream_cannot_send_the_key_to_another_server` in `tests/integration/test_mcp_servers_from_the_web_ui.py`, and `test_a_tool_of_a_remote_server_runs_in_a_conversation` in `tests/e2e/web_ui/test_remote_mcp.py`.
 
+### BB-1497: "Retry" on a failed routine started nothing
+
+- Symptom: "Retry" under "Needs attention" said that Hachi was working on it and showed a task at work, until the next poll took it away.
+  The gateway was never asked, so nothing ran.
+- Root cause: `retryFailed` in `frontend/src/lib/store/store.ts` only changes the page, which is right for the sample data, and the Work page called it with a gateway too.
+- Fix: `retryFailedLive` in `frontend/src/features/work/data.ts` runs the routine through `POST /schedules/{schedule_id}/run-now`, and says that Hachi works on it only once the gateway has agreed.
+  Otherwise it says why the routine did not start.
+  The gateway can't repeat other failed jobs, or a routine that was deleted, so their details say that instead of offering "Retry".
+- Avoid: Don't say that something happens before the gateway has agreed to it, and don't offer an action that has no route.
+- Locked by: `frontend/src/features/work/Work.retry.test.tsx`, and `test_a_failed_routine_is_tried_again` in `tests/e2e/web_ui/test_background_work.py`.
+
+### BB-1498: "Watch live" on a woken task showed the last task of the chat
+
+- Symptom: While a woken task ran, "Watch live" showed the chat's last message, with "Hachi is resting".
+- Root cause: With a gateway, `openRun` in `frontend/src/lib/store/store.ts` ignored which task was chosen, and the run screen kept the last task that was sent from the page.
+  A woken task goes on in a turn that no message asked for, and nothing followed its conversation.
+- Fix: `watchDurableRun` in `frontend/src/features/run/data.ts` puts the chosen run on the screen and follows its conversation, which it opens if another one is open.
+  The events of a turn without a message then belong to that run.
+  It also asks the gateway for the run, because one that has ended since the list was loaded sends no more events.
+- Avoid: Don't ignore an id that a caller passes: show what it names, or say that you can't.
+- Locked by: `frontend/src/features/run/watchTask.test.tsx`, and `test_a_woken_task_can_be_watched` in `tests/e2e/web_ui/test_background_work.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

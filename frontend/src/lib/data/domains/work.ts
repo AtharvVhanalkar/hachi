@@ -138,7 +138,23 @@ function adaptJob(raw: GatewayJob): Run {
   };
 }
 
-function adaptJobFailure(raw: GatewayJobFailure): FailedTask {
+/** Return the routine that can run a failed job again, or why there is none. */
+function retryOf(
+  { job_id, kind }: GatewayJobFailure,
+  schedules: GatewaySchedule[],
+): Pick<FailedTask, 'scheduleId' | 'noRetry'> {
+  // The job of a routine is named "schedule:", its id, and a part that differs for each run.
+  const routine = schedules.find((s) => job_id.startsWith(`schedule:${s.schedule_id}:`));
+  if (routine) return { scheduleId: routine.schedule_id };
+  if (kind === 'schedule') {
+    return { noRetry: "This routine was deleted, so it can't run again." };
+  }
+  return {
+    noRetry: "Hachi can't run this job again. If you still need it, ask for it in a conversation.",
+  };
+}
+
+function adaptJobFailure(raw: GatewayJobFailure, schedules: GatewaySchedule[]): FailedTask {
   const numId = _idCounter(raw.job_id);
   const when = raw.timestamp
     ? new Date(raw.timestamp).toLocaleTimeString('en-GB', {
@@ -155,6 +171,7 @@ function adaptJobFailure(raw: GatewayJobFailure): FailedTask {
     cost: 0,
     error: raw.error ?? 'Unknown error',
     owner: raw.kind ?? undefined,
+    ...retryOf(raw, schedules),
   };
 }
 
@@ -284,6 +301,7 @@ function adaptDurableRun(raw: GatewayRunStateView): Run | null {
     owner: raw.wait_kind ?? 'runtime',
     when,
     problem: raw.detail || undefined,
+    sessionId: raw.session_id,
   };
 }
 
@@ -392,8 +410,9 @@ async function _loadWorkImpl(): Promise<void> {
     ]);
     if (isOverlapped || changesBefore !== _changesStarted) return;
 
-    const failed: FailedTask[] = (rawFailed ?? []).map(adaptJobFailure);
-    const routines: Routine[] = (rawSchedules?.schedules ?? []).map(adaptSchedule);
+    const schedules = rawSchedules?.schedules ?? [];
+    const failed: FailedTask[] = (rawFailed ?? []).map((job) => adaptJobFailure(job, schedules));
+    const routines: Routine[] = schedules.map(adaptSchedule);
 
     const durableRuns = (rawRuns?.runs ?? [])
       .map(adaptDurableRun)
