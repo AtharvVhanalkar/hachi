@@ -74,10 +74,7 @@ def open_stores(
         jobs = SQLiteJobQueue(recover=False)
     else:
         sessions = SessionStore(db_path=str(paths.sessions_db))
-        jobs = SQLiteJobQueue(
-            db_path=getattr(paths, "jobs_db", paths.state_dir / "jobs.db"),
-            recover=False,
-        )
+        jobs = SQLiteJobQueue(db_path=paths.jobs_db, recover=False)
     try:
         if memory is not None:
             memory_provider = memory

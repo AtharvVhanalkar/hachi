@@ -47,8 +47,6 @@ def run_storage_maintenance(
 ) -> MaintenanceReport:
     """Run retention pruning and SQLite WAL checkpoint/vacuum across all local stores."""
     cfg = policy or MaintenancePolicy()
-    runs_db = getattr(paths, "runs_db", paths.data_dir / "runs.db")
-    jobs_db = getattr(paths, "jobs_db", paths.state_dir / "jobs.db")
 
     sessions_pruned = 0
     if cfg.sessions_retention_days > 0 and paths.sessions_db.exists():
@@ -56,9 +54,9 @@ def run_storage_maintenance(
             sessions_pruned = prune_old_sessions(
                 stores, older_than_days=cfg.sessions_retention_days
             )
-    runs_pruned = prune_terminal_runs(runs_db, older_than_days=cfg.runs_retention_days)
+    runs_pruned = prune_terminal_runs(paths.runs_db, older_than_days=cfg.runs_retention_days)
     dead_letter_pruned = prune_dead_letter_jobs(
-        jobs_db, older_than_days=cfg.dead_letter_retention_days
+        paths.jobs_db, older_than_days=cfg.dead_letter_retention_days
     )
     files_pruned, orphans_removed = prune_files_and_orphan_blobs(
         paths.files_db,
@@ -72,8 +70,8 @@ def run_storage_maintenance(
     if cfg.checkpoint_wal or cfg.vacuum:
         for db_path in (
             paths.sessions_db,
-            runs_db,
-            jobs_db,
+            paths.runs_db,
+            paths.jobs_db,
             paths.files_db,
             paths.memory_index_db,
             paths.memory_records_db,
