@@ -103,7 +103,7 @@ afterEach(() => {
 });
 
 describe('Jarvis setup: the first step', () => {
-  it('follows the stored status while the gateway has not answered yet (BB-1459)', () => {
+  it('follows the stored status while the gateway has not answered yet (BB-1495)', () => {
     vi.mocked(apiGet).mockReturnValue(new Promise(() => {}));
     useStore.setState({ jarvisOpen: true, jarvisStatus: installed(ALL, true) });
     render(<SummonJarvisModal />);
@@ -203,7 +203,7 @@ describe('Jarvis setup: installing', () => {
     await waitFor(() => expect(currentStep()).toBe('Models'));
   });
 
-  it('leaves you on the step you went to meanwhile (BB-1459)', async () => {
+  it('leaves you on the step you went to meanwhile (BB-1495)', async () => {
     const stream = controlStream();
     openWith(installed(ALL, true));
     click('Install');
@@ -226,7 +226,7 @@ describe('Jarvis setup: the model download', () => {
     total_mb: 5982.4,
   };
 
-  it('keeps going when you close the dialog, and shows it when you come back (BB-1458)', async () => {
+  it('keeps going when you close the dialog, and shows it when you come back (BB-1494)', async () => {
     const stream = controlStream();
     openWith(installed(ALL));
     click('Download local vision model');
@@ -292,7 +292,7 @@ describe('Jarvis setup: the model download', () => {
 describe('Jarvis setup: permissions', () => {
   const ONLY_INPUT_MISSING = permissions({ screen_recording: true, accessibility: true });
 
-  it('names Input Monitoring when it is the one that is missing (BB-1455)', async () => {
+  it('names Input Monitoring when it is the one that is missing (BB-1491)', async () => {
     vi.mocked(apiSend).mockResolvedValue(ONLY_INPUT_MISSING);
     openWith(installed(ONLY_INPUT_MISSING, true));
     expect(screen.queryByRole('button', { name: 'Open settings for Accessibility' })).toBeNull();
@@ -314,7 +314,7 @@ describe('Jarvis setup: permissions', () => {
     expect(currentStep()).toBe('Permissions');
   });
 
-  it('checks again only after the last check finished (BB-1459)', async () => {
+  it('checks again only after the last check finished (BB-1495)', async () => {
     vi.useFakeTimers();
     openWith(installed(permissions(), true));
     await act(async () => {});
@@ -336,7 +336,7 @@ describe('Jarvis setup: permissions', () => {
     expect(apiGet).toHaveBeenCalledTimes(2);
   });
 
-  it('waits while the page is hidden, and checks when it is back (BB-1459)', async () => {
+  it('waits while the page is hidden, and checks when it is back (BB-1495)', async () => {
     vi.useFakeTimers();
     openWith(installed(permissions(), true));
     await act(async () => {});
