@@ -1,5 +1,4 @@
-import { apiSend } from '../../lib/data/client';
-import { promptFailureMessage } from '../../lib/data/domains/chat_recovery';
+import { runSchedule } from '../../lib/data/domains/scheduleRun';
 import { loadWork } from '../../lib/data/domains/work';
 import { useStore } from '../../lib/store/store';
 
@@ -17,17 +16,4 @@ export async function retryFailedLive(id: number): Promise<void> {
   setWorkFilter('active');
   showToast('Retrying. Hachi is working', 'working');
   void loadWork();
-}
-
-/** Return why the gateway doesn't run a schedule now, or null if it does. */
-async function runSchedule(scheduleId: string): Promise<string | null> {
-  try {
-    const { ok, detail } = await apiSend<{ ok: boolean; detail?: string }>(
-      'POST',
-      `/schedules/${encodeURIComponent(scheduleId)}/run-now`,
-    );
-    return ok ? null : (detail ?? 'The gateway did not start it.');
-  } catch (err: unknown) {
-    return promptFailureMessage(err);
-  }
 }

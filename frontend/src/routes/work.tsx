@@ -1810,9 +1810,6 @@ export function Work() {
   };
 
   const handleRunNow = (id: number) => {
-    // runRoutineNowLive always applies the optimistic store update (closes the
-    // panel + toast) itself; here we only need to react to whether the
-    // gateway actually dispatched the run in live mode.
     void (async () => {
       const dispatched = await runRoutineNowLive(id);
       if (dataMode === 'live' && dispatched) {
