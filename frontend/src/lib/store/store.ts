@@ -5,7 +5,7 @@
 // ============================================================
 
 import { create } from 'zustand';
-import { persist, createJSONStorage } from 'zustand/middleware';
+import { persist } from 'zustand/middleware';
 import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
 import { type ShellStatus, initialShellStatus } from '../../components/shell/store';
 import { type JarvisSlice, initialJarvisSlice } from '../../features/jarvis/store';
@@ -55,6 +55,7 @@ import {
   initialTaskSpent,
 } from '../data/fixtures';
 import type { DailySpend, SpendCap } from '../data/spendCap';
+import { createPersistStorage } from './persistStorage';
 import type {
   Approval,
   HistoryItem,
@@ -1785,7 +1786,7 @@ export const useStore = create<State & Actions>()(
     },
     {
       name: 'hachi-store',
-      storage: createJSONStorage(() => localStorage),
+      storage: createPersistStorage(),
       partialize: (state) => ({
         operator: state.operator,
         theme: state.theme,
