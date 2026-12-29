@@ -128,7 +128,7 @@ fn another_program_on_the_port_never_gets_the_token() {
     });
     app.quit();
     let requests = other.requests();
-    assert!(!requests.is_empty());
+    assert_ne!(requests, [""; 0]);
     assert!(!requests.iter().any(|request| request.contains(TOKEN)));
 }
 

@@ -273,7 +273,7 @@ fn another_program_on_the_port_is_reported_and_left_alone() {
     let error = supervisor.start().unwrap_err();
 
     assert!(matches!(error, StartError::PortTaken(port) if port == world.port));
-    assert!(world.starts().is_empty());
+    assert_eq!(world.starts(), [""; 0]);
 }
 
 #[test]

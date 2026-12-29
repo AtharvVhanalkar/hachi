@@ -66,21 +66,14 @@ fn a_page_can_close_its_sign_in_popup() {
 
 #[test]
 fn a_file_opens_in_a_window_that_leads_nowhere_else() {
-    // A script in the file can only do this, because it comes from the page itself.
     let script = "
-        const file = `<script>(async () => {
-            const send = (value) => fetch(location.origin + '/report', {
-                method: 'POST', body: JSON.stringify({ name: 'preview', value }),
-            });
-            const invoke = window.__TAURI_INTERNALS__?.invoke;
-            const command = invoke
-                ? await invoke('notification_permission').then(() => 'allowed', () => 'refused')
-                : 'refused';
-            location.href = 'OUTSIDE/from-preview';
-            location.href = location.origin + '/from-preview';
-            const tab = window.open('OUTSIDE/tab-from-preview');
-            await send({ command, tab, scheme: location.protocol });
-        })()</` + `script>`;
+        const file = `<img src='${location.origin}/shown-by-preview'>
+            <meta http-equiv='refresh' content='0;url=OUTSIDE/from-preview'>
+            <script>
+                fetch(location.origin + '/script-in-preview');
+                window.open('OUTSIDE/tab-from-preview');
+                location.href = location.origin + '/from-preview';
+            </` + `script>`;
         // The web UI opens it after a request, when the click is over.
         await until(() => isSet('open'));
         const url = URL.createObjectURL(new Blob([file], { type: 'text/html' }));
@@ -91,13 +84,17 @@ fn a_file_opens_in_a_window_that_leads_nowhere_else() {
     let mut app = world.start();
     world.raise("open");
 
-    assert_eq!(
-        app.report("preview"),
-        json!({ "command": "refused", "tab": null, "scheme": "blob:" })
-    );
+    app.wait_until("the preview shows the file", |world| {
+        world.requests("/shown-by-preview") > 0
+    });
+    // Nothing tells when a script would have run, so it gets some time.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(app.main_windows(), "2");
     app.quit();
+    assert_eq!(world.requests("/script-in-preview"), 0);
     assert_eq!(world.requests("/from-preview"), 0);
     assert_eq!(world.outside.requests(), [""; 0]);
+    assert_eq!(world.opened(), [""; 0]);
     assert_eq!(world.page_loads(), 1);
 }
 
