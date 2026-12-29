@@ -18,8 +18,19 @@ from tests.e2e.web_ui.served import REPO, ServedWebUi, serve
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, Page
 
-# The tests need the browser extra. An installation without it doesn't collect them.
-collect_ignore_glob = [] if find_spec("playwright") else ["test_*.py"]
+
+def pytest_ignore_collect(config: pytest.Config) -> bool | None:
+    """Leave these tests out unless you name them and have the browser extra.
+
+    Playwright keeps an event loop running in the process, with which every later test that
+    calls ``asyncio.run`` fails.
+    """
+    here = Path(__file__).parent
+    folder = config.invocation_params.dir
+    named = [(folder / argument.split("::")[0]).resolve() for argument in config.args]
+    is_named = any(path.is_relative_to(here) for path in named)
+    return None if is_named and find_spec("playwright") else True
+
 
 # What engines report like a script error although it is none: a request that WebKit cancels for
 # a reload or a new address, and a layout that takes one more frame to settle.
