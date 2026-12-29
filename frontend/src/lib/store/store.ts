@@ -1225,6 +1225,11 @@ export const useStore = create<State & Actions>()(
             ]),
           }));
 
+          // Only the composer shows the previews, and the browser keeps each file until its URL goes.
+          for (const { localUrl } of attachmentSnapshot) {
+            if (localUrl) URL.revokeObjectURL(localUrl);
+          }
+
           // Live mode: delegate to chat.ts via dynamic import to avoid a
           // static circular dependency (store → chat → store).
           if (get().dataMode === 'live') {
