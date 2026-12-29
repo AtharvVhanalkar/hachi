@@ -122,6 +122,10 @@ export interface FailedTask {
   error?: string;
   waitingOn?: string;
   steps?: RunStep[];
+  /** The gateway's id of the routine that failed, which can run again. */
+  scheduleId?: string;
+  /** Why the gateway can't run it again, and what to do instead. */
+  noRetry?: string;
 }
 
 // ----- memory -----
