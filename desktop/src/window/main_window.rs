@@ -17,6 +17,9 @@ const MIN_SIZE: (f64, f64) = (480.0, 560.0);
 /// The canvas color of each theme, so the window doesn't flash before its page is drawn.
 const CANVAS_LIGHT: Color = Color(0xfb, 0xf7, 0xef, 0xff);
 const CANVAS_DARK: Color = Color(0x16, 0x15, 0x1a, 0xff);
+/// Names a file that gets the addresses instead of your browser, so that tests can check them.
+#[cfg(debug_assertions)]
+const OPENED_VARIABLE: &str = "HACHI_DESKTOP_OPENED";
 /// The scheme of the "Try again" link on the problem page.
 const OWN_SCHEME: &str = "hachi-desktop";
 
@@ -211,7 +214,25 @@ fn encode(fields: &[(&str, &str)]) -> tauri::Result<String> {
 
 /// Open an address in the browser, or in the program for email or calls.
 pub(super) fn open_in_system(app: &AppHandle, url: &Url) {
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os(OPENED_VARIABLE) {
+        if let Err(error) = note_address(file.as_ref(), url) {
+            log::error!("Could not note an address: {error}");
+        }
+        return;
+    }
     if let Err(error) = app.opener().open_url(url.as_str(), None::<&str>) {
         log::error!("Could not open an address outside the app: {error}");
     }
+}
+
+#[cfg(debug_assertions)]
+fn note_address(file: &std::path::Path, url: &Url) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(file)?;
+    writeln!(file, "{url}")
 }
