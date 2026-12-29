@@ -11713,6 +11713,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When the page shows a change before the gateway has it, don't show an answer to a load that overlapped it, and load again after the change, not next to it.
 - Locked by: `frontend/src/lib/data/domains/work.overtakenLoads.test.ts`, and `test_a_routine_is_paused_resumed_and_deleted` in `tests/e2e/web_ui/test_work.py`.
 
+### BB-1496: The guard for the main branch also locked branches with a similar name
+
+- Symptom: Claude Code could not send `main-desktop` to GitHub, although only `main` and `master` are locked.
+- Root cause: `_MAIN` in `.claude/hooks/bash_guard.py` looked for the word, and a hyphen or a slash ends a word.
+- Fix: The pattern matches only the whole name of a branch, also behind `origin/`, `heads/`, or `refs/heads/`.
+- Avoid: Compare whole branch names: `\b` in a pattern also matches inside a name with hyphens or slashes.
+- Locked by: `tests/unit/hooks/test_push_guard.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
