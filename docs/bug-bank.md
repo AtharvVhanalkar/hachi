@@ -11458,17 +11458,6 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
 
-### BB-1458: `ModelRouter` rebuilt HTTP clients every turn instead of pooling with credential-aware invalidation
-
-- Symptom: `ModelRouter.new_turn()` forced `_build_client()` to construct fresh HTTP clients on every turn, discarding TLS keep-alive pools, and closing a session left pooled clients open.
-- Root cause: `ModelRouter` had no persistent raw-client pool decoupled from `_sticky`, and no production shutdown path closed it.
-  A pool keyed only by `(provider, model_id, max_tokens, timeout)` could also keep serving a stale API key after rotation or leak open transports.
-- Fix: `RouterClientPool` in `src/hachi/core/llm/_routing/_client_pool.py` stores `(credential_fingerprint, client)` entries.
-  The fingerprint hashes provider identity, endpoint, credential references, resolved key, and headers through the shared `resolve_provider_credentials` helper.
-  The pool rebuilds and closes stale clients when credentials or the endpoint change, and `apply_snapshot()` and `ModelRouter.close()` close and clear it.
-  `ExecutionLoop.shutdown()` closes the router, and closing a `ResilientClient` removes its pooled raw clients.
-- Avoid: Keep raw LLM client connection pools alive across `ModelRouter.new_turn()`, include credential and endpoint identity in pool lookups so rotated keys take effect immediately, and close and forget dropped clients whenever the pool evicts or clears them.
-- Locked by: `tests/test_router_client_pool.py` and `tests/test_agent_session_shutdown.py`.
 ### BB-1452: Tasks that waited for an event never went on
 
 - Symptom: A durable run suspended on `WaitKind.EVENT` never woke when its event was published.
@@ -11504,6 +11493,18 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: `scripts/measure_turn.py` registers every core tool and reads the shipped `brain.og`, and `tests/test_measure_turn.py` and `tests/test_core_tool_cost_guard.py` share `OFFLINE_BASELINE_TOKENS` with a 10 percent tolerance.
 - Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
 - Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
+
+### BB-1458: `ModelRouter` rebuilt HTTP clients every turn instead of pooling with credential-aware invalidation
+
+- Symptom: `ModelRouter.new_turn()` forced `_build_client()` to construct fresh HTTP clients on every turn, discarding TLS keep-alive pools, and closing a session left pooled clients open.
+- Root cause: `ModelRouter` had no persistent raw-client pool decoupled from `_sticky`, and no production shutdown path closed it.
+  A pool keyed only by `(provider, model_id, max_tokens, timeout)` could also keep serving a stale API key after rotation or leak open transports.
+- Fix: `RouterClientPool` in `src/hachi/core/llm/_routing/_client_pool.py` stores `(credential_fingerprint, client)` entries.
+  The fingerprint hashes provider identity, endpoint, credential references, resolved key, and headers through the shared `resolve_provider_credentials` helper.
+  The pool rebuilds and closes stale clients when credentials or the endpoint change, and `apply_snapshot()` and `ModelRouter.close()` close and clear it.
+  `ExecutionLoop.shutdown()` closes the router, and closing a `ResilientClient` removes its pooled raw clients.
+- Avoid: Keep raw LLM client connection pools alive across `ModelRouter.new_turn()`, include credential and endpoint identity in pool lookups so rotated keys take effect immediately, and close and forget dropped clients whenever the pool evicts or clears them.
+- Locked by: `tests/test_router_client_pool.py` and `tests/test_agent_session_shutdown.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
