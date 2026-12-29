@@ -14,6 +14,7 @@ Tool configuration goes in `pyproject.toml` when the tool supports it.
 | `src/hachi/` | The Python package. |
 | `tests/` | The Python test suite. |
 | `frontend/` | The web UI (React and TypeScript). |
+| `desktop/` | The desktop app: a window around the web UI (Rust and Tauri, ADR-0013). |
 | `docs/` | Everything people read, except the files GitHub expects at the root. |
 | `scripts/` | Repo tooling: the preflight gate, the prose and docstring checks, and pull request checks. |
 | `openapi/` | The generated OpenAPI file, the contract between the gateway and the frontend. |
