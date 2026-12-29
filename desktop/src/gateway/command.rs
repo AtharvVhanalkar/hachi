@@ -44,7 +44,7 @@ pub fn find_hachi(
             .map(str::to_owned)
             .to_vec();
         return Some(HachiCommand {
-            program: without_verbatim_prefix(program),
+            program: without_verbatim_prefix(&program),
             arguments,
         });
     }
@@ -59,11 +59,11 @@ pub fn find_hachi(
 }
 
 /// Return a Windows path in its usual form, because Python can't find its modules from `\\\\?\\C:`.
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_str()
         .and_then(|text| text.strip_prefix(r"\\?\"))
         .filter(|text| !text.starts_with("UNC"))
-        .map_or_else(|| path.clone(), PathBuf::from)
+        .map_or_else(|| path.to_owned(), PathBuf::from)
 }
 
 #[cfg(all(test, unix))]
@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn a_verbatim_windows_path_gets_its_usual_form() {
-        let usual = |path: &str| without_verbatim_prefix(path.into());
+        let usual = |path: &str| without_verbatim_prefix(Path::new(path));
 
         assert_eq!(
             usual(r"\\?\C:\Hachi\python.exe"),
