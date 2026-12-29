@@ -5,7 +5,10 @@ import { deleteRoutineLive, loadWork, pauseRoutineLive } from './work';
 
 const SCHEDULES = '/schedules';
 
-/** Answers like the gateway, and holds back the answers to the paths in `held` until told. */
+/**
+ * Answers like the gateway, and holds back the paths in `held` until told: the answer to a
+ * question, but the whole work of a change.
+ */
 class Gateway {
   schedules = [{ schedule_id: 'tidy', name: 'Tidy', kind: 'cron', enabled: true }];
   held = new Set<string>();
@@ -21,11 +24,12 @@ class Gateway {
 
   fetch = async (address: string, options?: RequestInit): Promise<Response> => {
     const [path] = address.replace(/^.*\/api/, '').split('?');
-    const answer = this.answer(options?.method ?? 'GET', path);
+    const method = options?.method ?? 'GET';
+    const answer = method === 'GET' ? this.answer(method, path) : null;
     if (this.held.has(path)) {
       await new Promise<void>((release) => this.waiting.push({ path, release }));
     }
-    return answer;
+    return answer ?? this.answer(method, path);
   };
 
   private answer(method: string, path: string): Response {
@@ -90,6 +94,20 @@ describe('a load while you change a routine', () => {
       const deletion = deleteRoutineLive(routines()[0].id);
       await gateway.release(SCHEDULES);
       await poll;
+      await gateway.release('/schedules/tidy');
+      await deletion;
+    });
+
+    expect(shown.filter(Boolean)).toEqual([]);
+    expect(routines()).toEqual([]);
+  });
+
+  it('does not bring it back with a load that starts while the deletion runs', async () => {
+    gateway.held.add('/schedules/tidy');
+
+    await record(async () => {
+      const deletion = deleteRoutineLive(routines()[0].id);
+      await loadWork();
       await gateway.release('/schedules/tidy');
       await deletion;
     });
