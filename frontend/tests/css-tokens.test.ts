@@ -25,7 +25,7 @@ const known = new Set([
   ),
 ]);
 
-it('uses only custom properties that exist, or gives a fallback (BB-1457)', () => {
+it('uses only custom properties that exist, or gives a fallback (BB-1493)', () => {
   const missing = STYLES.flatMap(({ path, css }) =>
     [...css.matchAll(/var\(\s*(--[\w-]+)\s*\)/g)]
       .filter(([, name]) => !known.has(name))

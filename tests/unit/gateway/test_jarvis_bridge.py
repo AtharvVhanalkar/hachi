@@ -64,7 +64,7 @@ _ONLY_INPUT_MONITORING_MISSING: dict[str, object] = {
 def test_status_reports_the_input_monitoring_permission(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """BB-1455: the helper requires Input Monitoring, so the status has to include it."""
+    """BB-1491: the helper requires Input Monitoring, so the status has to include it."""
     _install_fake_helper(monkeypatch, tmp_path, {"permissions": _ONLY_INPUT_MONITORING_MISSING})
 
     permissions = client.get("/jarvis/status").json()["permissions"]
@@ -75,7 +75,7 @@ def test_status_reports_the_input_monitoring_permission(
 def test_permissions_route_opens_the_input_monitoring_settings(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """BB-1455: setup needs a way to the Input Monitoring pane."""
+    """BB-1491: setup needs a way to the Input Monitoring pane."""
     helper = _install_fake_helper(monkeypatch, tmp_path, _ONLY_INPUT_MONITORING_MISSING)
 
     reply = client.post(
@@ -112,7 +112,7 @@ def test_install_uses_the_newest_local_release(
     versions: list[str],
     newest: str,
 ) -> None:
-    """BB-1456: versions compare as numbers, so 1.47.2 is newer than 1.9.1."""
+    """BB-1492: versions compare as numbers, so 1.47.2 is newer than 1.9.1."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for version in versions:
