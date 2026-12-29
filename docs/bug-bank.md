@@ -11670,6 +11670,17 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Let the client close idle connections: keep the server's limit above the longest one of any browser.
 - Locked by: `tests/unit/gateway/test_idle_connections.py`.
 
+### BB-1481: The desktop app's window was blank while Hachi started
+
+- Symptom: The window stayed empty for about 3 seconds, instead of saying that Hachi is waking up.
+- Root cause: The start page is written into `about:blank` by a script.
+  Tauri skips loading that address when it creates a window, so the script never ran.
+- Fix: `MainWindow::open` in `desktop/src/window/main_window.rs` loads the address once the window exists.
+  The web UI then replaces the start page in the history, so that going back doesn't lead to it.
+- Avoid: Don't expect Tauri to load `about:blank` for a new window: navigate to it.
+  Look at a page on the screen after you change how it is loaded.
+- Locked by: `the_window_says_that_hachi_starts` in `desktop/tests/native/hands.rs` and `going_back_from_the_first_page_stays_in_the_web_ui` in `desktop/tests/native/navigation.rs`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

@@ -11,6 +11,20 @@ const LOADED: &str = "await report('loaded');";
 
 #[test]
 #[ignore = "needs the Accessibility permission"]
+fn the_window_says_that_hachi_starts() {
+    let world = World::new(LOADED);
+    world.raise("hold");
+    let mut app = world.start();
+    app.check_permission();
+    app.wait_for_text("Hachi is waking up");
+
+    std::fs::remove_file(world.path("gateway/hold")).unwrap();
+    app.report("loaded");
+    app.quit();
+}
+
+#[test]
+#[ignore = "needs the Accessibility permission"]
 fn a_failed_start_is_explained_and_can_be_tried_again() {
     let world = World::new(LOADED);
     world.write("gateway/failure", "3");
