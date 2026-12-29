@@ -11493,6 +11493,33 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: added `MaintenancePolicy` (with `orphan_blob_grace_seconds`), `MaintenanceReport`, `prune_terminal_runs`, `prune_dead_letter_jobs`, `prune_files_and_orphan_blobs` (skipping sweeps when `files.db` is missing or unreadable, honoring the orphan age grace, and skipping both sweeps when retention days is zero), and `checkpoint_and_compact_sqlite` in `src/hachi/core/storage/_retention.py` (exported through `src/hachi/core/storage/__init__.py`); added `prune_old_sessions` (delegating to `forget_conversations_before`) and `run_storage_maintenance` in `src/hachi/core/runtime/maintenance.py` so `hachi.core.storage` stays independent of `hachi.core.runtime`; added the `hachi maintain` CLI command (including `--dead-letter-days`) in `src/hachi/cli/commands/maintenance.py` (registered in `src/hachi/cli/main.py`); and added best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after periodic retention sweeps in `src/hachi/jobs/queue/_worker.py`.
 - Avoid: keep dead-letter job pruning separate from `cleanup_completed()`, keep `hachi.core.storage` free of imports from `hachi.core.runtime` so `og_engine` stays pure, never prune active `running` or `waiting` runs unless their expired session is forgotten through `forget_conversations_before`, never sweep orphan blobs when `files.db` cannot be read, always honor an orphan age grace so in-progress uploads are not deleted, honor zero retention days by disabling file and orphan sweeps, validate blob paths stay inside `blobs_dir` before unlinking, and run `PRAGMA wal_checkpoint(TRUNCATE)` after retention sweeps so WAL files stay bounded.
 - Locked by: `tests/test_sqlite_retention_and_vacuum.py` and `tests/unit/jobs/test_retention_sweep_steps.py`.
+### BB-1455: The limit on the size of the prompt left out five core tools
+
+- Symptom: The fixed part of each request had grown past the old live baseline ceiling, and `test_offline_total_within_tolerance_of_live_baseline` failed on CI while omitting five core tools.
+- Root cause: `scripts/measure_turn.py` registered the core tools in its own list, omitting `rollback_changes`, `web_search`, `extract_url`, `find_files`, and `query_file`, and read `brain.og` from the user home instead of the shipped file.
+- Fix: `scripts/measure_turn.py` registers every core tool and reads the shipped `brain.og`, and `tests/test_measure_turn.py` and `tests/test_core_tool_cost_guard.py` share `OFFLINE_BASELINE_TOKENS` with a 10 percent tolerance.
+- Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
+- Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
+
+### BB-1458: `ModelRouter` rebuilt HTTP clients every turn instead of pooling with credential-aware invalidation
+
+- Symptom: `ModelRouter.new_turn()` forced `_build_client()` to construct fresh HTTP clients on every turn, discarding TLS keep-alive pools, and closing a session left pooled clients open.
+- Root cause: `ModelRouter` had no persistent raw-client pool decoupled from `_sticky`, and no production shutdown path closed it.
+  A pool keyed only by `(provider, model_id, max_tokens, timeout)` could also keep serving a stale API key after rotation or leak open transports.
+- Fix: `RouterClientPool` in `src/hachi/core/llm/_routing/_client_pool.py` stores `(credential_fingerprint, client)` entries.
+  The fingerprint hashes provider identity, endpoint, credential references, resolved key, and headers through the shared `resolve_provider_credentials` helper.
+  The pool rebuilds and closes stale clients when credentials or the endpoint change, and `apply_snapshot()` and `ModelRouter.close()` close and clear it.
+  `ExecutionLoop.shutdown()` closes the router, and closing a `ResilientClient` removes its pooled raw clients.
+- Avoid: Keep raw LLM client connection pools alive across `ModelRouter.new_turn()`, include credential and endpoint identity in pool lookups so rotated keys take effect immediately, and close and forget dropped clients whenever the pool evicts or clears them.
+- Locked by: `tests/test_router_client_pool.py` and `tests/test_agent_session_shutdown.py`.
+
+### BB-1459: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
+
+- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Root cause: `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
+- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
+- Locked by: `tests/test_backup_and_jobs_db_migration.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

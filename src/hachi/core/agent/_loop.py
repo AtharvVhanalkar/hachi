@@ -679,8 +679,11 @@ class ExecutionLoop:
         self._cancel_event.set()
 
     def shutdown(self, wait: bool = True) -> None:
-        """Shut down the internal thread pool. Call on session close."""
+        """Shut down the internal thread pool and model router. Call on session close."""
         self._tool_pool.shutdown(wait=wait)
+        router = getattr(self, "router", None)
+        if router is not None:
+            router.close()
 
     def _stream_generate(self, on_delta: Callable[[str], None], **kwargs: Any) -> LLMResponse:
         """Drive generate_stream(), emit per-chunk callbacks, return the LLMResponse.
