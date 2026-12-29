@@ -11691,6 +11691,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't let a callback read a ref that only a later render brings up to date.
 - Locked by: `frontend/src/features/conversation/components/ContinuousVoice.silence.test.tsx`, and `test_a_hands_free_conversation_hears_answers_and_ends` in `tests/e2e/web_ui/test_voice.py`.
 
+### BB-1486: A recording from the browser reached the speech server as a .wav file
+
+- Symptom: The speech server got a WebM recording under the name `….wav` and the type `audio/x-wav`.
+  A server that goes by the name can refuse it.
+- Root cause: Both engines record `audio/webm;codecs=opus`.
+  `_media_type_to_ext` in `src/hachi/core/providers/speech.py` knew only `audio/webm`, and took any other type for WAV.
+- Fix: It compares the type without its parameters.
+- Avoid: Cut off the parameters of a media type before you compare it.
+- Locked by: `test_a_recording_keeps_the_name_of_its_format` in `tests/integration/test_speech_provider.py`, and `test_what_you_say_while_you_hold_the_button_is_sent` in `tests/e2e/web_ui/test_voice.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
