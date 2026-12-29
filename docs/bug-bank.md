@@ -11710,6 +11710,17 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Let every check of a server find its address through the same function.
 - Locked by: `test_the_connection_test_knows_each_address_of_ollama` in `tests/integration/test_provider_address.py`, and `test_a_local_ollama_is_tested_in_the_dialog_and_on_the_card` in `tests/e2e/web_ui/test_providers.py`.
 
+### BB-1488: No MCP server over sse could connect
+
+- Symptom: Adding a server with the transport `sse` took 5 seconds or more, and then it had no tools.
+  The log said "SSE reader error".
+- Root cause: `open_pinned_sse_stream` in `src/hachi/core/mcp/_remote_guard.py` returned the context manager of `httpx`, which has no `iter_lines`, instead of the response.
+  The stand-in in the unit test returned itself, so it hid this.
+  For an address that ends in `/sse`, as the form suggests, it also took the 404 at `/sse/sse` for the stream.
+- Fix: It returns the response too, and goes on to the next address after any status but 200.
+- Avoid: Test a client of a protocol at least once against a server that listens on a port, not only against a fake of the HTTP library.
+- Locked by: `test_a_server_that_answers_on_a_stream_of_events_works` in `tests/integration/test_mcp_servers_from_the_web_ui.py`, and `test_a_tool_of_a_remote_server_runs_in_a_conversation` in `tests/e2e/web_ui/test_remote_mcp.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
