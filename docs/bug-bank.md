@@ -11494,17 +11494,6 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
 - Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
 
-### BB-1456: HTTP 400 prompt overflows crashed turns, bad active token budgets raised `ValueError`, and `resilient_call` ignored `Retry-After`
-
-- Symptom: A model that answered an HTTP 400 or 413 prompt-too-long error ended the turn before Hachi compacted the history and retried.
-  OpenAI-compatible servers put the reason only in the response body.
-  `resilient_call` ignored the `Retry-After` header, and `HACHI_MAX_ACTIVE_TOKENS=24k` ended startup with Python's `ValueError`.
-- Root cause: The loop had no overflow-recovery path, its detector read only the exception text, `resilient_call` used only its own backoff, and `MemoryManager` passed the variable straight to `int()`.
-- Fix: `is_context_overflow_error` and `generate_with_overflow_recovery` in `src/hachi/core/agent/_retry_policy.py` inspect the exception, structured error body, and response body, then compact once and retry.
-  `MemoryManager.force_compact_for_overflow` in `src/hachi/core/memory/_overflow_compaction.py` shortens the middle of a history, keeps the running request (BB-466), and leaves client-owned histories whole.
-  `resilient_call` waits for `read_wait`, and `parse_active_token_budget` rejects an unusable `HACHI_MAX_ACTIVE_TOKENS` value with a `ConfigError` that names the variable and value.
-- Avoid: Read the provider error body before classifying a 400 or 413 as fatal, keep the running request when compacting for overflow, never shorten a `/v1/chat/completions` history, honor `Retry-After` in retries, and validate environment integers with a message that names the variable.
-- Locked by: `tests/test_context_budget_overflow_and_retry.py`.
 ### BB-1458: `ModelRouter` rebuilt HTTP clients every turn instead of pooling with credential-aware invalidation
 
 - Symptom: `ModelRouter.new_turn()` forced `_build_client()` to construct fresh HTTP clients on every turn, discarding TLS keep-alive pools, and closing a session left pooled clients open.
@@ -11524,6 +11513,18 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
 - Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
 - Locked by: `tests/test_backup_and_jobs_db_migration.py`.
+
+### BB-1456: HTTP 400 prompt overflows crashed turns, bad active token budgets raised `ValueError`, and `resilient_call` ignored `Retry-After`
+
+- Symptom: A model that answered an HTTP 400 or 413 prompt-too-long error ended the turn before Hachi compacted the history and retried.
+  OpenAI-compatible servers put the reason only in the response body.
+  `resilient_call` ignored the `Retry-After` header, and `HACHI_MAX_ACTIVE_TOKENS=24k` ended startup with Python's `ValueError`.
+- Root cause: The loop had no overflow-recovery path, its detector read only the exception text, `resilient_call` used only its own backoff, and `MemoryManager` passed the variable straight to `int()`.
+- Fix: `is_context_overflow_error` and `generate_with_overflow_recovery` in `src/hachi/core/agent/_retry_policy.py` inspect the exception, structured error body, and response body, then compact once and retry.
+  `MemoryManager.force_compact_for_overflow` in `src/hachi/core/memory/_overflow_compaction.py` shortens the middle of a history, keeps the running request (BB-466), and leaves client-owned histories whole.
+  `resilient_call` waits for `read_wait`, and `parse_active_token_budget` rejects an unusable `HACHI_MAX_ACTIVE_TOKENS` value with a `ConfigError` that names the variable and value.
+- Avoid: Read the provider error body before classifying a 400 or 413 as fatal, keep the running request when compacting for overflow, never shorten a `/v1/chat/completions` history, honor `Retry-After` in retries, and validate environment integers with a message that names the variable.
+- Locked by: `tests/test_context_budget_overflow_and_retry.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
