@@ -1,14 +1,21 @@
 //! Calls to WebKit that Tauri has no function for.
 #![allow(unsafe_code)]
 
-use objc2_foundation::{NSString, NSUserDefaults, ns_string};
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults, ns_string};
 use objc2_web_kit::WKWebView;
 use tauri::{AppHandle, Manager};
 
-/// Check your spelling while you type, as Safari does. A webview starts with this off.
+/// Check your spelling while you type, as Safari does, unless you turned that off.
+///
+/// A webview starts with it off.
 pub fn enable_spell_check() {
-    NSUserDefaults::standardUserDefaults()
-        .setBool_forKey(true, ns_string!("WebContinuousSpellCheckingEnabled"));
+    let key = ns_string!("WebContinuousSpellCheckingEnabled");
+    let on: &AnyObject = &NSNumber::new_bool(true);
+    let defaults = NSDictionary::from_slices(&[key], &[on]);
+    // SAFETY: The dictionary has a string as its key and a number as its value, which are both
+    // kinds that the user defaults can hold.
+    unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
 }
 
 /// Replace what a window shows with `html`, although no page has loaded in it.

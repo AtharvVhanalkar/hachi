@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Asking costs a system call, so this can go on for as long as the app is open.
+const END_POLL: Duration = Duration::from_secs(1);
 const STOP_POLL: Duration = Duration::from_millis(25);
 
 /// A file that names the gateway process that the app started.
@@ -56,6 +58,13 @@ fn read_command_line(pid: u32) -> Option<String> {
         .args(["-NoProfile", "-Command", &query])
         .output();
     Some(String::from_utf8_lossy(&output.ok()?.stdout).into_owned())
+}
+
+/// Wait until a process that isn't a child of the app has ended.
+pub(super) fn wait_for_end(pid: u32) {
+    while is_running(pid) {
+        thread::sleep(END_POLL);
+    }
 }
 
 /// Ask a process to save its work and end, and end it by force if it takes too long.

@@ -1,4 +1,4 @@
-//! Telling the gateway apart from another program on the same port.
+//! Telling the gateway apart from other programs on the same port.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
@@ -14,7 +14,8 @@ pub enum Occupant {
     Nothing,
     /// Something that isn't Hachi, or a Hachi that doesn't answer.
     AnotherProgram,
-    /// A gateway. `hachi serve` also serves the web UI, and `hachi gateway` only the API.
+    /// A gateway. `hachi serve` also serves the web UI, and `hachi gateway` only with
+    /// `--web-ui`.
     Hachi {
         /// Whether `/` is the web UI.
         serves_web_ui: bool,
@@ -71,4 +72,31 @@ fn create_agent() -> ureq::Agent {
         .proxy(None)
         .build()
         .into()
+}
+
+/// Return the processes of this user that listen on `port`, or `None` if the system can't say.
+///
+/// A program of another user, or one that a tunnel leads to, could pretend to be Hachi. It must
+/// not get the token, and isn't in this list.
+#[cfg(target_os = "macos")]
+pub(super) fn find_own_listeners(port: u16) -> Option<Vec<u32>> {
+    let user = rustix::process::getuid().as_raw().to_string();
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-u", &user, "-sTCP:LISTEN", "-t"])
+        .arg(format!("-iTCP:{port}"))
+        .output()
+        .inspect_err(|error| log::error!("Could not ask who listens on the port: {error}"))
+        .ok()?;
+    let listing = String::from_utf8_lossy(&output.stdout);
+    Some(
+        listing
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect(),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn find_own_listeners(_port: u16) -> Option<Vec<u32>> {
+    None
 }

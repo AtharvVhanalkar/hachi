@@ -7,7 +7,7 @@ use tauri::webview::{NewWindowFeatures, NewWindowResponse};
 use tauri::{AppHandle, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 
 use super::destination::{Destination, choose_destination};
-use super::main_window::open_in_system;
+use super::main_window::{open_in_system, save_and_reveal};
 use super::sign_in::close_when_connected;
 
 const SIGNING_IN: &str = include_str!("../../pages/signing-in.html");
@@ -100,6 +100,9 @@ impl Popups {
 }
 
 /// Show a file from a conversation, such as a picture or a PDF, in a window of its own.
+///
+/// Scripts stay off in it. An HTML file would otherwise run as a page of the gateway, and could
+/// use what the main window may use, such as notifications and the microphone.
 fn open_preview(
     app: &AppHandle,
     file: Url,
@@ -109,6 +112,8 @@ fn open_preview(
         .window_features(features)
         .inner_size(PREVIEW_SIZE.0, PREVIEW_SIZE.1)
         .title("Preview")
+        .disable_javascript()
+        .on_download(save_and_reveal())
         .on_navigation(move |url| *url == file || url.scheme() == "about")
         .build()
 }

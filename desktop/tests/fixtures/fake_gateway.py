@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -41,6 +42,7 @@ with (FOLDER / "starts").open("a") as starts:
     starts.write(f"{os.getpid()}\n")
 if message := os.environ.get("FAKE_FAILURE"):
     sys.exit(message)
+time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
 signal.signal(signal.SIGTERM, save_and_leave)
 while (FOLDER / "hold").exists() and "--no-require-key" in sys.argv:  # Only the app's own waits.
     threading.Event().wait(0.01)

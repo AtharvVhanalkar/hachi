@@ -199,6 +199,8 @@ interface State extends ConversationHistory, ShellStatus, JarvisSlice {
     mode: 'onboard' | 'edit-provider';
     /** True when the provider that setup would use already has the key it needs */
     keyAlreadySet: boolean;
+    /** True when Hachi has no provider that can answer, so setup has to be done first */
+    isNeeded: boolean;
     /** The provider that is already set up; null while setup still has to pick one */
     savedProvider?: { kind: string; model: string; needsKey: boolean } | null;
     /** Onboarding wizard tier; gates which setup steps + integrations appear. Distinct from `safety`. */
@@ -484,6 +486,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
     channel: false,
     mode: 'onboard' as const,
     keyAlreadySet: false,
+    isNeeded: false,
     tier: 'lightning',
     completed: false,
   },

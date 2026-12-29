@@ -31,7 +31,7 @@ rustix = { version = "1.1", features = ["process"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSBundle", "NSError", "NSString", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3", features = ["NSBundle", "NSDictionary", "NSError", "NSString", "NSUserDefaults", "NSValue"] }
 objc2-user-notifications = "0.3"
 objc2-web-kit = { version = "0.3", features = ["block2"] }
 
@@ -39,7 +39,7 @@ objc2-web-kit = { version = "0.3", features = ["block2"] }
 tempfile = "3"
 
 [lints.rust]
-# Only src/macos, which calls the frameworks of macOS, may allow it.
+# Only src/webview, which calls the frameworks of macOS, may allow it.
 unsafe_code = "deny"
 missing_docs = "warn"
 

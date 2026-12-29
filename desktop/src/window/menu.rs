@@ -3,7 +3,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
-use tauri::{AppHandle, Manager, Url, Wry};
+use tauri::{AppHandle, Manager, Url, WebviewWindow, Wry};
 
 use super::main_window::{LABEL, MainWindow, open_in_system};
 
@@ -32,6 +32,19 @@ pub struct Zoom(Mutex<f64>);
 impl Default for Zoom {
     fn default() -> Self {
         Self(Mutex::new(1.0))
+    }
+}
+
+impl Zoom {
+    /// Return the factor to draw the web UI with.
+    pub fn get(&self) -> f64 {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self, change: impl Fn(f64) -> f64) -> f64 {
+        let mut zoom = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *zoom = change(*zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+        *zoom
     }
 }
 
@@ -124,27 +137,28 @@ fn run(app: &AppHandle, id: &str) -> tauri::Result<()> {
         open_in_system(app, &Url::parse(HELP).map_err(tauri::Error::InvalidUrl)?);
         return Ok(());
     }
+    if id == "print" {
+        // A preview can be in front.
+        let windows = app.webview_windows();
+        let window = windows
+            .values()
+            .find(|window| window.is_focused().unwrap_or(false));
+        return window.map_or(Ok(()), WebviewWindow::print);
+    }
     let Some(window) = app.get_webview_window(LABEL) else {
         return Ok(());
     };
+    let zoom = app.state::<Zoom>();
     match id {
-        "print" => window.print(),
         "find" => window.eval("hachiFind.open()"),
         "find-next" => window.eval("hachiFind.next()"),
         "find-previous" => window.eval("hachiFind.previous()"),
         "reload" => window.reload(),
         "back" => window.eval("history.back()"),
         "forward" => window.eval("history.forward()"),
-        "zoom-reset" => window.set_zoom(change_zoom(app, |_| 1.0)),
-        "zoom-in" => window.set_zoom(change_zoom(app, |zoom| zoom + ZOOM_STEP)),
-        "zoom-out" => window.set_zoom(change_zoom(app, |zoom| zoom - ZOOM_STEP)),
+        "zoom-reset" => window.set_zoom(zoom.change(|_| 1.0)),
+        "zoom-in" => window.set_zoom(zoom.change(|zoom| zoom + ZOOM_STEP)),
+        "zoom-out" => window.set_zoom(zoom.change(|zoom| zoom - ZOOM_STEP)),
         _ => Ok(()),
     }
-}
-
-fn change_zoom(app: &AppHandle, change: fn(f64) -> f64) -> f64 {
-    let state = app.state::<Zoom>();
-    let mut zoom = state.0.lock().unwrap_or_else(PoisonError::into_inner);
-    *zoom = change(*zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
-    *zoom
 }

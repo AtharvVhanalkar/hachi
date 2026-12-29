@@ -22,7 +22,7 @@ const PORT_VARIABLE: &str = "HACHI_DESKTOP_PORT";
 const FIND_SCRIPT: &str = include_str!("scripts/find.js");
 const MAX_LOG_BYTES: u128 = 1_000_000;
 
-/// The environment of the app, and with what the login shell adds, read on first use.
+/// The environment of the app itself.
 static OWN_ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
     let is_text = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
         Some((name.into_string().ok()?, value.into_string().ok()?))
@@ -31,9 +31,6 @@ static OWN_ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
         .filter_map(is_text)
         .collect::<HashMap<_, _>>()
 });
-static LOGIN_ENVIRONMENT: LazyLock<Environment> =
-    LazyLock::new(|| read_login_environment(OWN_ENVIRONMENT.clone()));
-
 /// Run the app until you quit it.
 pub fn run() -> tauri::Result<()> {
     let builder = tauri::Builder::default()
@@ -47,7 +44,12 @@ pub fn run() -> tauri::Result<()> {
                 .max_file_size(MAX_LOG_BYTES)
                 .build(),
         )
-        .plugin(tauri_plugin_opener::init())
+        // Its script for links would swallow the click and then have no permission to open them.
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
@@ -59,11 +61,7 @@ pub fn run() -> tauri::Result<()> {
         .on_menu_event(|app, event| menu::handle(app, event.id().as_ref()))
         // macOS ends a page's process when memory is short, which leaves the window blank.
         .on_web_content_process_terminate(|webview| {
-            if let Err(error) = webview
-                .app_handle()
-                .state::<MainWindow>()
-                .load_again(webview)
-            {
+            if let Err(error) = webview.reload() {
                 log::error!("Could not load the page again: {error}");
             }
         })
@@ -101,7 +99,6 @@ fn set_up(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         notifications::handle_clicks(app);
     }
     app.state::<MainWindow>().show(app)?;
-    start_gateway(app);
     Ok(())
 }
 
@@ -126,7 +123,8 @@ fn create_supervisor(app: &AppHandle, port: u16) -> Result<Arc<Supervisor>, taur
         output: logs.join("gateway-output.log"),
         working_directory: paths.home_dir()?,
         find_command: Box::new(move || {
-            let environment = LOGIN_ENVIRONMENT.clone();
+            // Read it each time: you may have installed something, or set a key, since then.
+            let environment = read_login_environment(OWN_ENVIRONMENT.clone());
             (
                 find_hachi(&resources, checkout().as_deref(), &environment),
                 environment,
@@ -145,9 +143,6 @@ fn checkout() -> Option<PathBuf> {
 /// Start the gateway without blocking the window, and show the web UI once it answers.
 fn start_gateway(app: &AppHandle) {
     let app = app.clone();
-    if let Err(error) = app.state::<MainWindow>().show_starting(&app) {
-        log::error!("Could not show the start page: {error}");
-    }
     thread::spawn(move || match app.state::<Arc<Supervisor>>().start() {
         Ok(gateway) if gateway.serves_web_ui => show_web_ui(&app),
         Ok(_) => show_problem(&app, &StartError::NoWebUi),
@@ -165,14 +160,17 @@ fn show_web_ui(app: &AppHandle) {
 /// Return the token that the gateway accepts, or an empty one, with which the web UI asks you.
 fn find_token(app: &AppHandle) -> String {
     let port = app.state::<Arc<Supervisor>>().port();
-    let Ok(home) = app.path().home_dir() else {
+    let paths = app.path();
+    let (Ok(home), Ok(settings)) = (paths.home_dir(), paths.config_dir()) else {
         return String::new();
     };
+    let find = |environment: &Environment| {
+        let token = read_token(environment, &home, &settings.join("hachi")).ok()?;
+        accepts_token(port, &token).then_some(token)
+    };
     // The login shell is slow to ask, so it only is if the token isn't found without it.
-    [&OWN_ENVIRONMENT, &LOGIN_ENVIRONMENT]
-        .into_iter()
-        .filter_map(|environment| read_token(environment, &home).ok())
-        .find(|token| accepts_token(port, token))
+    find(&OWN_ENVIRONMENT)
+        .or_else(|| find(&read_login_environment(OWN_ENVIRONMENT.clone())))
         .unwrap_or_else(|| {
             log::warn!("The gateway accepts none of the tokens on this computer");
             String::new()
@@ -188,7 +186,7 @@ fn show_problem(app: &AppHandle, error: &StartError) {
         _ => String::new(),
     };
     let window = app.state::<MainWindow>();
-    if let Err(error) = window.show_problem(app, error.to_string(), output) {
+    if let Err(error) = window.show_problem(app, &error.to_string(), &output) {
         log::error!("Could not show the problem page: {error}");
     }
 }

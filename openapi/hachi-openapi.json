@@ -5826,6 +5826,16 @@
             "title": "Status",
             "default": "received"
           },
+          "scan_status": {
+            "type": "string",
+            "enum": [
+              "unscanned",
+              "clean",
+              "quarantined"
+            ],
+            "title": "Scan Status",
+            "default": "unscanned"
+          },
           "created_at": {
             "type": "string",
             "title": "Created At"
@@ -6281,6 +6291,7 @@
                 "enum": [
                   "screen",
                   "accessibility",
+                  "input_monitoring",
                   "microphone"
                 ]
               },
@@ -6310,6 +6321,11 @@
           "accessibility": {
             "type": "boolean",
             "title": "Accessibility",
+            "default": false
+          },
+          "input_monitoring": {
+            "type": "boolean",
+            "title": "Input Monitoring",
             "default": false
           },
           "microphone_available": {
