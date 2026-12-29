@@ -13,6 +13,7 @@ class JarvisPermissionsStatus(BaseModel):
     platform: str
     screen_recording: bool = False
     accessibility: bool = False
+    input_monitoring: bool = False
     microphone_available: bool = False
     all_required_granted: bool = False
 
@@ -65,7 +66,9 @@ class JarvisPermissionsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_prompt: bool = True
-    open_settings: Literal["screen", "accessibility", "microphone"] | None = None
+    open_settings: Literal["screen", "accessibility", "input_monitoring", "microphone"] | None = (
+        None
+    )
 
 
 class JarvisModelPullRequest(BaseModel):
