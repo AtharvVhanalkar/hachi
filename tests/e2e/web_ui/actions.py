@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from playwright.sync_api import expect
 
@@ -10,6 +13,10 @@ from tests.e2e.web_ui.served import Answer, ServedWebUi
 
 if TYPE_CHECKING:
     from playwright.sync_api import Locator, Page
+
+_STORE_SECONDS = 10
+_POLL_SECONDS = 0.05
+_ARMED = re.compile("Press again to confirm$")
 
 
 def open_page(page: Page, web_ui: ServedWebUi, path: str = "/") -> None:
@@ -46,6 +53,14 @@ def wait_for_reply(page: Page) -> None:
     expect(button(page, "Stop generating")).to_have_count(0)
 
 
+def confirm(area: Page | Locator) -> None:
+    """Press the armed button in *area* again. It ignores a press that comes too fast."""
+    armed = area.get_by_role("button", name=_ARMED).first
+    expect(armed).to_be_visible()
+    while armed.count():
+        armed.click()
+
+
 def reply_with(page: Page, text: str) -> Locator:
     """Return the reply with this text, and not the copy of it that is only read aloud."""
     return page.locator("#hachi-main p").filter(has_text=text)
@@ -53,3 +68,13 @@ def reply_with(page: Page, text: str) -> Locator:
 
 def expect_toast(page: Page, text: str) -> None:
     expect(page.get_by_role("status").filter(has_text=text).last).to_be_visible()
+
+
+def wait_until_stored(
+    web_ui: ServedWebUi, path: str, expected: object, pick: Callable[[Any], object]
+) -> None:
+    """Wait until what *pick* takes from the gateway's answer for *path* is *expected*."""
+    deadline = time.monotonic() + _STORE_SECONDS
+    while (stored := pick(web_ui.read(path))) != expected:
+        assert time.monotonic() < deadline, f"{path} has {stored!r} instead of {expected!r}"
+        time.sleep(_POLL_SECONDS)

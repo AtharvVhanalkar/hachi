@@ -4605,6 +4605,14 @@ for (const logo of logos) {
 - Avoid: Return qualified IDs for ambiguous names and suggest only visible skills.
 - Locked by: `tests/unit/og_engine/test_engine_passes.py::test_duplicate_skill_names_round_trip`.
 
+### BB-1475: The dark mode switch stayed off when the system turned dark
+
+- Symptom: With the settings open and no theme chosen, the page turned dark with macOS, but the "Dark mode" switch stayed off until you opened the settings again.
+- Root cause: `GeneralSection` read `prefers-color-scheme` once per render, and nothing made it render again when the answer changed.
+- Fix: It reads it with `useMediaQuery`, which follows the changes.
+- Avoid: Read a media query in a component with `useMediaQuery`, never with `matchMedia(...).matches`.
+- Locked by: `frontend/src/features/settings/components/sections/GeneralSection.test.tsx`, and `test_the_dark_mode_switch_follows_the_system` in `tests/e2e/web_ui/test_shell.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

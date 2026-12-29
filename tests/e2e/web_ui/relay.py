@@ -1,25 +1,25 @@
-"""Works around a fault of Playwright's WebKit, which would hide what the web UI does.
+"""Works around a fault of WebKit 26.4, which would hide what the web UI does.
 
-That build (WebKit 26.4) gives the page only the first of the HTTP chunks that arrive together,
-and the others when more arrives. The gateway sends events of the same moment like that, so an
-approval request would show up only after its answer. The webview of the desktop app shows them
-at once, as Chromium does.
+When several HTTP chunks of a `fetch` arrive together, that engine gives the page only the first
+one, and the others when more arrives. The gateway sends events of the same moment like that,
+so an approval request would show up only after its answer. WebKit 27, which the desktop app uses
+on macOS 27, and Chromium give the page all of them at once.
 """
 
 from __future__ import annotations
 
 import contextlib
-import re
 import socket
 import threading
-import time
 
-_END_OF_EVENT = re.compile(rb"(?<=\n\n\r\n)")
-_GAP_SECONDS = 0.01
+_STREAM = b"content-type: text/event-stream"
+_END_OF_EVENT = b"\n\n\r\n"
+_COMMENT = b"3\r\n:\n\n\r\n"  # A chunk with an empty comment, which every reader of events skips.
+_QUIET_SECONDS = 0.1
 
 
 def start_relay(gateway_port: int) -> socket.socket:
-    """Pass connections on to the gateway, and send each of its events on its own.
+    """Pass connections on to the gateway, and send comments while a stream of events is quiet.
 
     Close the returned socket to end it.
     """
@@ -45,12 +45,21 @@ def _accept(listener: socket.socket, gateway_port: int) -> None:
 
 
 def _pass_on(source: socket.socket, target: socket.socket) -> None:
+    is_stream = False
     with contextlib.suppress(OSError):
-        while data := source.recv(65_536):
-            for number, part in enumerate(filter(None, _END_OF_EVENT.split(data))):
-                if number:
-                    time.sleep(_GAP_SECONDS)
-                target.sendall(part)
+        while True:
+            try:
+                data = source.recv(65_536)
+            except TimeoutError:
+                target.sendall(_COMMENT)
+                continue
+            if not data:
+                break
+            is_stream = is_stream or _STREAM in data.lower()
+            target.sendall(data)
+            # Only between two events can a comment stand.
+            is_between = is_stream and data.endswith(_END_OF_EVENT)
+            source.settimeout(_QUIET_SECONDS if is_between else None)
     for end in (source, target):
         with contextlib.suppress(OSError):
             end.shutdown(socket.SHUT_RDWR)

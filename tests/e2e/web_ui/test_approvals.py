@@ -5,17 +5,36 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+import pytest
 from playwright.sync_api import expect
 
-from tests.e2e.web_ui.actions import button, expect_toast, open_page, reply_with, send, start_chat
+from tests.e2e.web_ui.actions import (
+    button,
+    confirm,
+    expect_toast,
+    open_page,
+    reply_with,
+    send,
+    start_chat,
+    wait_until_stored,
+)
 from tests.e2e.web_ui.served import Answer
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from playwright.sync_api import Locator, Page
 
     from tests.e2e.web_ui.served import ServedWebUi
+
+
+@pytest.fixture(autouse=True)
+def _leave_nothing_waiting(web_ui: ServedWebUi) -> Iterator[None]:
+    yield
+    with web_ui.api() as api:
+        for request in web_ui.read("/approvals")["pending"]:
+            api.post(f"/approvals/{request['request_id']}", json={"action": "deny"})
 
 
 def ask_to_write(page: Page, web_ui: ServedWebUi, file: Path) -> Locator:
@@ -109,3 +128,45 @@ def test_the_note_about_the_leash_stays_away_once_dismissed(
     page.reload()
     expect(page.get_by_text("Nothing pending")).to_be_visible()
     expect(dismiss).to_have_count(0)
+
+
+def test_a_standing_permission_takes_two_clicks_and_ends_the_questions(
+    page: Page, web_ui: ServedWebUi, tmp_path: Path
+) -> None:
+    file = tmp_path / "always.txt"
+    start_chat(page, web_ui)
+    request = ask_to_write(page, web_ui, file)
+
+    request.get_by_role("button", name=re.compile("^Always allow")).click()
+    assert len(web_ui.read("/approvals")["pending"]) == 1
+    confirm(request)
+
+    expect_toast(page, "Allowed. Hachi won't ask again for this in this session")
+    expect(reply_with(page, "That is that.")).to_be_visible()
+    assert file.exists()
+
+    file.unlink()
+    call = {"name": "write_file", "input": {"path": str(file), "content": "again"}}
+    send(page, web_ui, "And again", Answer(call=call), Answer("Done without asking."))
+    expect(reply_with(page, "Done without asking.")).to_be_visible()
+    assert file.read_text(encoding="utf-8") == "again"
+
+
+def test_all_waiting_requests_are_declined_at_once(
+    page: Page, web_ui: ServedWebUi, tmp_path: Path
+) -> None:
+    files = [tmp_path / "one.txt", tmp_path / "two.txt"]
+    for file in files:
+        start_chat(page, web_ui)
+        ask_to_write(page, web_ui, file)
+    open_page(page, web_ui, "/approvals")
+    assert len(web_ui.read("/approvals")["pending"]) == 2
+
+    everything = page.get_by_role("button", name=re.compile("^Decline all"))
+    everything.click()
+    assert len(web_ui.read("/approvals")["pending"]) == 2
+    confirm(page)
+
+    expect(page.get_by_text("Nothing pending")).to_be_visible()
+    wait_until_stored(web_ui, "/approvals", [], lambda stored: stored["pending"])
+    assert not any(file.exists() for file in files)
