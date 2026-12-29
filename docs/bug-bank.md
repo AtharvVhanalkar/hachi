@@ -11564,6 +11564,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't close a model client's connections under a thread that reads from them.
 - Locked by: `test_an_answer_that_still_arrives_is_read_to_its_end` in `tests/integration/test_connections_at_the_end.py`.
 
+### BB-1464: A page opened while Hachi started again stayed broken
+
+- Symptom: The web UI showed "Something went wrong!" and "Unable to preload CSS" over the whole window, and kept showing it after the gateway was back.
+- Root cause: Each page is a file of its own that is fetched when you first open it.
+  The router had no error component, so a failed fetch replaced the whole UI, with the code that notices when the gateway returns.
+  In the desktop app, a reload didn't help either: WebKit remembers that a script failed until something fetches it with `cache: 'reload'`.
+- Fix: `PageError` in `frontend/src/components/shell/PageError.tsx` shows inside the page area, asks for the gateway, and once it answers, fetches the page's scripts anew and loads the page again.
+- Avoid: Give every fetch that can fail while the gateway is away a way back, also the ones that the router makes.
+- Locked by: `frontend/src/components/shell/PageError.test.tsx`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
