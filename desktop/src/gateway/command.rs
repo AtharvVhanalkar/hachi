@@ -43,7 +43,10 @@ pub fn find_hachi(
         let arguments = ["-I", "-X", "utf8", "-m", "hachi"]
             .map(str::to_owned)
             .to_vec();
-        return Some(HachiCommand { program, arguments });
+        return Some(HachiCommand {
+            program: without_verbatim_prefix(program),
+            arguments,
+        });
     }
     let name = if cfg!(windows) { "hachi.exe" } else { "hachi" };
     env::split_paths(environment.get("PATH")?)
@@ -55,11 +58,31 @@ pub fn find_hachi(
         })
 }
 
+/// Return a Windows path in its usual form, because Python can't find its modules from `\\\\?\\C:`.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|text| !text.starts_with("UNC"))
+        .map_or_else(|| path.clone(), PathBuf::from)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn a_verbatim_windows_path_gets_its_usual_form() {
+        let usual = |path: &str| without_verbatim_prefix(path.into());
+
+        assert_eq!(
+            usual(r"\\?\C:\Hachi\python.exe"),
+            Path::new(r"C:\Hachi\python.exe")
+        );
+        assert_eq!(usual(r"\\?\UNC\server\x"), Path::new(r"\\?\UNC\server\x"));
+        assert_eq!(usual("/usr/bin/python3"), Path::new("/usr/bin/python3"));
+    }
 
     #[allow(clippy::unwrap_used)]
     fn touch(path: &Path) {

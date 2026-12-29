@@ -88,8 +88,13 @@ def main() -> int:
         close_window(app.pid)
         app.wait(_QUIT_SECONDS)
         wait_until("the gateway has stopped", _QUIT_SECONDS, answers=False)
+    except SystemExit:
+        take_picture(picture)
+        raise
     finally:
-        for log in Path(home).rglob("*.log"):
+        # Windows gives the app its real folders, whatever the environment says.
+        real = Path(os.environ.get("LOCALAPPDATA", home)) / "ai.hachi.desktop"
+        for log in [*Path(home).rglob("*.log"), *real.rglob("*.log")]:
             print(f"== {log.name}\n{log.read_text(errors='replace')[-3000:]}")
         if app.poll() is None:
             app.kill()

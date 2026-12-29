@@ -68,6 +68,7 @@ jobs:
         run: |
           $setup = Get-ChildItem desktop/target/release/bundle/nsis/*-setup.exe
           Start-Process $setup -ArgumentList '/S' -Wait
+          & "$env:LOCALAPPDATA\Hachi\python\python.exe" -I -X utf8 -m hachi --version
           uv run desktop/scripts/check_installed_app.py "$env:LOCALAPPDATA\Hachi\hachi-desktop.exe" windows.png
 
       - name: Install and start it on Linux
