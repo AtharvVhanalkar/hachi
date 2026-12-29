@@ -34,14 +34,10 @@ static OWN_ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
 
 /// Return whether a second start has to show the window of the first one.
 ///
-/// A copy on a port of its own runs beside the app that you use, for a benchmark or a check. The
-/// tests of the window also set `OPENED_VARIABLE`: they run one at a time, and test a second start.
+/// A copy on a port of its own runs beside the app that you use. The tests of the window and the
+/// benchmark run one at a time, and need a second start to work as it does for you.
 fn is_only_copy() -> bool {
-    let has_own_port = OWN_ENVIRONMENT.contains_key(PORT_VARIABLE);
-    #[cfg(debug_assertions)]
-    let has_own_port =
-        has_own_port && !OWN_ENVIRONMENT.contains_key(crate::window::OPENED_VARIABLE);
-    !has_own_port
+    cfg!(feature = "window-tests") || !OWN_ENVIRONMENT.contains_key(PORT_VARIABLE)
 }
 
 /// Run the app until you quit it.
