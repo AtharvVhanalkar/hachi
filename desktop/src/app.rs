@@ -33,11 +33,17 @@ static OWN_ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
 });
 /// Run the app until you quit it.
 pub fn run() -> tauri::Result<()> {
-    let builder = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // A test runs on a port of its own, beside the app that you use.
+    if !OWN_ENVIRONMENT.contains_key(PORT_VARIABLE) {
         // This has to be the first plugin, so that a second start does nothing else.
-        .plugin(tauri_plugin_single_instance::init(
-            |app, _arguments, _folder| show_window(app),
-        ))
+        builder = builder.plugin(tauri_plugin_single_instance::init(
+            |app, _arguments, _folder| {
+                show_window(app);
+            },
+        ));
+    }
+    let builder = builder
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(log::LevelFilter::Info)
