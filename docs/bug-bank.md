@@ -11609,6 +11609,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Share a running request only with callers that come before the next change, and use `dedupe` instead of a promise of your own.
 - Locked by: `frontend/src/lib/data/dedupe.test.ts`, and `test_a_quick_undo_shows_the_fact_again` in `tests/e2e/web_ui/test_memory.py`.
 
+### BB-1479: "Test connection" for Telegram never found the token
+
+- Symptom: With a bot token saved in Integrations, "Test connection" said "No Telegram bot token stored."
+  A Tavily key saved with `hachi set tavily_api_key=...` got the same answer.
+- Root cause: The web UI saves the token as `apikey.telegram.telegram_bot_token`, and the probe read only `telegram_bot_token` (as in BB-14).
+  The Tavily probe knew both names, but the vault raises `ValueError` for a missing one, which ended the search at the first name.
+- Fix: `_resolve_secret` in `src/hachi/gateway/connector_credentials.py` builds both names from the connector and the field, and goes on after a missing one.
+- Avoid: Let a fake vault raise `ValueError` for a missing credential, as `CredentialVault.get_token` does, and test a reader with what the real writer stored.
+- Locked by: `tests/unit/gateway/test_connector_credentials_service.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
