@@ -24,7 +24,7 @@ const CANVAS_LIGHT: Color = Color(0xfb, 0xf7, 0xef, 0xff);
 const CANVAS_DARK: Color = Color(0x16, 0x15, 0x1a, 0xff);
 /// Names a file that gets the addresses instead of your browser, so that tests can check them.
 #[cfg(debug_assertions)]
-pub const OPENED_VARIABLE: &str = "HACHI_DESKTOP_OPENED";
+const OPENED_VARIABLE: &str = "HACHI_DESKTOP_OPENED";
 /// The scheme of the "Try again" link on the problem page.
 const OWN_SCHEME: &str = "hachi-desktop";
 /// The address of the app's own pages, which differs between systems.

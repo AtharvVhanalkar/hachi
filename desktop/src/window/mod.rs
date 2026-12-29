@@ -6,6 +6,4 @@ pub mod menu;
 mod popups;
 mod sign_in;
 
-#[cfg(debug_assertions)]
-pub use main_window::OPENED_VARIABLE;
 pub use main_window::{LABEL, MainWindow};
