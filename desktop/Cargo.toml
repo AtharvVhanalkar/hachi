@@ -38,6 +38,15 @@ objc2-web-kit = { version = "0.3", features = ["block2"] }
 [dev-dependencies]
 tempfile = "3"
 
+[features]
+# Lets `cargo test` run the tests that open the app's windows on your screen.
+window-tests = []
+
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+required-features = ["window-tests"]
+
 [lints.rust]
 # Only src/webview, which calls the frameworks of macOS, may allow it.
 unsafe_code = "deny"
