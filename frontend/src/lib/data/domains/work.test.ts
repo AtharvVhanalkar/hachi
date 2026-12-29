@@ -36,7 +36,7 @@ const SCHEDULE_A = {
 beforeEach(() => {
   apiGetMock.mockReset();
   apiSendMock.mockReset();
-  useStore.getState().hydrate({ routines: [], selectedWork: null });
+  useStore.getState().hydrate({ routines: [], selectedWork: null, toasts: [] });
 });
 
 afterEach(() => {
