@@ -101,18 +101,36 @@ class ServedWebUi:
         assert not separator, f"a section can't be opened with a token: {section}"
         return f"{self.url}{page}#token={TOKEN}"
 
+    def calls_outside(self) -> list[str]:
+        """Return the servers of real providers that the gateway tried to reach."""
+        return [
+            request["body"] for request in self.model.requests if request["body"][-4:] == ":443"
+        ]
+
+    def read(self, path: str) -> Any:
+        """Return what the gateway has stored, as any client of it would read it."""
+        with self.api() as api:
+            return api.get(path).raise_for_status().json()
+
     def api(self) -> httpx.Client:
         headers = {"Authorization": f"Bearer {TOKEN}"}
         return httpx.Client(base_url=self.url, headers=headers, timeout=60)
 
 
-# Runs `hachi`, with the folder in the first argument as the build of the web UI.
-_WITH_OTHER_BUILD = """
+# Runs `hachi` with the folder in the first argument as the build of the web UI. It also keeps
+# idle connections open for longer than uvicorn's 5 seconds. WebKit loses a change that it sends
+# at the very moment when the gateway closes one, so a test would fail now and then.
+_HACHI = """
 import sys
 from pathlib import Path
+import uvicorn
 import hachi.webui
 build = Path(sys.argv.pop(1))
 hachi.webui.resolve_frontend_dist = lambda *_args, **_options: build
+start = uvicorn.Config.__init__
+def start_patiently(self, *args, **options):
+    start(self, *args, **{**options, "timeout_keep_alive": 600})
+uvicorn.Config.__init__ = start_patiently
 from hachi.cli.main import app
 app()
 """
@@ -140,8 +158,12 @@ def serve(
         patch.setenv("HACHI_SECRET_STORE", "dotenv")
         patch.delenv("HACHI_GATEWAY_ALLOW_UNAUTHENTICATED", raising=False)
         patch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+        # A call to a real provider ends at the model server, which refuses and keeps it.
+        for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
+            patch.setenv(name, model.url)
+        patch.setenv("NO_PROXY", "127.0.0.1,localhost")
         configure(model)
-        hachi = ["-c", _WITH_OTHER_BUILD, str(build)] if build else ["-m", "hachi"]
+        hachi = ["-c", _HACHI, str(build or REPO / "frontend/dist")]
         command = [sys.executable, *hachi, "serve", "--port", str(port)]
         with (home / "serve.log").open("wb") as log:
             process = subprocess.Popen(

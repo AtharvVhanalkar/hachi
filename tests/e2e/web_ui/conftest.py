@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import re
 import sys
 from collections.abc import Iterator
 from importlib.util import find_spec
@@ -15,7 +16,7 @@ import pytest
 from tests.e2e.web_ui.served import REPO, ServedWebUi, serve
 
 if TYPE_CHECKING:
-    from playwright.sync_api import Browser, Page, Route
+    from playwright.sync_api import Browser, Page
 
 # The tests need the browser extra. An installation without it doesn't collect them.
 collect_ignore_glob = [] if find_spec("playwright") else ["test_*.py"]
@@ -24,6 +25,7 @@ collect_ignore_glob = [] if find_spec("playwright") else ["test_*.py"]
 _CANCELED = "due to access control checks."
 
 ENGINES = ("webkit", "chromium")
+OUTSIDE = re.compile(r"^https?://(?!127\.0\.0\.1[:/])")
 WIDE = {"width": 1280, "height": 820}
 
 
@@ -61,6 +63,11 @@ def browser(request: pytest.FixtureRequest, browsers: dict[str, Browser]) -> Bro
     return browsers[request.param]
 
 
+@pytest.fixture
+def browser_name(browser: Browser) -> str:
+    return browser.browser_type.name
+
+
 @pytest.fixture(scope="module")
 def web_ui(
     browsers: dict[str, Browser], tmp_path_factory: pytest.TempPathFactory
@@ -68,6 +75,7 @@ def web_ui(
     """Serve the web UI for the tests of one file."""
     with serve(tmp_path_factory.mktemp("home"), relayed=True) as served:
         yield served
+        assert served.calls_outside() == []
 
 
 @pytest.fixture
@@ -77,13 +85,9 @@ def page(browser: Browser, web_ui: ServedWebUi) -> Iterator[Page]:
     context = browser.new_context(viewport=WIDE, locale="en-US")
     context.set_default_timeout(20_000)
 
-    def stay_here(route: Route) -> None:
-        if route.request.url.startswith((web_ui.url, "blob:", "data:")):
-            route.fallback()
-        else:
-            route.abort()
-
-    context.route("**/*", stay_here)
+    # Only these pass through Python. A request to the gateway would have to wait there while a
+    # test waits for its effect.
+    context.route(OUTSIDE, lambda route: route.abort())
     tab = context.new_page()
     errors: list[str] = []
     tab.on("pageerror", lambda error: errors.append(str(error)))

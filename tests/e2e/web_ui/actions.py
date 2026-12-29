@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from playwright.sync_api import expect
 
@@ -10,6 +12,9 @@ from tests.e2e.web_ui.served import Answer, ServedWebUi
 
 if TYPE_CHECKING:
     from playwright.sync_api import Locator, Page
+
+_STORE_SECONDS = 10
+_POLL_SECONDS = 0.05
 
 
 def open_page(page: Page, web_ui: ServedWebUi, path: str = "/") -> None:
@@ -53,3 +58,13 @@ def reply_with(page: Page, text: str) -> Locator:
 
 def expect_toast(page: Page, text: str) -> None:
     expect(page.get_by_role("status").filter(has_text=text).last).to_be_visible()
+
+
+def wait_until_stored(
+    web_ui: ServedWebUi, path: str, expected: object, pick: Callable[[Any], object]
+) -> None:
+    """Wait until what *pick* takes from the gateway's answer for *path* is *expected*."""
+    deadline = time.monotonic() + _STORE_SECONDS
+    while (stored := pick(web_ui.read(path))) != expected:
+        assert time.monotonic() < deadline, f"{path} has {stored!r} instead of {expected!r}"
+        time.sleep(_POLL_SECONDS)
