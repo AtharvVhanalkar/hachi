@@ -11830,6 +11830,32 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't ignore an id that a caller passes: show what it names, or say that you can't.
 - Locked by: `frontend/src/features/run/watchTask.test.tsx`, and `test_a_woken_task_can_be_watched` in `tests/e2e/web_ui/test_background_work.py`.
 
+### BB-1499: "Run now" said that a routine was running although it wasn't
+
+- Symptom: After "Run now", the page closed the routine and said "Running now", also when the gateway had refused or was away.
+- Root cause: `runRoutineNowLive` showed the result before it asked the gateway, and dropped the answer.
+  A test from BB-36 even required that.
+- Fix: `runRoutineNowLive` in `frontend/src/lib/data/domains/work.ts` asks first, and shows the reason when the gateway doesn't start the routine.
+- Avoid: Say that something is running only after the gateway has said so.
+- Locked by: "keeps the panel open and says why" in `frontend/src/lib/data/domains/work.test.ts`.
+
+### BB-1500: The routine in the setup wizard was never set up
+
+- Symptom: The last step of setup offered to set up a morning briefing, and nothing came of it.
+- Root cause: `applySetup` has no use for the switch, and the gateway has no route that creates a routine.
+- Fix: `draftFirstRoutine` puts the request in the message box, and you send it.
+  Hachi then creates the routine as it does for any other request.
+- Avoid: Don't show a switch before something acts on it.
+- Locked by: "the first routine" in `frontend/src/components/overlays/SetupWizard.test.tsx`.
+
+### BB-1501: A skill that you removed came back
+
+- Symptom: "Remove" on a skill that wasn't used for 90 days said "Removed", and the skill was there again after a reload.
+- Root cause: `removeSkill` only changes the page, and the gateway has no route that removes a skill.
+- Fix: With a gateway, `SkillCard` says that the skill wasn't used, and offers no removal.
+- Avoid: Offer an action only where the gateway can do it.
+- Locked by: `frontend/src/features/skills/components/SkillCard.test.tsx`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

@@ -19,10 +19,6 @@
   transition: background-color var(--transition);
 }
 
-.button[data-ready] {
-  border-color: var(--hachi-trust);
-}
-
 .button:hover {
   background: var(--hachi-cream);
 }
@@ -30,10 +26,6 @@
 .icon {
   display: inline-flex;
   color: var(--hachi-muted);
-}
-
-.button[data-ready] .icon {
-  color: var(--hachi-trust);
 }
 
 .label {

@@ -18,6 +18,7 @@ import { apiGet, apiSend, USE_MOCKS } from '../client';
 import { dedupe } from '../dedupe';
 import { registerLoader } from '../live';
 import { useStore } from '../../store/store';
+import { runSchedule } from './scheduleRun';
 import { findRetry } from './workRetry';
 import type { Run, FailedTask, FinishedTask, Routine, RoutineRun } from '../types';
 import { EMPTY_VALUE } from '../../ui/format';
@@ -562,34 +563,21 @@ export async function cancelDurableRunLive(numericId: number): Promise<boolean> 
 }
 
 /**
- * Force-trigger a routine (schedule) immediately via
- * POST /schedules/{id}/run-now.
+ * Ask the gateway to run a routine now, and say whether it does.
  *
- * Applies the store's optimistic action (closes the detail panel + toast)
- * first, exactly like pauseRoutineLive/deleteRoutineLive. When the numeric id
- * doesn't map to a real gateway schedule (mock fixture, or live mode before
- * loadWork() ever populated the map), the optimistic action alone is the
- * whole behavior, the same fallback shape as pauseRoutineLive.
- *
- * Returns true when the gateway confirmed dispatch (`{ok: true}`), false
- * otherwise (fixture id, gateway unavailable, or the gateway rejected it,
- * e.g. no active session). Callers use the return value to show a live vs.
- * generic toast.
+ * Returns true when the gateway started it. Otherwise the reason is shown, and the routine's
+ * details stay open.
  */
 export async function runRoutineNowLive(numericId: number): Promise<boolean> {
-  useStore.getState().runRoutineNow(numericId);
-  if (USE_MOCKS) return false;
-
-  const scheduleId = _scheduleIdMap.get(numericId);
-  if (!scheduleId) return false; // fixture or unknown id: optimistic update was enough
-
-  try {
-    const result = await apiSend<{ ok: boolean; schedule_id?: string }>(
-      'POST',
-      `/schedules/${encodeURIComponent(scheduleId)}/run-now`,
-    );
-    return Boolean(result?.ok);
-  } catch {
-    return false;
+  const store = useStore.getState();
+  if (!USE_MOCKS) {
+    const scheduleId = _scheduleIdMap.get(numericId);
+    const problem = scheduleId ? await runSchedule(scheduleId) : 'Hachi has no such routine.';
+    if (problem !== null) {
+      store.showToast(`Could not run it now. ${problem}`, 'blocked');
+      return false;
+    }
   }
+  store.runRoutineNow(numericId);
+  return !USE_MOCKS;
 }
