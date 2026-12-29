@@ -11564,6 +11564,30 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't close a model client's connections under a thread that reads from them.
 - Locked by: `test_an_answer_that_still_arrives_is_read_to_its_end` in `tests/integration/test_connections_at_the_end.py`.
 
+### BB-1467: The page kept the images of sent messages in memory
+
+- Symptom: Each image that you sent stayed in the browser's memory until you closed the tab.
+- Root cause: `startTask` in `store.ts` emptied the list of attachments without revoking their preview URLs, and only the Remove button revoked them.
+- Fix: `startTask` revokes the previews, which nothing but the composer shows.
+- Avoid: Revoke a blob URL in each path that drops the last reference to it.
+- Locked by: `frontend/src/features/conversation/components/composer/ConversationComposer.attachments.test.tsx`.
+
+### BB-1468: Continuous voice cut sentences short on a fast screen
+
+- Symptom: On a 120 Hz screen, a pause of about 0.2 seconds ended your turn, and at 60 Hz it took 0.4 seconds.
+- Root cause: `pollSilence` in `ContinuousVoice.tsx` counted silent animation frames, and their length depends on the screen.
+- Fix: It adds up the time between frames, and counts at most 100 ms of a gap, because a hidden page gets no frames.
+- Avoid: Don't measure time in animation frames.
+- Locked by: `frontend/src/features/conversation/components/ContinuousVoice.silence.test.tsx`.
+
+### BB-1469: Hachi used the processor all the time because of the mascot
+
+- Symptom: An open window with nothing going on used about 10% of a processor core.
+- Root cause: The mascot in the sidebar breathed and blinked in CSS animations without an end, and the browser draws each frame of one.
+- Fix: The mascot breathes four times after each change of state, blinks on a timer, and stops both while the window is not in use.
+- Avoid: Give a decorative animation an end, and leave endless ones to spinners that go away.
+- Locked by: `frontend/src/components/brand/HachiMascot.test.tsx` and the mascot rule in `frontend/tests/layout-rules.test.ts`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
