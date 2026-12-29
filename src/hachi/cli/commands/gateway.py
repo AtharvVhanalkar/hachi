@@ -48,9 +48,32 @@ def gateway(
         "--runtime/--no-runtime",
         help="Attach in-process runtime so chat/events/session endpoints are available.",
     ),
+    web_ui: bool = typer.Option(
+        False,
+        "--web-ui/--no-web-ui",
+        help="Serve the web UI too, as `hachi serve` does. The background service uses this.",
+    ),
 ) -> None:
     """Run the typed gateway HTTP server for connect/readiness flow consumers."""
-    _run_gateway_http_server(host=host, port=port, attach_runtime=runtime)
+    _run_gateway_http_server(
+        host=host,
+        port=port,
+        attach_runtime=runtime,
+        frontend_dist=_find_web_ui() if web_ui else None,
+    )
+
+
+def _find_web_ui() -> Path | None:
+    """Return the built web UI to mount, or say that there is none and return None."""
+    frontend_dist = find_frontend_dist()
+    if frontend_dist is None:
+        console.print(
+            "[yellow]Warning: no web UI found. This install bundles none and "
+            "there is no frontend/dist build. Run "
+            "[bold]npm run build --prefix frontend[/bold] in a source checkout, "
+            "or install the published wheel. Starting gateway-only.[/yellow]"
+        )
+    return frontend_dist
 
 
 #: Defaults for ``hachi serve``.
@@ -206,16 +229,7 @@ def serve(
     _mark_oauth_non_interactive()
 
     # Locate the built web UI: the copy in the installed package, then a checkout.
-    _frontend_dist: Path | None = None
-    if not no_frontend:
-        _frontend_dist = find_frontend_dist()
-        if _frontend_dist is None:
-            console.print(
-                "[yellow]Warning: no web UI found. This install bundles none and "
-                "there is no frontend/dist build. Run "
-                "[bold]npm run build --prefix frontend[/bold] in a source checkout, "
-                "or install the published wheel. Starting gateway-only.[/yellow]"
-            )
+    _frontend_dist = None if no_frontend else _find_web_ui()
 
     ensure_workspace()
     _apply_quick_setup_if_needed()

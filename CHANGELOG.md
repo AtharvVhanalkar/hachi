@@ -6,6 +6,11 @@ Until 1.0, a minor version can include breaking changes.
 
 ## Unreleased
 
+### Added
+
+- `hachi gateway --web-ui` serves the web UI too, as `hachi serve` does.
+  Without the option, `hachi gateway` serves only the API, as before.
+
 ### Fixed
 
 - `hachi daemon install` over an installed service restarts it on Linux and Windows too, so a new address or port applies at once.

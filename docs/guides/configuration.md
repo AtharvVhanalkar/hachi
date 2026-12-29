@@ -736,6 +736,10 @@ max_session_tokens = 500000
 | `HACHI_CORS_ORIGINS` | `localhost:5173,4173` | Comma list of allowed CORS origins (`*` for any). |
 | `HACHI_NO_BROWSER` | unset | Set to `1` so `hachi serve --open` and the quickstart hand-off print the URL instead of opening a browser. |
 
+`hachi gateway` serves only the API.
+Add `--web-ui` to serve the web UI too, as `hachi serve` does.
+When Hachi finds no build of the web UI, it says so and serves only the API.
+
 `hachi serve` serves the web UI from the gateway, so the browser needs the bearer token to call protected routes.
 When it opens the UI, it puts the token in the URL fragment (`http://127.0.0.1:8787/#token=<token>`), which the browser never sends to the server or in the `Referer` header.
 The page moves the token into `sessionStorage` for that tab and removes the fragment with `history.replaceState`, so it does not stay in the address bar.
