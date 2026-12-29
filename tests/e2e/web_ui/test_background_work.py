@@ -36,7 +36,7 @@ def _leave_nothing_waiting(web_ui: ServedWebUi) -> Iterator[None]:
     yield
     with web_ui.api() as api:
         for run in web_ui.read("/runs")["runs"]:
-            api.delete(f"/runs/{run['run_id']}").raise_for_status()
+            api.delete(f"/runs/{run['run_id']}")  # It is refused for one that ends just now.
 
 
 def let_a_task_wait(page: Page, web_ui: ServedWebUi) -> str:

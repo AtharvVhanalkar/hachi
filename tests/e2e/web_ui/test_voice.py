@@ -42,6 +42,7 @@ Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: async 
   tone.start();
   // It is heard for a second, and then there is silence.
   volume.gain.setValueAtTime(0, audio.currentTime + 1);
+  window.hush = () => tone.stop();
   return speaker.stream;
 } } });
 """
@@ -305,6 +306,8 @@ def test_a_hands_free_conversation_hears_answers_and_ends(
     talk = page.get_by_role("dialog", name="Continuous voice")
     expect(talk.get_by_text("Hachi is thinking…")).to_be_visible()
     expect(talk.get_by_text(speech.heard)).to_be_visible()
+    # A slow computer can hear a pause in the tone, and then the rest of it as a second sentence.
+    page.evaluate("window.hush()")
     end.set()
     # It listens again after the answer. Without a real microphone, WebKit refuses to play a
     # sound that no click asked for, so only what the gateway got says that it was spoken.
