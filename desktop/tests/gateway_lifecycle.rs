@@ -320,3 +320,70 @@ fn a_computer_without_hachi_gets_an_explanation() {
 
     assert_eq!(error.to_string(), "Hachi isn't installed on this computer.");
 }
+
+/// How long the app may take to give up on a gateway of its own that can't start.
+const GIVING_UP: Duration = Duration::from_secs(4);
+
+#[test]
+fn a_service_that_takes_the_port_during_the_start_is_used() {
+    let world = World::new();
+    fs::write(world.path("hold"), "").unwrap();
+    let (supervisor, lost) = world.supervisor();
+    let starting = {
+        let supervisor = Arc::clone(&supervisor);
+        thread::spawn(move || supervisor.start())
+    };
+    wait_until("the app starts a gateway", || world.starts().len() == 1);
+
+    let mut service = world.start_service();
+    fs::remove_file(world.path("hold")).unwrap();
+
+    assert!(starting.join().unwrap().is_ok());
+    assert!(lost.recv_timeout(GIVING_UP).is_err());
+    supervisor.stop();
+    assert!(world.answers());
+    service.kill().unwrap();
+    service.wait().unwrap();
+}
+
+#[test]
+fn a_service_that_takes_the_port_during_a_restart_is_used() {
+    let world = World::new();
+    let (supervisor, lost) = world.supervisor();
+    supervisor.start().unwrap();
+    fs::write(world.path("hold"), "").unwrap();
+    kill(&world.starts()[0]);
+    wait_until("the app starts another gateway", || {
+        world.starts().len() == 2
+    });
+
+    let mut service = world.start_service();
+    fs::remove_file(world.path("hold")).unwrap();
+
+    assert!(lost.recv_timeout(GIVING_UP).is_err());
+    supervisor.stop();
+    assert!(world.answers());
+    service.kill().unwrap();
+    service.wait().unwrap();
+}
+
+#[test]
+fn the_gateway_of_an_app_that_crashed_is_started_again_too() {
+    let world = World::new();
+    let orphan = world.start_service();
+    fs::write(world.path("record"), orphan.id().to_string()).unwrap();
+    let pid = orphan.id().to_string();
+    let ending = thread::spawn(move || { orphan }.wait().unwrap());
+    let (supervisor, lost) = world.supervisor();
+    supervisor.start().unwrap();
+
+    kill(&pid);
+    ending.join().unwrap();
+    wait_until("a second gateway answers", || {
+        world.starts().len() == 2 && world.answers()
+    });
+
+    supervisor.stop();
+    world.wait_until_free();
+    assert!(lost.try_recv().is_err());
+}
