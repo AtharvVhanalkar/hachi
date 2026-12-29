@@ -31,11 +31,23 @@ static OWN_ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
         .filter_map(is_text)
         .collect::<HashMap<_, _>>()
 });
+
+/// Return whether a second start has to show the window of the first one.
+///
+/// A copy on a port of its own runs beside the app that you use, for a benchmark or a check. The
+/// tests of the window also set `OPENED_VARIABLE`: they run one at a time, and test a second start.
+fn is_only_copy() -> bool {
+    let has_own_port = OWN_ENVIRONMENT.contains_key(PORT_VARIABLE);
+    #[cfg(debug_assertions)]
+    let has_own_port =
+        has_own_port && !OWN_ENVIRONMENT.contains_key(crate::window::OPENED_VARIABLE);
+    !has_own_port
+}
+
 /// Run the app until you quit it.
 pub fn run() -> tauri::Result<()> {
     let mut builder = tauri::Builder::default();
-    // A test runs on a port of its own, beside the app that you use.
-    if !OWN_ENVIRONMENT.contains_key(PORT_VARIABLE) {
+    if is_only_copy() {
         // This has to be the first plugin, so that a second start does nothing else.
         builder = builder.plugin(tauri_plugin_single_instance::init(
             |app, _arguments, _folder| {
