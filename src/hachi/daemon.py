@@ -484,7 +484,7 @@ class DaemonInstaller:
         unit_path.write_text(unit_content, encoding="utf-8")
         self._run(["systemctl", "--user", "daemon-reload"])
         self._run(["systemctl", "--user", "enable", _SYSTEMD_UNIT])
-        # `enable --now` would leave a gateway that already runs on its old command (BB-1455).
+        # `enable --now` would leave a gateway that already runs on its old command (BB-1463).
         self._run(["systemctl", "--user", "restart", _SYSTEMD_UNIT])
         return (
             f"Installed systemd user service '{_SYSTEMD_UNIT}'.\n"
@@ -543,7 +543,7 @@ class DaemonInstaller:
         return True
 
     def _restart_windows_task(self) -> None:
-        # The task ignores a start while it runs, so a running gateway has to end first (BB-1455).
+        # The task ignores a start while it runs, so a running gateway has to end first (BB-1463).
         with contextlib.suppress(subprocess.CalledProcessError):  # It may not be running.
             self._run(["schtasks", "/end", "/tn", _TASK_NAME])
         self._run(["schtasks", "/run", "/tn", _TASK_NAME])

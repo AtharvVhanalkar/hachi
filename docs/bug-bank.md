@@ -11486,7 +11486,7 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
 - Locked by: `tests/test_cancellation_and_subagent_isolation.py` (including `test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager`, which asserts `shared_info` is visible and `orch_only` is hidden), `tests/test_parallel_delegation.py::test_schema_structure`, and `tests/test_og_rbac.py::test_register_delegation_tools_passes_engine`.
 
-### BB-1455: Installing the service again left the old one running
+### BB-1463: Installing the service again left the old one running
 
 - Symptom: `hachi daemon install --port 9000` over an installed service reported success on Linux and Windows, and the gateway stayed on the old port until the next login.
 - Root cause: `systemctl --user enable --now` starts a unit only when it doesn't run, and `schtasks /create /f` replaces a task without ending the program that it started.

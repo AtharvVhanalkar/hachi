@@ -98,7 +98,7 @@ def _install(services: _ServiceManager, home: Path) -> str:
 
 @pytest.mark.usefixtures("system")
 def test_an_old_service_that_runs_is_replaced_and_restarted(isolated_hachi_home: Path) -> None:
-    """BB-1455: the old command ran on until the next login, without the web UI."""
+    """BB-1463: the old command ran on until the next login, without the web UI."""
     services = _ServiceManager(isolated_hachi_home, installed=_OLD_COMMAND, running=_OLD_COMMAND)
 
     _install(services, isolated_hachi_home)
