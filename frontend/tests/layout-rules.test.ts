@@ -34,6 +34,22 @@ describe('Conversation: the activity card lines up with the header', () => {
   });
 });
 
+describe('Toasts: over a chat they stay clear of the message bar', () => {
+  const css = stylesheet('../src/components/overlays/ToastHost.module.css');
+
+  it('moves them to the top while the document has the mark of the chat', () => {
+    expect(ruleBody(css, 'host')).toMatch(/bottom\s*:\s*calc/);
+    const overChat = selectorBody(css, 'html[data-chat] .host');
+    expect(overChat).toMatch(/top\s*:\s*calc/);
+    expect(overChat).toMatch(/bottom\s*:\s*auto/);
+    expect(selectorBody(phoneBlock(css), 'html[data-chat] .host')).toMatch(/top\s*:\s*calc/);
+  });
+
+  it('asks nothing about the inside of the page, which is slow in a long chat', () => {
+    expect(css).not.toContain(':has(');
+  });
+});
+
 describe('Phone: the top bar and the activity sheet line up', () => {
   const bar = selectorBody(phoneBlock(stylesheet('../src/styles/responsive.css')), '.hachi-topbar');
   const button = ruleBody(stylesheet('../src/components/ui/RoundIconButton.module.css'), 'button');
