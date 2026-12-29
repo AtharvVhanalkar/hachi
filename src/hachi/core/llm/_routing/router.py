@@ -161,6 +161,13 @@ class ModelRouter:
         """Clear the sticky route cache.  Call at the start of each turn."""
         self._sticky.clear()
 
+    def close(self) -> None:
+        """Close the connections of the last turn's clients. Call when the session ends."""
+        for resolved in tuple(self._sticky.values()):
+            close = getattr(resolved.client, "close", None)
+            if callable(close):
+                close()
+
     def apply_snapshot(self, snap: RoutingSnapshot) -> None:
         """Adopt a new routing config at the turn boundary.
 
