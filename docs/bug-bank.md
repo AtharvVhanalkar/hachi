@@ -11529,6 +11529,13 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The first step comes from the stored status, an install moves on only from Install, and `usePermissionChecks` schedules a check after the last one finished and pauses while the page is hidden.
 - Avoid: Schedule the next poll when the last one finishes, and don't change a step that the user picked.
 - Locked by: `frontend/src/features/jarvis/components/SummonJarvisModal.test.tsx`.
+### BB-1463: Installing the service again left the old one running
+
+- Symptom: `hachi daemon install --port 9000` over an installed service reported success on Linux and Windows, and the gateway stayed on the old port until the next login.
+- Root cause: `systemctl --user enable --now` starts a unit only when it doesn't run, and `schtasks /create /f` replaces a task without ending the program that it started.
+- Fix: `DaemonInstaller` restarts the unit on Linux, and on Windows ends and runs a task that was already there.
+- Avoid: After you replace the file of a service, restart the service.
+- Locked by: `tests/integration/test_service_updates.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

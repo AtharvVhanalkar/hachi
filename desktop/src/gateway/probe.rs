@@ -14,7 +14,8 @@ pub enum Occupant {
     Nothing,
     /// Something that isn't Hachi, or a Hachi that doesn't answer.
     AnotherProgram,
-    /// A gateway. `hachi serve` also serves the web UI, and `hachi gateway` only the API.
+    /// A gateway. `hachi serve` also serves the web UI, and `hachi gateway` only with
+    /// `--web-ui`.
     Hachi {
         /// Whether `/` is the web UI.
         serves_web_ui: bool,

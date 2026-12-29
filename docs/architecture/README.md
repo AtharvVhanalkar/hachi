@@ -211,6 +211,9 @@ FastAPI control plane exposing:
 
 Start standalone: `uv run hachi gateway --host 127.0.0.1 --port 8787 --runtime`
 
+`hachi gateway` serves only the API, and `/` returns a JSON description of the service.
+With `--web-ui` it mounts the built web UI at `/`, as `hachi serve` does, and the API routes still need the token.
+
 ## Frontend contract
 
 The chat follows one stream for the open conversation.
