@@ -22,7 +22,7 @@ _START_SECONDS = 60
 @pytest.fixture(autouse=True)
 def _ready_home(isolated_hachi_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the process an empty home, a provider key, and a gateway token."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-placeholder-not-a-real-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key-of-the-test")
     monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
     monkeypatch.setenv("HACHI_GATEWAY_API_TOKEN", _TOKEN)
 
