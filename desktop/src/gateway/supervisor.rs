@@ -191,7 +191,7 @@ impl Supervisor {
         let (command, environment) = (self.options.find_command)();
         let command = command.ok_or(StartError::NotInstalled)?;
         let output = File::create(&self.options.output)?;
-        let mut child = Command::new(&command.program)
+        let mut child = process::hide_console(Command::new(&command.program))
             .args(&command.arguments)
             .args([
                 "serve",

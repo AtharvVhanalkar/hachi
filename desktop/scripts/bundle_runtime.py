@@ -38,7 +38,10 @@ DESKTOP = ROOT / "desktop"
 RUNTIME = DESKTOP / "runtime" / "python"
 ENTITLEMENTS = DESKTOP / "RuntimeEntitlements.plist"
 PYTHON_VERSION = "3.12.14"
-LIBRARY = f"lib/python{PYTHON_VERSION.rpartition('.')[0]}"
+_IS_WINDOWS = sys.platform == "win32"
+# Where Python's own modules and its program are, which differs on Windows.
+LIBRARY = "Lib" if _IS_WINDOWS else f"lib/python{PYTHON_VERSION.rpartition('.')[0]}"
+PROGRAM = "python.exe" if _IS_WINDOWS else "bin/python3"
 AD_HOC = "-"
 # The app is read-only, so you can't add an extra later. `desktop/README.md` says why these.
 EXTRAS = ("files",)
@@ -50,6 +53,13 @@ MARKER = "hachi-desktop-app.txt"
 UNNEEDED = (
     "include",
     "share",
+    # Windows keeps Tcl/Tk, the import libraries, and the installed programs here.
+    "tcl",
+    "libs",
+    "Scripts",
+    "DLLs/_tkinter*",
+    "DLLs/tcl*",
+    "DLLs/tk*",
     "lib/pkgconfig",
     # The interpreter is linked statically, so only programs that embed Python load it.
     "lib/libpython*",
@@ -90,7 +100,10 @@ def run(command: Sequence[str | Path], environment: Mapping[str, str] | None = N
     Raises:
         BundleError: If the command fails.
     """
-    done = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True)
+    program = shutil.which(command[0]) or command[0]  # On Windows, npm is a batch file.
+    done = subprocess.run(
+        [program, *command[1:]], cwd=ROOT, env=environment, capture_output=True, text=True
+    )
     if done.returncode != 0:
         line = " ".join(map(str, command))
         raise BundleError(f"`{line}` failed:\n{done.stdout}{done.stderr}")
@@ -123,28 +136,42 @@ def install_hachi(root: Path, wheel: Path, folder: Path) -> None:
     extras = [argument for extra in EXTRAS for argument in ("--extra", extra)]
     export = ["uv", "export", "--locked", "--no-emit-project", *extras]
     run([*export, "--output-file", requirements])
-    config = json.loads((DESKTOP / "tauri.conf.json").read_text())
-    oldest_macos = config["bundle"]["macOS"]["minimumSystemVersion"]
-    environment = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": oldest_macos}
-    machine = "aarch64" if platform.machine() == "arm64" else platform.machine()
+    environment, wheels = _choose_wheels()
     install: list[str | Path] = [
-        *("uv", "pip", "install", "--python", root / "bin/python3", "--break-system-packages"),
+        *("uv", "pip", "install", "--python", root / PROGRAM, "--break-system-packages"),
         *("--link-mode", "copy", "--only-binary", ":all:", "--no-deps"),
-        # Without it, uv picks wheels for the macOS of this computer, not for the oldest one.
-        *("--python-platform", f"{machine}-apple-darwin"),
+        *("--python-platform", wheels),
     ]
     run([*install, "--require-hashes", "--requirements", requirements], environment)
     run([*install, wheel], environment)
 
 
+def _choose_wheels() -> tuple[dict[str, str], str]:
+    """Return the environment and the platform with which uv picks wheels for the oldest system.
+
+    Without a platform, uv picks wheels for the system of this computer.
+    """
+    machine = {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
+    environment = dict(os.environ)
+    if _IS_WINDOWS:
+        return environment, f"{machine}-pc-windows-msvc"
+    if sys.platform == "linux":
+        return environment, f"{machine}-manylinux_2_28"
+    config = json.loads((DESKTOP / "tauri.conf.json").read_text())
+    environment["MACOSX_DEPLOYMENT_TARGET"] = config["bundle"]["macOS"]["minimumSystemVersion"]
+    return environment, f"{machine}-apple-darwin"
+
+
 def remove_unneeded(root: Path) -> None:
-    """Remove what the app doesn't use, and leave ``bin/python3`` as the only program."""
+    """Remove what the app doesn't use, and leave Python as the only program."""
     for pattern in UNNEEDED:
         for path in list(root.glob(pattern)):
             if path.is_dir():
                 shutil.rmtree(path)
             else:
                 path.unlink()
+    if _IS_WINDOWS:
+        return
     programs = root / "bin"
     python = (programs / "python3").resolve()
     # The others are links, which Tauri would copy as files, and scripts that name this folder.
@@ -174,7 +201,7 @@ def compile_sources(root: Path) -> None:
     # Without -s, the files name the folder of the build. -B keeps Python from writing the usual
     # files for what compileall itself imports, which compileall would then leave as they are.
     options: list[str | Path] = ["-q", "-j", "0", *mode, "-s", root]
-    run([root / "bin/python3", "-I", "-B", "-m", "compileall", *options, root / "lib"])
+    run([root / PROGRAM, "-I", "-B", "-m", "compileall", *options, root / LIBRARY])
     if missing := find_uncompiled(root):
         raise BundleError(f"{len(missing)} modules aren't compiled, such as {missing[0]}")
 
@@ -237,21 +264,26 @@ def read_only(root: Path) -> Iterator[None]:
             path.chmod(mode)
 
 
+def _isolate(home: str) -> dict[str, str]:
+    """Return the environment of a Hachi that finds nothing of yours."""
+    environment = {"HOME": home, "HACHI_SECRET_STORE": "dotenv"}
+    if _IS_WINDOWS:
+        folders = ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")
+        kept = {name: os.environ[name] for name in ("SYSTEMROOT", "PATH")}
+        return {**environment, **kept, **dict.fromkeys(folders, home)}
+    return {**environment, "CFFIXED_USER_HOME": home, "PATH": "/usr/bin:/bin"}
+
+
 def verify_runtime(root: Path) -> None:
     """Start Hachi as the app does, from a read-only runtime and with an empty home folder.
 
     Raises:
         BundleError: If Hachi doesn't start, or doesn't serve its web UI.
     """
-    python = [str(root / "bin/python3"), "-I", "-X", "utf8"]
+    python = [str(root / PROGRAM), "-I", "-X", "utf8"]
     hachi = [*python, "-m", "hachi"]
-    with read_only(root), tempfile.TemporaryDirectory() as home:
-        environment = {
-            "HOME": home,
-            "CFFIXED_USER_HOME": home,
-            "HACHI_SECRET_STORE": "dotenv",
-            "PATH": "/usr/bin:/bin",
-        }
+    with read_only(root), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        environment = _isolate(home)
         print(run([*hachi, "--version"], environment).strip())
         run([*python, "-c", f"import {', '.join(EXTRA_MODULES)}"], environment)
         _verify_gateway(hachi, environment, Path(home))
@@ -331,12 +363,15 @@ def build(wheel: Path | None) -> None:
 def sign() -> None:
     """Sign the runtime with the identity that Tauri signs the app with, and try it again.
 
+    Only macOS asks for a signature on each program and library in an app.
+
     Raises:
         BundleError: If there is no runtime, or if it doesn't work once it is signed.
     """
     if not RUNTIME.is_dir():
         raise BundleError("There is no runtime. Run `bundle_runtime.py build` first.")
-    sign_runtime(RUNTIME, os.environ.get("APPLE_SIGNING_IDENTITY", AD_HOC))
+    if sys.platform == "darwin":
+        sign_runtime(RUNTIME, os.environ.get("APPLE_SIGNING_IDENTITY", AD_HOC))
     verify_runtime(RUNTIME)
 
 
@@ -348,8 +383,6 @@ def main() -> int:
     build_parser.add_argument("--wheel", type=Path, help="use this wheel instead of building one")
     commands.add_parser("sign", help="sign the runtime that is there")
     arguments = parser.parse_args()
-    if sys.platform != "darwin":
-        parser.error("this builds the runtime for macOS only")
     try:
         if arguments.command == "build":
             build(arguments.wheel and arguments.wheel.resolve())

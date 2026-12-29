@@ -73,23 +73,26 @@ pub fn run() -> tauri::Result<()> {
         .manage(menu::Zoom::default())
         .menu(menu::build)
         .on_menu_event(|app, event| menu::handle(app, event.id().as_ref()))
-        // macOS ends a page's process when memory is short, which leaves the window blank.
-        .on_web_content_process_terminate(|webview| {
-            if let Err(error) = webview.reload() {
-                log::error!("Could not load the page again: {error}");
-            }
-        })
         .setup(|app| set_up(app.handle()));
     #[cfg(target_os = "macos")]
     let builder = {
         use crate::webview::notifications;
-        builder.invoke_handler(tauri::generate_handler![
-            notifications::notification_permission,
-            notifications::request_notifications,
-            notifications::show_notification
-        ])
+        builder
+            // macOS ends a page's process when memory is short, which leaves the window blank.
+            .on_web_content_process_terminate(|webview| {
+                if let Err(error) = webview.reload() {
+                    log::error!("Could not load the page again: {error}");
+                }
+            })
+            .invoke_handler(tauri::generate_handler![
+                notifications::notification_permission,
+                notifications::request_notifications,
+                notifications::show_notification
+            ])
     };
-    builder.build(tauri::generate_context!())?.run(handle_event);
+    builder
+        .build(tauri::generate_context!())?
+        .run(|app, event| handle_event(app, &event));
     Ok(())
 }
 
@@ -211,7 +214,7 @@ fn show_window(app: &AppHandle) {
     }
 }
 
-fn handle_event(app: &AppHandle, event: RunEvent) {
+fn handle_event(app: &AppHandle, event: &RunEvent) {
     match event {
         // On macOS, an app goes on without a window, and so do your routines.
         #[cfg(target_os = "macos")]
