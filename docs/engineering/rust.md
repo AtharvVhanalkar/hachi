@@ -78,10 +78,12 @@ A page in the window holds the token of the gateway, so these rules have no exce
 - Give each test a port below 32768.
   The operating system hands out the higher ones to connections, and tests that shared them failed now and then.
 - Wait for a condition, not for a time.
+- Tests that open the window need the feature `window-tests`, so that `cargo test` never opens one on your screen.
+  [The app's README](../../desktop/README.md) says how to run them.
 
 ```bash
 cd desktop
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
