@@ -47,11 +47,17 @@ fn ask_shell(shell: &str, own: &Environment) -> Option<String> {
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
+        // A program that the profile leaves running keeps the pipe open, so don't wait for its end.
         let mut output = Vec::new();
-        if stdout.read_to_end(&mut output).is_ok() {
-            // The receiver is gone if the shell took too long.
-            let _ = sender.send(output);
+        let mut chunk = [0; 8192];
+        while !is_complete(&output) {
+            match stdout.read(&mut chunk) {
+                Ok(count @ 1..) => output.extend_from_slice(&chunk[..count]),
+                _ => return,
+            }
         }
+        // The receiver is gone if the shell took too long.
+        let _ = sender.send(output);
     });
     let output = receiver.recv_timeout(TIMEOUT).ok();
     if output.is_none() {
@@ -59,6 +65,10 @@ fn ask_shell(shell: &str, own: &Environment) -> Option<String> {
     }
     let _ = child.wait();
     output.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn is_complete(output: &[u8]) -> bool {
+    String::from_utf8_lossy(output).matches(MARK).count() == 2
 }
 
 /// Read the output of `env -0` between two marks. A profile can print text around it.
@@ -103,6 +113,19 @@ mod tests {
 
         assert_eq!(environment["FROM_PROFILE"], "yes");
         assert_eq!(environment["KEPT"], "too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_the_profile_leaves_running_is_not_waited_for() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".profile"), "export KEY=yes\nsleep 30 &\n").unwrap();
+        let own = Environment::from([
+            ("SHELL".into(), "/bin/sh".into()),
+            ("HOME".into(), home.path().display().to_string()),
+        ]);
+
+        assert_eq!(read_login_environment(own)["KEY"], "yes");
     }
 
     #[test]
