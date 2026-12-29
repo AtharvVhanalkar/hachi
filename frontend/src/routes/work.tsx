@@ -1757,9 +1757,8 @@ export function Work() {
   };
 
   const handleDelete = (id: number) => {
-    void deleteRoutineLive(id); // optimistic removal + DELETE /schedules/{id}
+    void deleteRoutineLive(id); // optimistic removal + DELETE /schedules/{id}, then a reload
     closeWork();
-    void loadWork(); // refresh the list after deletion
   };
 
   const handleWatchLive = (id: number) => {

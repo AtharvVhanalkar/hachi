@@ -11702,6 +11702,17 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Get the text for a missing extra from `how_to_add`, and don't write an install command into a message.
 - Locked by: `tests/unit/core/config/test_extras_in_the_desktop_app.py`.
 
+### BB-1484: A deleted routine came back for up to 6 seconds
+
+- Symptom: After you deleted a routine on the Work page, it could show up again until the next poll.
+  A paused one could look as if it ran.
+- Root cause: The page shows such a change before the gateway has answered it.
+  An answer to a poll from before the change then replaced the lists, and the reload after a deletion was sent at the same time as the deletion, so it could be answered first.
+- Fix: In `frontend/src/lib/data/domains/work.ts`, `sendShownChange` loads the lists again once the gateway has answered, and `loadWork` drops an answer to a load that overlapped such a change.
+  `loadWork` also goes through `dedupe` (BB-1477), so after any other change, such as canceling a run, an older answer can't replace a newer one.
+- Avoid: When the page shows a change before the gateway has it, don't show an answer to a load that overlapped it, and load again after the change, not next to it.
+- Locked by: `frontend/src/lib/data/domains/work.overtakenLoads.test.ts`, and `test_a_routine_is_paused_resumed_and_deleted` in `tests/e2e/web_ui/test_work.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

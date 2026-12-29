@@ -75,8 +75,7 @@ def test_a_routine_is_paused_resumed_and_deleted(page: Page, web_ui: ServedWebUi
     button(details, "Delete").click()
     button(details, "Yes, delete").click()
     wait_until_stored(web_ui, "/schedules", None, pick)
-    # A poll that was under way can bring it back until the next one, 6 seconds later.
-    expect(page.get_by_role("button", name=re.compile(name))).to_have_count(0, timeout=15_000)
+    expect(page.get_by_role("button", name=re.compile(name))).to_have_count(0)
 
 
 def test_a_routine_runs_when_you_say_so(page: Page, web_ui: ServedWebUi) -> None:
