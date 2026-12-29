@@ -11497,6 +11497,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
 - Locked by: `tests/test_cancellation_and_subagent_isolation.py` (including `test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager`, which asserts `shared_info` is visible and `orch_only` is hidden), `tests/test_parallel_delegation.py::test_schema_structure`, and `tests/test_og_rbac.py::test_register_delegation_tools_passes_engine`.
 
+### BB-1455: The limit on the size of the prompt left out five core tools
+
+- Symptom: The fixed part of each request had grown past the old live baseline ceiling, and `test_offline_total_within_tolerance_of_live_baseline` failed on CI while omitting five core tools.
+- Root cause: `scripts/measure_turn.py` registered the core tools in its own list, omitting `rollback_changes`, `web_search`, `extract_url`, `find_files`, and `query_file`, and read `brain.og` from the user home instead of the shipped file.
+- Fix: `scripts/measure_turn.py` registers every core tool and reads the shipped `brain.og`, and `tests/test_measure_turn.py` and `tests/test_core_tool_cost_guard.py` share `OFFLINE_BASELINE_TOKENS` with a 10 percent tolerance.
+- Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
+- Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
