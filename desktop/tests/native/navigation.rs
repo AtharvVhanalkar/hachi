@@ -148,3 +148,19 @@ fn the_web_ui_cannot_use_the_link_of_the_problem_page() {
     // The app says that it is starting and loads the page again if the link does something.
     assert_eq!(world.page_loads(), 1);
 }
+
+#[test]
+fn going_back_from_the_first_page_stays_in_the_web_ui() {
+    let script = "
+        await report('entries', history.length);
+        history.back();
+        await new Promise((done) => setTimeout(done, 1000));
+        await report('still-here');
+    ";
+    let world = World::new(script);
+    let mut app = world.start();
+
+    assert_eq!(app.report("entries"), 1);
+    app.report("still-here");
+    app.quit();
+}

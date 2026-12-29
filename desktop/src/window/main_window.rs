@@ -103,7 +103,14 @@ impl MainWindow {
         // The page takes the token out of its address right away.
         address.set_fragment(Some(&encode(&[("token", &token)])?));
         self.popups.sign_in_with(token);
-        navigate(app, address)
+        match app.get_webview_window(LABEL) {
+            // Going back must not lead to the start page, which nothing would end then.
+            Some(window) if window.url()?.as_str() == BLANK => {
+                let address = serde_json::Value::from(address.as_str());
+                window.eval(format!("location.replace({address})"))
+            }
+            _ => navigate(app, address),
+        }
     }
 
     /// Go to a page of the web UI without loading it again, so that a draft survives.
@@ -146,6 +153,8 @@ impl MainWindow {
             .build()?;
         let is_dark = window.theme()? == Theme::Dark;
         window.set_background_color(Some(if is_dark { CANVAS_DARK } else { CANVAS_LIGHT }))?;
+        // Tauri doesn't load this address when it creates a window, so no script would run.
+        window.navigate(blank_page()?)?;
         window.set_zoom(app.state::<Zoom>().get())
     }
 
