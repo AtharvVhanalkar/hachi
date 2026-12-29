@@ -11681,6 +11681,38 @@ The agent pays far more attention to a comment beside the function than to a doc
   Look at a page on the screen after you change how it is loaded.
 - Locked by: `the_window_says_that_hachi_starts` in `desktop/tests/native/hands.rs` and `going_back_from_the_first_page_stays_in_the_web_ui` in `desktop/tests/native/navigation.rs`.
 
+### BB-1482: After an update, a page got index.html in place of a script
+
+- Symptom: A script or stylesheet that an update had removed was answered with 200 and the HTML of `index.html`.
+  Chromium could also go on opening the old version after an update, from a kept `index.html`.
+- Root cause: `_SPAStaticFiles` in `src/hachi/gateway/fastapi_app.py` answered every missing file outside the API with `index.html`.
+  `/` and the paths that fall back to `index.html` had no `Cache-Control` header, so a browser could keep the page for a time of its own choice.
+- Fix: A missing file under `assets/` is a 404, after which `PageError` loads the page again.
+  `index.html` is sent with `Cache-Control: no-cache`, also from `get_root` in `src/hachi/gateway/routes/system.py`.
+- Avoid: Fall back to `index.html` only for addresses of pages, and let a browser ask each time for the document that names the scripts.
+- Locked by: `tests/test_serve_frontend_routing.py`, and `test_an_update_reaches_open_and_new_pages` in `tests/e2e/web_ui/test_shell.py`.
+
+### BB-1483: The desktop app suggested pip for parts that can't be added to it
+
+- Symptom: Without a part such as presentations, the browser, or semantic memory, Hachi in the desktop app said to run `pip install 'hachi-og[...]'`, which doesn't change the app.
+- Root cause: `install_command` took the Python inside the app for a pip installation.
+  The hints for semantic memory, Tavily, WebRouter, and OTLP metrics didn't use that function, so an installation with `uv tool` or `pipx` got the wrong command too.
+- Fix: `bundle_runtime.py` leaves `hachi-desktop-app.txt` in the runtime.
+  `how_to_add` in `src/hachi/core/config/_installation.py` looks for that file in `sys.prefix`, and says there how to install Hachi for the command line instead.
+- Avoid: Get the text for a missing extra from `how_to_add`, and don't write an install command into a message.
+- Locked by: `tests/unit/core/config/test_extras_in_the_desktop_app.py`.
+
+### BB-1484: A deleted routine came back for up to 6 seconds
+
+- Symptom: After you deleted a routine on the Work page, it could show up again until the next poll.
+  A paused one could look as if it ran.
+- Root cause: The page shows such a change before the gateway has answered it.
+  An answer to a poll from before the change then replaced the lists, and the reload after a deletion was sent at the same time as the deletion, so it could be answered first.
+- Fix: In `frontend/src/lib/data/domains/work.ts`, `sendShownChange` loads the lists again once the gateway has answered, and `loadWork` drops an answer to a load that overlapped such a change.
+  `loadWork` also goes through `dedupe` (BB-1477), so after any other change, such as canceling a run, an older answer can't replace a newer one.
+- Avoid: When the page shows a change before the gateway has it, don't show an answer to a load that overlapped it, and load again after the change, not next to it.
+- Locked by: `frontend/src/lib/data/domains/work.overtakenLoads.test.ts`, and `test_a_routine_is_paused_resumed_and_deleted` in `tests/e2e/web_ui/test_work.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

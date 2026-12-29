@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from playwright.sync_api import expect
 
 from tests.e2e.web_ui.actions import button, message_box, open_page, reply_with
-from tests.e2e.web_ui.served import TOKEN, Answer, free_port, serve
+from tests.e2e.web_ui.served import REPO, TOKEN, Answer, free_port, serve
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from playwright.sync_api import Browser, Page
 
     from tests.e2e.web_ui.served import ServedWebUi
@@ -194,3 +195,37 @@ def test_the_page_heals_when_the_gateway_comes_back(browser: Browser, tmp_path: 
         # The page was not loaded again, so what you typed is still there.
         expect(message_box(page)).to_have_value("half a sentence")
     page.context.close()
+
+
+def rename_assets(build: Path) -> None:
+    """Give every script and stylesheet another name, as a build of a new version does."""
+    assets = list((build / "assets").iterdir())
+    for path in [build / "index.html", *assets]:
+        text = path.read_text("utf-8")
+        for asset in assets:
+            text = text.replace(asset.name, f"new-{asset.name}")
+        path.write_text(text, "utf-8")
+    for asset in assets:
+        asset.rename(asset.with_name(f"new-{asset.name}"))
+
+
+def test_an_update_reaches_open_and_new_pages(browser: Browser, tmp_path: Path) -> None:
+    """BB-1482: a browser kept index.html, which names scripts that the update removed."""
+    build = tmp_path / "build"
+    shutil.copytree(REPO / "frontend/dist", build)
+    # The older a document is, the longer a browser keeps it without asking.
+    os.utime(build / "index.html", (0, 0))
+    context = browser.new_context()
+    open_tab = context.new_page()
+    with serve(tmp_path, build=build) as web_ui:
+        open_page(open_tab, web_ui)
+        rename_assets(build)
+
+        new_tab = context.new_page()
+        open_page(new_tab, web_ui)
+        assert "/assets/new-index-" in new_tab.content()
+
+        open_tab.get_by_role("link", name="Memory", exact=True).click()
+        expect(open_tab.get_by_role("heading", name="Memory", exact=True)).to_be_visible()
+        assert "/assets/new-index-" in open_tab.content()
+    context.close()

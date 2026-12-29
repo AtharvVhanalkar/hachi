@@ -69,6 +69,9 @@ The window says why, and **Show details** has the last lines that Hachi printed.
 
 - Hachi remembers with keyword search only.
   The model for search by meaning needs macOS 14 and would add about 112 MB.
+- The app has no presentations, headless browser, or web search with Tavily or WebRouter, and you can't add them to it.
+  To use one, install Hachi for the command line with that extra, such as `uv tool install 'hachi-og[presentations]'`, quit the app, and run `hachi serve`.
+  When you open the app again, it uses that Hachi.
 - `hachi upgrade` doesn't update the app.
   Replace it with a newer one.
 - The page is drawn at about 60 frames per second, also on a faster display.

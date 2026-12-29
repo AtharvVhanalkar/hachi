@@ -15,6 +15,7 @@
 // ============================================================
 
 import { apiGet, apiSend, USE_MOCKS } from '../client';
+import { dedupe } from '../dedupe';
 import { registerLoader } from '../live';
 import { useStore } from '../../store/store';
 import type { Run, FailedTask, FinishedTask, Routine, RoutineRun } from '../types';
@@ -345,12 +346,43 @@ function adaptDurableFinished(raw: GatewayRunStateView): FinishedTask | null {
 // shown, so on failure we clear the slice instead of leaving them in place.
 let _hasEverSucceeded = false;
 
-export async function loadWork(): Promise<void> {
+// Changes that the lists show before the gateway has answered them.
+let _changesStarted = 0;
+let _changesRunning = 0;
+
+/**
+ * Send a change that the lists already show, and then load them again.
+ *
+ * An answer to a load that overlaps the change can be from before it, so it isn't shown (BB-1484).
+ */
+async function sendShownChange(
+  method: 'PUT' | 'DELETE',
+  path: string,
+  body?: unknown,
+): Promise<void> {
+  _changesStarted += 1;
+  _changesRunning += 1;
+  try {
+    await apiSend<unknown>(method, path, body);
+  } finally {
+    _changesRunning -= 1;
+    void loadWork();
+  }
+}
+
+/** Load the lists of the Work page. After a change, this waits for a load from before it. */
+export function loadWork(): Promise<void> {
+  return dedupe('work', _loadWorkImpl);
+}
+
+async function _loadWorkImpl(): Promise<void> {
   if (USE_MOCKS) {
     // Keep the seeded fixtures, but mark the screen loaded as the live path does (BB-197).
     useStore.getState().setLoaded('work');
     return;
   }
+  const changesBefore = _changesStarted;
+  const isOverlapped = _changesRunning > 0;
   try {
     const [rawJobs, rawFailed, rawSchedules, rawRuns] = await Promise.all([
       apiGet<GatewayJob[]>('/jobs/active'),
@@ -358,6 +390,7 @@ export async function loadWork(): Promise<void> {
       apiGet<GatewaySchedulesResponse>('/schedules'),
       apiGet<GatewayRunsResponse>('/runs', { limit: 100 }),
     ]);
+    if (isOverlapped || changesBefore !== _changesStarted) return;
 
     const failed: FailedTask[] = (rawFailed ?? []).map(adaptJobFailure);
     const routines: Routine[] = (rawSchedules?.schedules ?? []).map(adaptSchedule);
@@ -424,7 +457,7 @@ export async function pauseRoutineLive(numericId: number): Promise<void> {
   const enabled = routine ? !routine.paused : true;
 
   try {
-    await apiSend<unknown>('PUT', `/schedules/${scheduleId}/enabled`, { enabled });
+    await sendShownChange('PUT', `/schedules/${scheduleId}/enabled`, { enabled });
   } catch {
     // Revert the optimistic update on failure.
     // Network errors surface the reconnecting banner via client.ts callback.
@@ -456,7 +489,7 @@ export async function deleteRoutineLive(numericId: number): Promise<void> {
   if (!scheduleId) return; // fixture: optimistic removal was enough
 
   try {
-    await apiSend<unknown>('DELETE', `/schedules/${scheduleId}`);
+    await sendShownChange('DELETE', `/schedules/${scheduleId}`);
   } catch {
     // Revert on failure.
     // Network errors surface the reconnecting banner via client.ts callback.

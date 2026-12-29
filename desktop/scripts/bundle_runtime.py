@@ -43,6 +43,8 @@ AD_HOC = "-"
 # The app is read-only, so you can't add an extra later. `desktop/README.md` says why these.
 EXTRAS = ("files",)
 EXTRA_MODULES = ("docx", "openpyxl", "pypdf")
+# Hachi looks for this file, so that it doesn't suggest a command that adds an extra (BB-1483).
+MARKER = "hachi-desktop-app.txt"
 
 # What neither Hachi nor its dependencies import. `desktop/README.md` says how that was checked.
 UNNEEDED = (
@@ -150,6 +152,11 @@ def remove_unneeded(root: Path) -> None:
         if path != python:
             path.unlink()
     python.rename(programs / "python3")
+
+
+def mark_runtime(root: Path) -> None:
+    """Leave the file by which Hachi recognizes that it runs from the desktop app."""
+    (root / MARKER).write_text("This Python belongs to the desktop app of Hachi.\n")
 
 
 def compile_sources(root: Path) -> None:
@@ -311,6 +318,7 @@ def build(wheel: Path | None) -> None:
         root = install_python(folder)
         install_hachi(root, wheel, folder)
         remove_unneeded(root)
+        mark_runtime(root)
         compile_sources(root)
         if RUNTIME.exists():
             shutil.rmtree(RUNTIME)

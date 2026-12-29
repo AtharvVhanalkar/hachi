@@ -74,6 +74,7 @@ You can't add an extra to the app later, because it is read-only.
 So the runtime has the `files` extra, with which Hachi reads PDF and Office files, although `install.sh` leaves it out.
 The `memory` extra isn't in it: it would add about 112 MB, and its ONNX Runtime needs macOS 14, while the app runs on macOS 13.
 Without it, memory works with keyword search.
+`hachi-desktop-app.txt` in the runtime tells Hachi that it runs from the app, so that it doesn't suggest a command that adds an extra.
 
 `UNNEEDED` in the script lists what is removed: the parts of Python for building, for Tcl/Tk, and for installing packages.
 No module that Hachi can reach imports them.
