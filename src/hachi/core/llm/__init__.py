@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         TokenUsage,
         ToolCall,
         UnconfiguredLLMClient,
+        close_llm_client,
         create_llm_client,
         resolve_available_models,
     )
@@ -171,6 +172,7 @@ _EXPORTS = {
     "ToolCall": "_client",
     "UnconfiguredLLMClient": "_client",
     "_OPENAI_COMPAT_PRESETS": "_client",
+    "close_llm_client": "_client",
     "create_llm_client": "_client",
     "resolve_available_models": "_client",
     "CostSnapshot": "_cost",
@@ -257,6 +259,7 @@ __all__ = [
     "chat_model",
     "clamp_nonnegative_cost_delta",
     "classify_turn_capability",
+    "close_llm_client",
     "count_to_last_question",
     "create_llm_client",
     "current_stops",

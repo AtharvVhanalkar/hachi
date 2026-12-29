@@ -11494,6 +11494,18 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
 - Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
 
+### BB-1458: `ModelRouter` rebuilt HTTP clients every turn instead of pooling with credential-aware invalidation
+
+- Symptom: `ModelRouter.new_turn()` forced `_build_client()` to construct fresh HTTP clients on every turn, discarding TLS keep-alive pools, and closing a session left pooled clients open.
+- Root cause: `ModelRouter` had no persistent raw-client pool decoupled from `_sticky`, and no production shutdown path closed it.
+  A pool keyed only by `(provider, model_id, max_tokens, timeout)` could also keep serving a stale API key after rotation or leak open transports.
+- Fix: `RouterClientPool` in `src/hachi/core/llm/_routing/_client_pool.py` stores `(credential_fingerprint, client)` entries.
+  The fingerprint hashes provider identity, endpoint, credential references, resolved key, and headers through the shared `resolve_provider_credentials` helper.
+  The pool rebuilds and closes stale clients when credentials or the endpoint change, and `apply_snapshot()` and `ModelRouter.close()` close and clear it.
+  `ExecutionLoop.shutdown()` closes the router, and closing a `ResilientClient` removes its pooled raw clients.
+- Avoid: Keep raw LLM client connection pools alive across `ModelRouter.new_turn()`, include credential and endpoint identity in pool lookups so rotated keys take effect immediately, and close and forget dropped clients whenever the pool evicts or clears them.
+- Locked by: `tests/test_router_client_pool.py` and `tests/test_agent_session_shutdown.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
