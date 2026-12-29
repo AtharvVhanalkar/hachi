@@ -3046,7 +3046,7 @@ With no terminal and no provider key, `hachi serve` ended before the web UI coul
 Decided.
 [ADR-0013](architecture/adr/0013-build-the-desktop-app-with-tauri.md) adds a desktop app in `desktop/`, built with version 2 of Tauri.
 It shows the web UI from the gateway, so it has no features of its own, and it starts, watches, and stops the gateway for you.
-macOS comes first.
+It runs on macOS first.
 `hachi serve --no-require-key` starts without a provider key, and the web UI's setup asks for it.
 This lifts the desktop app from the list of things that are out of scope; mobile apps stay on it.
 
