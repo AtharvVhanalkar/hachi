@@ -27,10 +27,11 @@ The gateway and the web UI don't know that the app exists.
 
 1. The window opens at once with a page of the app, `desktop/pages/starting.html`.
 2. `Supervisor::start` looks at port 8787:
-   - A gateway answers: the app uses it.
+   - A gateway answers: the app uses it, if the process belongs to you.
+     A program of another user, or one behind a tunnel, could pretend to be Hachi and would get your token.
    - Another program holds the port: the app waits five seconds, in case it is a gateway that is closing, and then says so.
    - Nothing is there: the app starts `hachi serve --no-require-key` and waits until it answers.
-3. The app reads the token from the places where the gateway looks for it: `HACHI_GATEWAY_API_TOKEN`, `HACHI_GATEWAY_API_TOKEN_FILE`, and `~/.hachi/gateway-token`.
+3. The app reads the token from the places where the gateway looks for it: `HACHI_GATEWAY_API_TOKEN` and `HACHI_GATEWAY_API_TOKEN_FILE`, in the environment or in the `.env` file of Hachi's settings folder, and `~/.hachi/gateway-token`.
    It asks the gateway whether it accepts the token.
 4. The window loads `http://127.0.0.1:8787/#token=...`.
    The page stores the token for the window and takes it out of the address, as it does for `hachi serve --open`.
@@ -57,8 +58,9 @@ Two gateways on the same data would both run your routines, so there is only eve
 |:--|:--|
 | A gateway already runs | The app uses it, and leaves it running when you quit. |
 | The gateway crashes | The app starts it again, up to three times a minute. The web UI reconnects without a reload. |
+| A gateway that the app only uses ends | The app gives the background service 12 seconds to come back, and then starts its own. |
 | It keeps crashing | The window says so, with the last output. |
-| You close the window | On macOS, the app and the gateway go on, so your routines still run. WebKit frees the page. |
+| You close the window | On macOS, the app and the gateway go on, so your routines still run. WebKit frees the page. When you open the window again, the app looks for the gateway first. |
 | You quit | The gateway gets 15 seconds to save its sessions. |
 | The app crashes | The gateway goes on. The next start finds it through `gateway.pid`, uses it, and stops it when you quit. |
 
@@ -71,8 +73,8 @@ The page in the window holds the gateway's token, so the app limits what can loa
 
 | Address | Where it opens |
 |:--|:--|
-| The gateway, at `127.0.0.1` and its port | the window |
-| A file from a conversation (`blob:` of the gateway) | a window of its own |
+| The gateway, at `127.0.0.1` and its port | the window, or your browser if the page asks for a new window |
+| A file from a conversation (`blob:` of the gateway) | a window of its own, without scripts; what WebKit can't show goes to your downloads folder |
 | Any other web page, `mailto:`, `tel:` | your browser, or the program for it |
 | Everything else, such as `file:` or `javascript:` | nowhere |
 
@@ -99,6 +101,7 @@ When you sign in again to an account that is already connected, nothing changes 
 | Zoom, history, reload, print | Menu items, because a webview has none. |
 | Find in page | A small bar in `desktop/src/scripts/find.js`. |
 | Spell check while you type | A setting that a webview starts without. |
+| Work while the window is minimized | WebKit would pause the page after some minutes, and Hachi couldn't tell you about an approval. The app turns that off, which needs macOS 14. |
 | A page whose process macOS ended | The app loads it again. |
 
 ## Files
