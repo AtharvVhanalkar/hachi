@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -149,6 +150,12 @@ def get_jarvis_status() -> JarvisStatusResponse:
     )
 
 
+def _archive_version(archive: Path) -> tuple[int, ...]:
+    """Return the version in an archive's name, or an empty tuple when it has no number."""
+    match = re.match(r"hachi-desktop-helper-v(\d+(?:\.\d+)*)", archive.name)
+    return tuple(int(part) for part in match[1].split(".")) if match else ()
+
+
 def _find_local_archive() -> Path | None:
     env_archive = read_env("HACHI_JARVIS_ARCHIVE_PATH")
     if env_archive:
@@ -163,9 +170,10 @@ def _find_local_archive() -> Path | None:
     for root in search_roots:
         if not root.is_dir():
             continue
-        archives = sorted(root.glob("hachi-desktop-helper-v*-macos-arm64.tar.gz"), reverse=True)
-        if archives:
-            return archives[0]
+        archives = root.glob("hachi-desktop-helper-v*-macos-arm64.tar.gz")
+        newest = max(archives, key=_archive_version, default=None)
+        if newest is not None:
+            return newest
     return None
 
 

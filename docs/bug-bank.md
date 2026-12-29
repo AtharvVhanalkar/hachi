@@ -11495,6 +11495,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When a schema copies the output of another program, compare its fields with what that program prints, because Pydantic drops unknown fields without an error.
 - Locked by: `tests/unit/gateway/test_jarvis_bridge.py`.
 
+### BB-1456: Reinstalling the desktop helper could install an older release
+
+- Symptom: With archives of 1.9.1 and 1.47.2 in the releases folder, the install stream used 1.9.1.
+- Root cause: `_find_local_archive` sorted the file names as text, and "9" sorts after "4".
+- Fix: It compares the version in each name as a tuple of integers.
+- Avoid: Compare versions as numbers, never as text.
+- Locked by: `test_install_uses_the_newest_local_release` in `tests/unit/gateway/test_jarvis_bridge.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

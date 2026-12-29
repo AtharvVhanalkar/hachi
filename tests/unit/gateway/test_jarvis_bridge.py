@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -80,3 +81,38 @@ def test_permissions_route_opens_the_input_monitoring_settings(
     assert reply.status_code == 200
     assert reply.json() == _ONLY_INPUT_MONITORING_MISSING
     assert helper.calls == [["permissions", "--open-settings", "input_monitoring"]]
+
+
+def _add_release(home: Path, name: str) -> None:
+    """Add an empty archive, so that an install reads its name and then stops."""
+    releases = home / ".local" / "share" / "hachi" / "releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(releases / name, "w:gz"):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("versions", "newest"),
+    [
+        (["1.9.1", "1.47.2", "1.10.0"], "1.47.2"),
+        (["1.47.2", "1.47.10"], "1.47.10"),
+        (["2.0", "1.47.2"], "2.0"),
+        (["nightly", "1.1.0"], "1.1.0"),
+    ],
+)
+def test_install_uses_the_newest_local_release(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    versions: list[str],
+    newest: str,
+) -> None:
+    """BB-1456: versions compare as numbers, so 1.47.2 is newer than 1.9.1."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for version in versions:
+        _add_release(tmp_path, f"hachi-desktop-helper-v{version}-macos-arm64.tar.gz")
+
+    events = client.post("/jarvis/install/stream", json={}).text
+
+    assert f"Using verified local package hachi-desktop-helper-v{newest}-macos" in events
