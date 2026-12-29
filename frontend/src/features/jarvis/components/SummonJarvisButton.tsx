@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
-import { isMac } from '../../../lib/ui/platform';
 import { useStore } from '../../../lib/store/store';
+import { isMac } from '../../../lib/ui/platform';
 import { loadJarvisStatus } from '../data';
 import styles from './SummonJarvisButton.module.css';
 
@@ -27,8 +27,20 @@ export function SummonJarvisButton({ onBeforeOpen }: SummonJarvisButtonProps) {
   if (!macClient) return null;
   if (status && !status.supported) return null;
 
-  const ready = Boolean(status?.installed && status.permissions.all_required_granted);
-  const installed = Boolean(status?.installed);
+  const isReady = Boolean(status?.installed && status.permissions.all_required_granted);
+  let label = 'Summon Jarvis';
+  let name = label;
+  let progress = '';
+  if (isReady) {
+    label = 'Jarvis';
+    name = 'Jarvis on watch';
+    progress = 'on watch';
+  } else if (status?.installed) {
+    // "Summon Jarvis" and the progress together are wider than the sidebar.
+    label = 'Jarvis';
+    name = 'Summon Jarvis, finish setup';
+    progress = 'finish setup';
+  }
 
   const handleClick = () => {
     onBeforeOpen?.();
@@ -38,41 +50,28 @@ export function SummonJarvisButton({ onBeforeOpen }: SummonJarvisButtonProps) {
   return (
     <button
       type="button"
-      className={ready ? styles.buttonReady : styles.button}
+      className={styles.button}
+      data-ready={isReady || undefined}
       onClick={handleClick}
-      aria-label={ready ? 'Jarvis on watch' : 'Summon Jarvis'}
+      aria-label={name}
     >
-      <span className={styles.orbGlyph} aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.2" opacity="0.85" />
-          <ellipse
-            cx="12"
-            cy="12"
-            rx="4.5"
-            ry="9"
-            stroke="currentColor"
-            strokeWidth="1"
-            opacity="0.7"
-          />
-          <ellipse
-            cx="12"
-            cy="12"
-            rx="9"
-            ry="4.2"
-            stroke="currentColor"
-            strokeWidth="1"
-            opacity="0.7"
-          />
+      <span className={styles.icon} aria-hidden="true">
+        <svg
+          viewBox="0 0 24 24"
+          width="18"
+          height="18"
+          fill="none"
+          stroke="currentColor"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="9" />
+          <ellipse cx="12" cy="12" rx="4.5" ry="9" />
+          <ellipse cx="12" cy="12" rx="9" ry="4.2" />
           <circle cx="12" cy="12" r="2.2" fill="currentColor" />
         </svg>
       </span>
-      <span className={styles.copy}>
-        <span className={styles.label}>{ready ? 'Jarvis' : 'Summon Jarvis'}</span>
-        <span className={styles.meta}>
-          {ready ? 'on watch' : installed ? 'finish setup' : 'macOS desktop use'}
-        </span>
-      </span>
-      <span className={ready ? styles.dotReady : styles.dotIdle} aria-hidden="true" />
+      <span className={styles.label}>{label}</span>
+      {progress && <span className={styles.progress}>{progress}</span>}
     </button>
   );
 }
