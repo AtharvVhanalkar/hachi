@@ -39,7 +39,9 @@ from hachi.core.llm import (
     limit_first_answer,
     pause,
     pictures_are_required,
+    read_wait,
     require_pictures,
+    waits_belong_to_caller,
     worth_waiting_for,
 )
 
@@ -292,6 +294,16 @@ class HealthRecorder:
 # ---------------------------------------------------------------------------
 
 
+def _wait_before_retry(exc: Exception, policy: RetryPolicy, attempt: int) -> float:
+    """Return the seconds to wait before retry, honoring Retry-After when present."""
+    if not waits_belong_to_caller() and (asked := read_wait(exc)) is not None:
+        if asked == math.inf:
+            raise exc
+        return asked
+    base_wait = policy.backoff_base_s * (2 ** (attempt - 1))
+    return base_wait * random.uniform(0.5, 1.5) if base_wait > 0.0 else 0.0  # noqa: S311 - retry jitter, not crypto
+
+
 def resilient_call(
     fn: Callable[[], T],
     policy: RetryPolicy,
@@ -334,8 +346,7 @@ def resilient_call(
             recorder.record_failure(exc)
             if not _is_transient(exc) or attempt >= policy.max_attempts:
                 raise
-            base_wait = policy.backoff_base_s * (2 ** (attempt - 1))
-            wait = base_wait * random.uniform(0.5, 1.5) if base_wait > 0.0 else 0.0  # noqa: S311 - retry jitter, not crypto
+            wait = _wait_before_retry(exc, policy, attempt)
             logger.debug(
                 "resilient_call: attempt %d/%d failed (%s); retrying in %.2fs",
                 attempt,

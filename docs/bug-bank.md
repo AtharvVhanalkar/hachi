@@ -11514,6 +11514,18 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
 - Locked by: `tests/test_backup_and_jobs_db_migration.py`.
 
+### BB-1456: HTTP 400 prompt overflows crashed turns, bad active token budgets raised `ValueError`, and `resilient_call` ignored `Retry-After`
+
+- Symptom: A model that answered an HTTP 400 or 413 prompt-too-long error ended the turn before Hachi compacted the history and retried.
+  OpenAI-compatible servers put the reason only in the response body.
+  `resilient_call` ignored the `Retry-After` header, and `HACHI_MAX_ACTIVE_TOKENS=24k` ended startup with Python's `ValueError`.
+- Root cause: The loop had no overflow-recovery path, its detector read only the exception text, `resilient_call` used only its own backoff, and `MemoryManager` passed the variable straight to `int()`.
+- Fix: `is_context_overflow_error` and `generate_with_overflow_recovery` in `src/hachi/core/agent/_retry_policy.py` inspect the exception, structured error body, and response body, then compact once and retry.
+  `MemoryManager.force_compact_for_overflow` in `src/hachi/core/memory/_overflow_compaction.py` shortens the middle of a history, keeps the running request (BB-466), and leaves client-owned histories whole.
+  `resilient_call` waits for `read_wait`, and `parse_active_token_budget` rejects an unusable `HACHI_MAX_ACTIVE_TOKENS` value with a `ConfigError` that names the variable and value.
+- Avoid: Read the provider error body before classifying a 400 or 413 as fatal, keep the running request when compacting for overflow, never shorten a `/v1/chat/completions` history, honor `Retry-After` in retries, and validate environment integers with a message that names the variable.
+- Locked by: `tests/test_context_budget_overflow_and_retry.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
