@@ -18,8 +18,14 @@ beforeEach(async () => {
   isLoud = false;
   drawFrame = undefined;
   stopRecorder.mockReset();
+  let isFirst = true;
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-    drawFrame = callback;
+    if (isFirst) {
+      isFirst = false;
+      callback(now); // WebKit can draw before React has rendered (BB-1485).
+    } else {
+      drawFrame = callback;
+    }
     return 1;
   });
   vi.stubGlobal('cancelAnimationFrame', () => {
@@ -78,7 +84,9 @@ afterEach(() => {
 
 function nextFrame(after: number) {
   now += after;
-  drawFrame?.(now);
+  const draw = drawFrame;
+  drawFrame = undefined;
+  draw?.(now);
 }
 
 /** Speak, then be quiet, and return how long it takes until the utterance is finished. */

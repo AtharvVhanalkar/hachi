@@ -11681,6 +11681,16 @@ The agent pays far more attention to a comment beside the function than to a doc
   Look at a page on the screen after you change how it is loaded.
 - Locked by: `the_window_says_that_hachi_starts` in `desktop/tests/native/hands.rs` and `going_back_from_the_first_page_stays_in_the_web_ui` in `desktop/tests/native/navigation.rs`.
 
+### BB-1485: Hands-free voice could stop hearing you, most of all in the desktop app
+
+- Symptom: "Continuous" in the voice menu stayed at "Listening…" and never sent what you said.
+  In Playwright's WebKit it happened in every run, and Chromium was fast enough.
+- Root cause: The loop in `ContinuousVoice.tsx` that waits for silence ends when the phase isn't "listening", and reads the phase from a ref that an effect sets.
+  WebKit drew the first frame before React had run the effect, so the loop ended at once.
+- Fix: `startGatewayListening` sets the ref itself, before it asks for the first frame.
+- Avoid: Don't let a callback read a ref that only a later render brings up to date.
+- Locked by: `frontend/src/features/conversation/components/ContinuousVoice.silence.test.tsx`, and `test_a_hands_free_conversation_hears_answers_and_ends` in `tests/e2e/web_ui/test_voice.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
