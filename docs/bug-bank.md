@@ -11458,17 +11458,6 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
 
-### BB-1456: HTTP 400 prompt overflows crashed turns, bad active token budgets raised `ValueError`, and `resilient_call` ignored `Retry-After`
-
-- Symptom: A model that answered an HTTP 400 or 413 prompt-too-long error ended the turn before Hachi compacted the history and retried.
-  OpenAI-compatible servers put the reason only in the response body.
-  `resilient_call` ignored the `Retry-After` header, and `HACHI_MAX_ACTIVE_TOKENS=24k` ended startup with Python's `ValueError`.
-- Root cause: The loop had no overflow-recovery path, its detector read only the exception text, `resilient_call` used only its own backoff, and `MemoryManager` passed the variable straight to `int()`.
-- Fix: `is_context_overflow_error` and `generate_with_overflow_recovery` in `src/hachi/core/agent/_retry_policy.py` inspect the exception, structured error body, and response body, then compact once and retry.
-  `MemoryManager.force_compact_for_overflow` in `src/hachi/core/memory/_overflow_compaction.py` shortens the middle of a history, keeps the running request (BB-466), and leaves client-owned histories whole.
-  `resilient_call` waits for `read_wait`, and `parse_active_token_budget` rejects an unusable `HACHI_MAX_ACTIVE_TOKENS` value with a `ConfigError` that names the variable and value.
-- Avoid: Read the provider error body before classifying a 400 or 413 as fatal, keep the running request when compacting for overflow, never shorten a `/v1/chat/completions` history, honor `Retry-After` in retries, and validate environment integers with a message that names the variable.
-- Locked by: `tests/test_context_budget_overflow_and_retry.py`.
 ### BB-1452: Tasks that waited for an event never went on
 
 - Symptom: A durable run suspended on `WaitKind.EVENT` never woke when its event was published.
@@ -11504,6 +11493,18 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: `scripts/measure_turn.py` registers every core tool and reads the shipped `brain.og`, and `tests/test_measure_turn.py` and `tests/test_core_tool_cost_guard.py` share `OFFLINE_BASELINE_TOKENS` with a 10 percent tolerance.
 - Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
 - Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
+
+### BB-1456: HTTP 400 prompt overflows crashed turns, bad active token budgets raised `ValueError`, and `resilient_call` ignored `Retry-After`
+
+- Symptom: A model that answered an HTTP 400 or 413 prompt-too-long error ended the turn before Hachi compacted the history and retried.
+  OpenAI-compatible servers put the reason only in the response body.
+  `resilient_call` ignored the `Retry-After` header, and `HACHI_MAX_ACTIVE_TOKENS=24k` ended startup with Python's `ValueError`.
+- Root cause: The loop had no overflow-recovery path, its detector read only the exception text, `resilient_call` used only its own backoff, and `MemoryManager` passed the variable straight to `int()`.
+- Fix: `is_context_overflow_error` and `generate_with_overflow_recovery` in `src/hachi/core/agent/_retry_policy.py` inspect the exception, structured error body, and response body, then compact once and retry.
+  `MemoryManager.force_compact_for_overflow` in `src/hachi/core/memory/_overflow_compaction.py` shortens the middle of a history, keeps the running request (BB-466), and leaves client-owned histories whole.
+  `resilient_call` waits for `read_wait`, and `parse_active_token_budget` rejects an unusable `HACHI_MAX_ACTIVE_TOKENS` value with a `ConfigError` that names the variable and value.
+- Avoid: Read the provider error body before classifying a 400 or 413 as fatal, keep the running request when compacting for overflow, never shorten a `/v1/chat/completions` history, honor `Retry-After` in retries, and validate environment integers with a message that names the variable.
+- Locked by: `tests/test_context_budget_overflow_and_retry.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
