@@ -65,6 +65,7 @@ _SERVE_DEFAULT_HOST = "127.0.0.1"
 _SERVE_DEFAULT_PORT = 8787
 _SERVE_DEFAULT_NO_FRONTEND = False
 _SERVE_DEFAULT_OPEN_BROWSER = False
+_SERVE_DEFAULT_REQUIRE_KEY = True
 
 #: Setting this stops Hachi from opening a browser, for a machine with no display.
 _BROWSER_OPT_OUT = "HACHI_NO_BROWSER"
@@ -180,6 +181,11 @@ def serve(
         "--open/--no-open",
         help="Open the web UI in your browser once the gateway answers readiness.",
     ),
+    require_key: bool = typer.Option(
+        _SERVE_DEFAULT_REQUIRE_KEY,
+        "--require-key/--no-require-key",
+        help="Stop when the provider's API key is missing, or start and let the web UI ask for it.",
+    ),
 ) -> None:
     """Start the Hachi gateway AND serve the pre-built web frontend in one command.
 
@@ -195,6 +201,7 @@ def serve(
         hachi serve --open     # and open it in the browser once it is ready
 
     Use ``hachi gateway`` if you want the backend API without the frontend.
+    The desktop app passes ``--no-require-key``, because it has no terminal to ask in.
     """
     _mark_oauth_non_interactive()
 
@@ -212,7 +219,7 @@ def serve(
 
     ensure_workspace()
     _apply_quick_setup_if_needed()
-    if not _pre_flight_check():
+    if require_key and not _pre_flight_check():
         raise typer.Exit(1)
     stop_if_database_damaged()
 
