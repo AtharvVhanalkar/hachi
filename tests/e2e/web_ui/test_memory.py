@@ -34,10 +34,6 @@ def stored_texts(memory: dict) -> list[str]:
 @pytest.fixture(autouse=True)
 def _forget_everything(web_ui: ServedWebUi) -> None:
     with web_ui.api() as api:
-        # Without a conversation, the gateway neither shows nor takes facts. The last test here
-        # is about that.
-        body = {"client_id": "test", "surface": "web", "protocol_version": "1.0"}
-        api.post("/sessions", json=body).raise_for_status()
         for group in web_ui.read("/memory")["groups"]:
             for fact in group["facts"]:
                 api.delete(f"/memory/facts/{fact['id']}").raise_for_status()
@@ -233,7 +229,7 @@ def test_facts_are_still_there_after_a_restart(browser: Browser, tmp_path: Path)
         assert stored_texts(before.read("/memory")) == ["The cat is called Miso"]
 
     page = browser.new_context().new_page()
-    with serve(tmp_path, relayed=True) as web_ui:
+    with serve(tmp_path) as web_ui:
         open_page(page, web_ui, "/memory")
         expect(page.get_by_text("The cat is called Miso", exact=True)).to_be_visible()
     page.context.close()

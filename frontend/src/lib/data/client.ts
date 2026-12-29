@@ -25,6 +25,8 @@
 // always behave as mock regardless of this flag; see DATA_GAPS below.
 // ============================================================
 
+import { noteChange } from './dedupe';
+
 const env = import.meta.env as Record<string, string | undefined>;
 
 /** Base path/origin for every gateway call. Defaults to the proxied `/api`. */
@@ -260,6 +262,14 @@ interface RequestOptions {
 }
 
 async function request<T>(method: string, path: string, opts?: RequestOptions): Promise<T> {
+  try {
+    return await send<T>(method, path, opts);
+  } finally {
+    if (method !== 'GET') noteChange();
+  }
+}
+
+async function send<T>(method: string, path: string, opts?: RequestOptions): Promise<T> {
   const headers = authHeaders(
     opts?.body !== undefined ? { 'Content-Type': 'application/json' } : opts?.headers,
   );

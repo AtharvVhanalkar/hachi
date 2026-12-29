@@ -11622,6 +11622,54 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Don't compare scroll positions without a tolerance.
 - Locked by: `frontend/src/features/conversation/useFollowOutput.test.tsx`.
 
+### BB-1476: Stored facts were missing until the first conversation after a start
+
+- Symptom: After each start of the gateway, the Memory page said "Nothing remembered yet." although facts were stored, "Ask memory anything" found nothing, and "Add a fact" failed with "no active session".
+- Root cause: `get_memory`, `get_memory_recall`, and `add_memory_fact` of the in-process runtime used the memory of an open conversation, and answered as if there were no memory when none was open.
+- Fix: `RestingMemory` in `src/hachi/cli/gateway_runtime/_resting_memory.py` opens the memory files once, over the same index, until a conversation starts.
+- Avoid: Don't answer with an empty list when what holds the data isn't there yet; open the data itself.
+- Locked by: `tests/integration/test_memory_without_a_conversation.py`, and `test_facts_are_still_there_after_a_restart` in `tests/e2e/web_ui/test_memory.py`.
+
+### BB-1477: A reload after a change showed what was there before it
+
+- Symptom: "Undo" right after deleting a fact saved it again, but the page didn't show it.
+  A safety level saved while the settings were still loading jumped back to the old one, with "Saved, but a stricter safety level still applies."
+- Root cause: `dedupe` in `frontend/src/lib/data/dedupe.ts`, and the copy of it in `loadMemory`, gave a reload the request that was already running, which the gateway had answered before the change.
+- Fix: `client.ts` tells `dedupe` about each request that can change something.
+  A load that comes after a change waits for the running one to end, and then asks again.
+- Avoid: Share a running request only with callers that come before the next change, and use `dedupe` instead of a promise of your own.
+- Locked by: `frontend/src/lib/data/dedupe.test.ts`, and `test_a_quick_undo_shows_the_fact_again` in `tests/e2e/web_ui/test_memory.py`.
+
+### BB-1479: "Test connection" for Telegram never found the token
+
+- Symptom: With a bot token saved in Integrations, "Test connection" said "No Telegram bot token stored."
+  A Tavily key saved with `hachi set tavily_api_key=...` got the same answer.
+- Root cause: The web UI saves the token as `apikey.telegram.telegram_bot_token`, and the probe read only `telegram_bot_token` (as in BB-14).
+  The Tavily probe knew both names, but the vault raises `ValueError` for a missing one, which ended the search at the first name.
+- Fix: `_resolve_secret` in `src/hachi/gateway/connector_credentials.py` builds both names from the connector and the field, and goes on after a missing one.
+- Avoid: Let a fake vault raise `ValueError` for a missing credential, as `CredentialVault.get_token` does, and test a reader with what the real writer stored.
+- Locked by: `tests/unit/gateway/test_connector_credentials_service.py`.
+
+### BB-1480: An approval request could stay hidden in the web chat
+
+- Symptom: On macOS 26, a request for approval, or the last words of a reply, could be missing in the web chat until the next event came.
+  A page that was opened while a request waited could miss it too.
+- Root cause: When several HTTP chunks of a `fetch` arrive together, WebKit 26 can give the page only the first one until more data comes.
+  `session_event_stream` sent each event as a chunk of its own, and the first events a few milliseconds after `: connected`.
+- Fix: It sends all events that it found at once as one chunk, and lets at least `_BUSY_PAUSE_SECONDS` pass between two chunks.
+- Avoid: Send what belongs together in one chunk, and don't send a chunk right after another one.
+- Locked by: `test_events_that_are_there_together_are_one_chunk_and_the_cursor_follows_them` and `test_no_chunk_follows_right_after_another` in `tests/unit/gateway/test_session_stream.py`, and `tests/e2e/web_ui/test_approvals.py`, which runs in that WebKit.
+
+### BB-1478: A change made after five quiet seconds was sometimes lost
+
+- Symptom: Now and then, saving something in the desktop app or Safari failed with "Load failed", although the gateway was running.
+  In Playwright's WebKit, 25 of 360 writes failed that left about 5 seconds after the last answer.
+- Root cause: uvicorn closes a connection after 5 idle seconds.
+  WebKit sent the write on it at the same moment, and doesn't send a write again.
+- Fix: `_KEEP_ALIVE_SECONDS` in `src/hachi/gateway/_startup.py` is 600, so the browser closes an idle connection first.
+- Avoid: Let the client close idle connections: keep the server's limit above the longest one of any browser.
+- Locked by: `tests/unit/gateway/test_idle_connections.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

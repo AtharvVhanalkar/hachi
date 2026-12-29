@@ -27,7 +27,9 @@ if TYPE_CHECKING:
     from hachi.gateway.session_view import SessionView
 
 # How long a stream lets events gather after it woke up. Text arrives in small pieces, and a
-# browser draws the whole message again for each batch.
+# browser draws the whole message again for each batch. It is also the least time between two
+# chunks: of those that arrive together, WebKit 26 can give the page only the first one until
+# more data comes, which hid approval requests (BB-1480).
 _BUSY_PAUSE_SECONDS = 0.033
 
 
@@ -99,7 +101,7 @@ async def session_event_stream(
 
     While there is nothing new, the stream waits for up to ``poll_interval``. The session's
     bell wakes it when an event is recorded, and then it pauses for a moment after each look
-    at the log, so that quick text arrives in batches.
+    at the log, so that quick text arrives in batches. Each batch is one chunk.
 
     With a *view*, each poll finds the session anew, because a client opens the stream of a
     saved conversation before the message that resumes it, under another id.
@@ -109,6 +111,7 @@ async def session_event_stream(
     cursor, idle, was_woken = window.after, 0, False
     live_id: str | None = session_id
     yield ": connected\n\n"
+    await asyncio.sleep(_BUSY_PAUSE_SECONDS)
     session_ids = {session_id, await anyio.to_thread.run_sync(source.gateway_id)}
     with turns.bell(session_ids) as bell:
         while True:
@@ -126,10 +129,11 @@ async def session_event_stream(
                 # so it ends with an event instead of an error.
                 yield "event: closed\ndata: {}\n\n"
                 break
-            for event in batch.get("events", []):
-                cursor, idle = event["sequence"], 0
-                yield _format(event)
-            if batch.get("events") or was_woken:
+            events = batch.get("events", [])
+            if events:
+                cursor, idle = events[-1]["sequence"], 0
+                yield "".join(map(_format, events))
+            if events or was_woken:
                 was_woken = False
                 await asyncio.sleep(_BUSY_PAUSE_SECONDS)
                 continue
@@ -140,6 +144,7 @@ async def session_event_stream(
             if is_idle and idle + 1 >= window.max_idle_cycles:
                 break
             yield ": keepalive\n\n"
+            await asyncio.sleep(_BUSY_PAUSE_SECONDS)
             was_woken = await _wait(bell, window.poll_interval)
             idle += is_idle and not was_woken
 

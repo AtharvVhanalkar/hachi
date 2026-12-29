@@ -18,7 +18,6 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.e2e.web_ui.relay import start_relay
 from tests.integration.model_server import DECOY_KEYS, ModelServer, configure
 
 REPO = Path(__file__).parents[3]
@@ -51,9 +50,7 @@ class Answer:
     """What the model streams to one chat request."""
 
     text: str = "Noted."
-    # With this, the model goes on writing words after the text until it is set. Silence would
-    # not do: Playwright's WebKit holds back all but the first of the HTTP chunks that arrive
-    # together, until more arrive. The webview of the desktop app shows them all.
+    # With this, the model goes on writing words after the text until it is set.
     end: threading.Event | None = None
     call: dict[str, Any] | None = None  # A tool call, in place of the text.
     status: int = 200
@@ -117,33 +114,23 @@ class ServedWebUi:
         return httpx.Client(base_url=self.url, headers=headers, timeout=60)
 
 
-# Runs `hachi` with the folder in the first argument as the build of the web UI. It also keeps
-# idle connections open for longer than uvicorn's 5 seconds. WebKit loses a change that it sends
-# at the very moment when the gateway closes one, so a test would fail now and then.
+# Runs `hachi` with the folder in the first argument as the build of the web UI.
 _HACHI = """
 import sys
 from pathlib import Path
-import uvicorn
 import hachi.webui
 build = Path(sys.argv.pop(1))
 hachi.webui.resolve_frontend_dist = lambda *_args, **_options: build
-start = uvicorn.Config.__init__
-def start_patiently(self, *args, **options):
-    start(self, *args, **{**options, "timeout_keep_alive": 600})
-uvicorn.Config.__init__ = start_patiently
 from hachi.cli.main import app
 app()
 """
 
 
 @contextmanager
-def serve(
-    home: Path, port: int | None = None, build: Path | None = None, relayed: bool = False
-) -> Iterator[ServedWebUi]:
+def serve(home: Path, port: int | None = None, build: Path | None = None) -> Iterator[ServedWebUi]:
     """Run `hachi serve` with *home* as its home until the block ends.
 
-    It serves the web UI in *build*, or else the one that `npm run build` made. Playwright's
-    engines need it *relayed*.
+    It serves the web UI in *build*, or else the one that `npm run build` made.
     """
     model = ModelServer()
     threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -174,17 +161,11 @@ def serve(
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
-    relay = None
     try:
         web_ui = ServedWebUi(f"http://127.0.0.1:{port}", home, model, process)
         _wait_until_ready(web_ui)
-        if relayed:
-            relay = start_relay(port)
-            web_ui.url = f"http://127.0.0.1:{relay.getsockname()[1]}"
         yield web_ui
     finally:
-        if relay:
-            relay.close()
         process.terminate()
         try:
             process.wait(20)

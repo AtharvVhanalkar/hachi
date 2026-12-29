@@ -155,7 +155,7 @@ def test_the_dark_mode_switch_follows_the_system(page: Page, web_ui: ServedWebUi
 
 def test_the_first_visit_offers_a_tour(browser: Browser, tmp_path: Path) -> None:
     page = browser.new_context().new_page()
-    with serve(tmp_path, relayed=True) as web_ui:
+    with serve(tmp_path) as web_ui:
         open_page(page, web_ui)
         web_ui.answers[:] = [Answer("Welcome to the tour.")]
 

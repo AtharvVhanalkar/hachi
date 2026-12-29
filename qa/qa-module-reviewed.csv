@@ -772,3 +772,5 @@ tests/e2e/test_gateway_web_ui.py,Core Runtime & Lifecycle
 tests/integration/test_encrypted_model_calls.py,LLM & Providers
 tests/unit/core/llm/test_shared_tls.py,LLM & Providers
 tests/integration/test_connections_at_the_end.py,LLM & Providers
+tests/integration/test_memory_without_a_conversation.py,Memory & Context
+tests/unit/gateway/test_idle_connections.py,API & Gateway
