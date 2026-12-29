@@ -9,7 +9,8 @@ There is no download yet, so you build it from a checkout.
 ## The first start
 
 Open Hachi.
-If no provider is set up yet, open **Settings**, then **Run setup**, and enter a key.
+If Hachi has no provider that can answer, its setup opens and asks for a key.
+You can close it and come back later through **Settings**, **Run setup**.
 
 The app uses the same settings, conversations, and memory as `hachi` in the terminal.
 If Hachi already runs on this computer, such as with `hachi serve` or as a background service, the app uses that one.
