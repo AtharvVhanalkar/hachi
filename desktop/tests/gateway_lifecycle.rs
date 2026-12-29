@@ -19,7 +19,8 @@ use hachi_desktop::gateway::{
 };
 use tempfile::TempDir;
 
-const PATIENCE: Duration = Duration::from_secs(20);
+/// The app gives a service manager 12 seconds to start its service again.
+const PATIENCE: Duration = Duration::from_secs(40);
 
 struct World {
     folder: TempDir,
@@ -79,10 +80,15 @@ impl World {
 
     /// Start a gateway that the app doesn't know, as the background service does.
     fn start_service(&self) -> Child {
+        let environment = self.environment.lock().unwrap().clone();
+        self.start_service_with(environment)
+    }
+
+    fn start_service_with(&self, environment: Environment) -> Child {
         let service = Command::new("python3")
             .arg(fake_gateway())
             .args(["serve", "--port", &self.port.to_string()])
-            .envs(self.environment.lock().unwrap().clone())
+            .envs(environment)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -110,9 +116,11 @@ impl World {
 
 /// Return a port that no other test gets, and that the OS never gives to a connection.
 fn next_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(21_000);
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Two test runs can go on at once, such as in two worktrees.
+    let first = 10_000 + u16::try_from(std::process::id() % 1_000).unwrap() * 20;
     loop {
-        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
         // Listening on it to find out would leave it open in programs that other tests start.
         if identify_occupant(port) == Occupant::Nothing {
             return port;
@@ -173,6 +181,64 @@ fn a_gateway_that_was_already_there_is_used_and_left_running() {
     assert_eq!(world.starts().len(), 1);
     service.kill().unwrap();
     service.wait().unwrap();
+}
+
+#[test]
+fn a_gateway_that_was_already_there_is_replaced_when_it_ends() {
+    let world = World::new();
+    let mut service = world.start_service();
+    let (supervisor, lost) = world.supervisor();
+    supervisor.start().unwrap();
+
+    service.kill().unwrap();
+    service.wait().unwrap();
+    wait_until("the app has started its own gateway", || {
+        world.starts().len() == 2 && world.answers()
+    });
+    supervisor.stop();
+
+    world.wait_until_free();
+    assert!(lost.try_recv().is_err());
+}
+
+#[test]
+fn a_gateway_that_takes_the_port_during_a_restart_is_used() {
+    let world = World::new();
+    let (supervisor, lost) = world.supervisor();
+    supervisor.start().unwrap();
+    // From now on, only the gateway that the test starts itself can work.
+    let environment = world.environment.lock().unwrap().clone();
+    world.set("FAKE_DELAY", "2");
+
+    kill(&world.starts()[0]);
+    wait_until("the restart has begun", || world.starts().len() == 2);
+    let mut service = world.start_service_with(environment);
+
+    // It answers all along: the app has to notice that its own gateway lost the port.
+    supervisor.start().unwrap();
+    assert!(lost.recv_timeout(Duration::from_secs(4)).is_err());
+    supervisor.stop();
+    assert!(world.answers());
+    service.kill().unwrap();
+    service.wait().unwrap();
+}
+
+#[test]
+fn starting_twice_at_once_starts_one_gateway() {
+    let world = World::new();
+    let (supervisor, _lost) = world.supervisor();
+
+    let starts: Vec<_> = (0..4)
+        .map(|_| {
+            let supervisor = Arc::clone(&supervisor);
+            thread::spawn(move || supervisor.start().is_ok())
+        })
+        .collect();
+
+    assert!(starts.into_iter().all(|start| start.join().unwrap()));
+    assert_eq!(world.starts().len(), 1);
+    supervisor.stop();
+    world.wait_until_free();
 }
 
 #[test]

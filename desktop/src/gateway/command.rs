@@ -38,8 +38,11 @@ pub fn find_hachi(
     .flatten()
     .find(|path| path.is_file());
     if let Some(program) = python {
-        // -I keeps Python from importing a module that lies in the working directory.
-        let arguments = ["-I", "-m", "hachi"].map(str::to_owned).to_vec();
+        // -I keeps Python from importing a module that lies in the working directory, and from
+        // reading its own environment variables, so UTF-8 has to be asked for here.
+        let arguments = ["-I", "-X", "utf8", "-m", "hachi"]
+            .map(str::to_owned)
+            .to_vec();
         return Some(HachiCommand { program, arguments });
     }
     let name = if cfg!(windows) { "hachi.exe" } else { "hachi" };

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use super::probe::find_own_listeners;
 use super::process::{self, ProcessRecord};
 use super::{Environment, HachiCommand, Occupant, identify_occupant};
 
@@ -17,6 +18,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const START_POLL: Duration = Duration::from_millis(25);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_POLL: Duration = Duration::from_millis(200);
+/// How long a service manager takes to start its service again. launchd waits ten seconds.
+const RETURN_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
@@ -82,11 +85,16 @@ pub struct SupervisorOptions {
 pub struct Supervisor {
     options: SupervisorOptions,
     state: Mutex<State>,
+    /// Held while a gateway is looked for or started, so that this never happens twice at once.
+    connecting: Mutex<()>,
 }
 
 #[derive(Default)]
 struct State {
+    /// The gateway that the app has to stop.
     owned: Option<u32>,
+    /// The gateway whose end is waited for.
+    watched: Option<u32>,
     is_stopping: bool,
     restarts: Vec<Instant>,
 }
@@ -97,6 +105,7 @@ impl Supervisor {
         Arc::new(Self {
             options,
             state: Mutex::default(),
+            connecting: Mutex::default(),
         })
     }
 
@@ -107,12 +116,39 @@ impl Supervisor {
 
     /// Use the gateway on the port, or start one, and wait until it answers.
     pub fn start(self: &Arc<Self>) -> Result<RunningGateway, StartError> {
+        let _turn = lock(&self.connecting);
+        self.connect()
+    }
+
+    /// Stop the gateway if the app started it, and wait until its sessions are saved.
+    pub fn stop(&self) {
+        let owned = {
+            let mut state = lock(&self.state);
+            state.is_stopping = true;
+            state.owned.take()
+        };
+        // Another program can have the number of a gateway that has ended.
+        if owned.is_some() && owned == self.options.record.find_running() {
+            owned.into_iter().for_each(process::stop);
+        }
+        if owned.is_some() {
+            self.options.record.clear();
+        }
+    }
+
+    /// Return the end of what the gateway printed, to explain a failed start.
+    pub fn last_output(&self) -> String {
+        const MAX_LINES: usize = 30;
+        let output = fs::read(&self.options.output).unwrap_or_default();
+        let text = String::from_utf8_lossy(&output);
+        let lines: Vec<&str> = text.trim().lines().collect();
+        lines[lines.len().saturating_sub(MAX_LINES)..].join("\n")
+    }
+
+    fn connect(self: &Arc<Self>) -> Result<RunningGateway, StartError> {
         match self.identify_settled_occupant() {
             Occupant::AnotherProgram => Err(StartError::PortTaken(self.options.port)),
-            Occupant::Hachi { serves_web_ui } => {
-                self.state().owned = self.options.record.find_running();
-                Ok(RunningGateway { serves_web_ui })
-            }
+            Occupant::Hachi { serves_web_ui } => self.adopt(serves_web_ui),
             Occupant::Nothing => self.spawn(),
         }
     }
@@ -129,26 +165,26 @@ impl Supervisor {
         }
     }
 
-    /// Stop the gateway if the app started it, and wait until its sessions are saved.
-    pub fn stop(&self) {
-        let owned = {
-            let mut state = self.state();
-            state.is_stopping = true;
-            state.owned.take()
-        };
-        if let Some(pid) = owned {
-            process::stop(pid);
-            self.options.record.clear();
+    /// Use a gateway that already runs, unless it belongs to somebody else.
+    fn adopt(self: &Arc<Self>, serves_web_ui: bool) -> Result<RunningGateway, StartError> {
+        if let Some(listeners) = find_own_listeners(self.options.port) {
+            let pid = *listeners
+                .first()
+                .ok_or(StartError::PortTaken(self.options.port))?;
+            let is_new = {
+                let mut state = lock(&self.state);
+                state.owned = self.options.record.find_running();
+                state.watched.replace(pid) != Some(pid)
+            };
+            if is_new {
+                let supervisor = Arc::clone(self);
+                thread::spawn(move || {
+                    process::wait_for_end(pid);
+                    supervisor.recover(pid, RETURN_TIMEOUT);
+                });
+            }
         }
-    }
-
-    /// Return the end of what the gateway printed, to explain a failed start.
-    pub fn last_output(&self) -> String {
-        const MAX_LINES: usize = 30;
-        let output = fs::read(&self.options.output).unwrap_or_default();
-        let text = String::from_utf8_lossy(&output);
-        let lines: Vec<&str> = text.trim().lines().collect();
-        lines[lines.len().saturating_sub(MAX_LINES)..].join("\n")
+        Ok(RunningGateway { serves_web_ui })
     }
 
     fn spawn(self: &Arc<Self>) -> Result<RunningGateway, StartError> {
@@ -165,38 +201,60 @@ impl Supervisor {
             ])
             .env_clear()
             .envs(environment)
-            .envs([("NO_COLOR", "1"), ("PYTHONUTF8", "1")])
+            .env("NO_COLOR", "1")
             .current_dir(&self.options.working_directory)
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
             .spawn()?;
-        if !self.take_ownership(child.id()) {
+        let pid = child.id();
+        if !self.take_ownership(pid) {
             // The app quit while the gateway was being started.
-            child.kill()?;
-            child.wait()?;
+            end(&mut child)?;
             return Err(StartError::TooSlow);
         }
-        self.options.record.write(child.id())?;
-        let gateway = self.wait_until_it_answers(&mut child)?;
-        let supervisor = Arc::clone(self);
-        thread::spawn(move || supervisor.watch(child));
-        Ok(gateway)
+        let result = self.wait_until_it_answers(&mut child);
+        let is_running = matches!(child.try_wait(), Ok(None));
+        let listens = find_own_listeners(self.options.port).is_none_or(|pids| pids.contains(&pid));
+        if result.is_ok() && is_running && listens {
+            lock(&self.state).watched = Some(pid);
+            let supervisor = Arc::clone(self);
+            thread::spawn(move || {
+                match child.wait() {
+                    Ok(status) => log::info!("The gateway ended ({status})"),
+                    Err(error) => log::error!("Could not wait for the gateway: {error}"),
+                }
+                supervisor.recover(pid, Duration::ZERO);
+            });
+            return result;
+        }
+        let status = end(&mut child);
+        self.forget_owned();
+        // Another gateway, such as the background service, can take the port meanwhile.
+        if let Occupant::Hachi { serves_web_ui } = identify_occupant(self.options.port) {
+            return self.adopt(serves_web_ui);
+        }
+        // It can also answer once and end before anybody looks again.
+        result.and(Err(StartError::Ended(status?)))
     }
 
     fn take_ownership(&self, pid: u32) -> bool {
-        let mut state = self.state();
-        if !state.is_stopping {
-            state.owned = Some(pid);
+        let mut state = lock(&self.state);
+        if state.is_stopping {
+            return false;
         }
-        !state.is_stopping
+        state.owned = Some(pid);
+        if let Err(error) = self.options.record.write(pid) {
+            // It only matters if the app crashes.
+            log::error!("Could not note the gateway's process: {error}");
+        }
+        true
     }
 
     fn wait_until_it_answers(&self, child: &mut Child) -> Result<RunningGateway, StartError> {
         let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
-                self.forget_owned();
                 return Err(StartError::Ended(status));
             }
             if let Occupant::Hachi { serves_web_ui } = identify_occupant(self.options.port) {
@@ -204,35 +262,39 @@ impl Supervisor {
             }
             thread::sleep(START_POLL);
         }
-        child.kill()?;
-        child.wait()?;
-        self.forget_owned();
         Err(StartError::TooSlow)
     }
 
-    /// Wait for the gateway to end, and start it again unless the app asked it to.
+    /// Get a gateway again after the one with the number `pid` has ended.
     ///
+    /// A service manager starts its service again by itself, so that one gets `patience` first.
     /// The web UI reconnects by itself, so the window doesn't need to load again.
-    fn watch(self: Arc<Self>, mut child: Child) {
-        match child.wait() {
-            Ok(status) => log::info!("The gateway ended ({status})"),
-            Err(error) => log::error!("Could not wait for the gateway: {error}"),
-        }
-        if self.state().is_stopping {
-            return;
+    fn recover(self: &Arc<Self>, pid: u32, patience: Duration) {
+        let _turn = lock(&self.connecting);
+        {
+            let mut state = lock(&self.state);
+            if state.is_stopping || state.watched != Some(pid) {
+                return;
+            }
+            state.watched = None;
         }
         self.forget_owned();
-        if let Err(error) = self.restart()
-            && !self.state().is_stopping
+        let deadline = Instant::now() + patience;
+        while Instant::now() < deadline && identify_occupant(self.options.port) == Occupant::Nothing
+        {
+            thread::sleep(SETTLE_POLL);
+        }
+        if let Err(error) = self.reconnect()
+            && !lock(&self.state).is_stopping
         {
             (self.options.on_lost)(error);
         }
     }
 
-    /// Start the gateway again, and once more if it ends before it answers.
-    fn restart(self: &Arc<Self>) -> Result<RunningGateway, StartError> {
+    /// Connect again, and once more if a gateway ends before it answers.
+    fn reconnect(self: &Arc<Self>) -> Result<RunningGateway, StartError> {
         while self.may_restart() {
-            match self.spawn() {
+            match self.connect() {
                 Err(StartError::Ended(status)) => {
                     log::warn!("The gateway ended while it was starting again ({status})");
                 }
@@ -243,21 +305,27 @@ impl Supervisor {
     }
 
     fn may_restart(&self) -> bool {
-        let mut state = self.state();
+        let mut state = lock(&self.state);
         state
             .restarts
             .retain(|time| time.elapsed() < RESTART_WINDOW);
         state.restarts.push(Instant::now());
-        state.restarts.len() <= MAX_RESTARTS
+        !state.is_stopping && state.restarts.len() <= MAX_RESTARTS
     }
 
     fn forget_owned(&self) {
-        self.state().owned = None;
+        lock(&self.state).owned = None;
         self.options.record.clear();
     }
+}
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        // No code panics while it holds the lock, and the state is valid at each step.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+/// End a gateway that nobody uses yet, so it has nothing to save.
+fn end(child: &mut Child) -> io::Result<ExitStatus> {
+    child.kill()?;
+    child.wait()
+}
+
+/// No code panics while it holds one of these locks, and the state is valid at each step.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
