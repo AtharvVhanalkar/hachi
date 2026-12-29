@@ -11458,13 +11458,6 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: When you filter a page after fetching it, keep fetching until the filtered list is long enough.
 - Locked by: `tests/unit/integrations/test_github_issue_listing.py`.
 
-### BB-1455: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
-
-- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Root cause: `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
-- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
-- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
-- Locked by: `tests/test_backup_and_jobs_db_migration.py`.
 ### BB-1452: Tasks that waited for an event never went on
 
 - Symptom: A durable run suspended on `WaitKind.EVENT` never woke when its event was published.
@@ -11500,6 +11493,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: `scripts/measure_turn.py` registers every core tool and reads the shipped `brain.og`, and `tests/test_measure_turn.py` and `tests/test_core_tool_cost_guard.py` share `OFFLINE_BASELINE_TOKENS` with a 10 percent tolerance.
 - Avoid: If a check has its own list of what it covers, compare that list with the real one in a test.
 - Locked by: `test_every_core_tool_is_counted` in `tests/test_measure_turn.py`.
+
+### BB-1459: `hachi backup` omitted durable stores and `jobs.db` drifted from `HachiPaths`
+
+- Symptom: `jobs.db` resolved through `PlatformDirs("hachi", "opengigantic")` instead of `HachiPaths` (`appauthor=False`), splitting the queue path from other state databases (especially on Windows), and `hachi backup`/`restore` omitted `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Root cause: `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py` built a separate `PlatformDirs("hachi", "opengigantic")` path instead of calling `get_hachi_paths()`, and `src/hachi/cli/commands/backup.py` backed up only `sessions.db`, memory, and two config files.
+- Fix: added `jobs_db`, `runs_db`, and `legacy_jobs_db_candidates()` on `HachiPaths` in `src/hachi/core/config/_paths.py`; added one-time WAL-checkpointed migration (`migrate_legacy_jobs_db`) and unified default resolution in `src/hachi/jobs/queue/_sqlite.py`, `src/hachi/cli/commands/jobs.py`, and `src/hachi/cli/damaged_databases.py`; and extended `hachi backup`/`restore` in `src/hachi/cli/commands/backup.py` with online SQLite snapshots and atomic restores for `runs.db`, `jobs.db`, `files.db`, `blobs/`, `schedules.json`, `skills/`, and `brain.og`.
+- Avoid: resolve every SQLite database path through `get_hachi_paths()`, migrate existing legacy paths before creating an empty database at the new location, and keep `hachi backup`/`restore` aligned with all durable stores.
+- Locked by: `tests/test_backup_and_jobs_db_migration.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

@@ -25,7 +25,7 @@ _INCOMPLETE_BACKUP = ".incomplete"
 
 
 def _hot_backup_sqlite(source: Path, dest: Path) -> None:
-    """Create a consistent SQLite snapshot using the online backup API (BB-1455)."""
+    """Create a consistent SQLite snapshot using the online backup API (BB-1459)."""
     src_conn = sqlite3.connect(str(source), timeout=10)
     try:
         dest_conn = sqlite3.connect(str(dest), timeout=10)
