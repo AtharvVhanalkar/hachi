@@ -62,3 +62,6 @@ They are medians with the range of the trials, in MB.
 | App with all of WebKit | 167.8 (167.1 to 174.9) | 144.8 (142.7 to 159.3) |
 
 The app has used the second way since then.
+The second column is from before BB-1481 was fixed: the start page didn't load yet, so the app may need more than this now.
+One start after the fix still had a single page process, which is where the saving comes from.
+The budgets for idle come from the same trials.
