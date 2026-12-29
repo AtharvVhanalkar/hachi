@@ -59,6 +59,7 @@ htmlcov/
 *.html
 !frontend/index.html
 !desktop/pages/*.html
+!desktop/icons/*.png
 
 # ==========================================
 # Environment & Secrets
