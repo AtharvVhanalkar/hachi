@@ -11486,6 +11486,16 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Give parallel delegation the same scope, lease, schema, and status wiring as single delegation, and never save a fact for a stopped sub-agent.
 - Locked by: `tests/test_cancellation_and_subagent_isolation.py` (including `test_delegate_parallel_tasks_propagates_skill_engine_and_lease_manager`, which asserts `shared_info` is visible and `orch_only` is hidden), `tests/test_parallel_delegation.py::test_schema_structure`, and `tests/test_og_rbac.py::test_register_delegation_tools_passes_engine`.
 
+### BB-1460: The gateway kept loading all trusted certificates, and its memory grew with each turn
+
+- Symptom: The gateway's memory grew by 40 to 50 MB over 150 turns.
+- Root cause: Each turn builds about three model clients, and httpx loads every trusted certificate authority into a new TLS context for each one.
+  A client sits in a reference cycle, so its context stays until Python's cyclic garbage collector runs.
+- Fix: `choose_verification` in `src/hachi/core/llm/_shared_tls.py` gives the clients one context for each version of the certificate file.
+  The context ignores httpcore's `set_alpn_protocols` before each connection, because OpenSSL frees the old list while another thread can be copying it.
+- Avoid: Don't build a TLS context for each client, and don't share one that a library still changes.
+- Locked by: `tests/integration/test_encrypted_model_calls.py` and `tests/unit/core/llm/test_shared_tls.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

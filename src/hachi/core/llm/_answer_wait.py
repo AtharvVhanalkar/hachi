@@ -30,6 +30,7 @@ from hachi.core.llm._request_credentials import (
     without_secrets,
 )
 from hachi.core.llm._request_log import log_request
+from hachi.core.llm._shared_tls import choose_verification
 from hachi.core.llm._stop_signal import ModelCallStoppedError, make_stoppable
 
 if TYPE_CHECKING:
@@ -135,7 +136,7 @@ class ModelHttpClient(httpx.Client):
             first_answer_seconds: The attribute of the same name.
         """
         # The Anthropic SDK's client follows redirects, unless it is told not to (BB-656).
-        super().__init__(timeout=limits, follow_redirects=False)
+        super().__init__(timeout=limits, follow_redirects=False, verify=choose_verification())
         make_stoppable(self)
         self.first_answer_seconds = first_answer_seconds
 

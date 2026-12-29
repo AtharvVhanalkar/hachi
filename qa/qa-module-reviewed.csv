@@ -761,3 +761,5 @@ tests/unit/tools/test_advice_about_times.py,Files & Workspace
 tests/unit/tools/test_one_number_in_two_columns.py,Files & Workspace
 tests/integration/test_calls_between_providers.py,LLM & Providers
 tests/e2e/test_serve_without_key.py,Configuration & Onboarding
+tests/integration/test_encrypted_model_calls.py,LLM & Providers
+tests/unit/core/llm/test_shared_tls.py,LLM & Providers
