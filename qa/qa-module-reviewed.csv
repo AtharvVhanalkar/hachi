@@ -764,3 +764,6 @@ tests/e2e/test_serve_without_key.py,Configuration & Onboarding
 tests/unit/gateway/test_jarvis_bridge.py,API & Gateway
 tests/integration/test_service_updates.py,Core Runtime & Lifecycle
 tests/e2e/test_gateway_web_ui.py,Core Runtime & Lifecycle
+tests/integration/test_encrypted_model_calls.py,LLM & Providers
+tests/unit/core/llm/test_shared_tls.py,LLM & Providers
+tests/integration/test_connections_at_the_end.py,LLM & Providers

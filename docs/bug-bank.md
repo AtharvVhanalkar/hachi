@@ -11536,6 +11536,33 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: `DaemonInstaller` restarts the unit on Linux, and on Windows ends and runs a task that was already there.
 - Avoid: After you replace the file of a service, restart the service.
 - Locked by: `tests/integration/test_service_updates.py`.
+### BB-1460: The gateway kept loading all trusted certificates, and its memory grew with each turn
+
+- Symptom: The gateway's memory grew by 40 to 50 MB over 150 turns.
+- Root cause: Each turn builds about three model clients, and httpx loads every trusted certificate authority into a new TLS context for each one.
+  A client sits in a reference cycle, so its context stays until Python's cyclic garbage collector runs.
+- Fix: `choose_verification` in `src/hachi/core/llm/_shared_tls.py` gives the clients one context for each version of the certificate file.
+  The context ignores httpcore's `set_alpn_protocols` before each connection, because OpenSSL frees the old list while another thread can be copying it.
+- Avoid: Don't build a TLS context for each client, and don't share one that a library still changes.
+- Locked by: `tests/integration/test_encrypted_model_calls.py` and `tests/unit/core/llm/test_shared_tls.py`.
+
+### BB-1461: A session on Anthropic left its connections open when it ended
+
+- Symptom: The model's server still had one open connection for each turn of a session that had ended, until Python's cyclic garbage collector ran.
+- Root cause: `AnthropicClient` had no `close()`, and `AgentSession.shutdown` skips a client without one.
+  It also never closed the clients that `ModelRouter` builds for each turn.
+  The SDK's client sits in a reference cycle, so dropping it doesn't close its connection either.
+- Fix: `AnthropicClient` closes its HTTP client in `close()` and when nothing refers to it any more, and `AgentSession.shutdown` closes the router's clients too.
+- Avoid: Give every model client a `close()`, and check on the server's side that a session leaves no connection open.
+- Locked by: `tests/integration/test_connections_at_the_end.py`.
+
+### BB-1462: The end of a session broke an answer that another thread was still reading
+
+- Symptom: A streamed answer failed with `[Errno 9] Bad file descriptor` when its client was closed.
+- Root cause: `httpx.Client.close` closes connections that another thread reads, and the workers of all sessions can use a session's client for a job, such as its title.
+- Fix: `ModelHttpClient.close` waits for no one: when answers are still arriving, the last one closes the connections as it ends.
+- Avoid: Don't close a model client's connections under a thread that reads from them.
+- Locked by: `test_an_answer_that_still_arrives_is_read_to_its_end` in `tests/integration/test_connections_at_the_end.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
