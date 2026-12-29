@@ -4,7 +4,8 @@ The desktop app is Hachi in a window of its own.
 It has the same pages and features as the web UI of `hachi serve`, and starts Hachi for you.
 
 It runs on macOS 13 and later, on Apple silicon.
-There is no download yet, so you build it from a checkout.
+There is no download yet, so you [build it from a checkout](../../desktop/README.md#build-the-app-for-other-people).
+The app carries its own Python, so nothing else has to be installed.
 
 ## The first start
 
@@ -66,5 +67,9 @@ The window says why, and **Show details** has the last lines that Hachi printed.
 
 ## Differences from a browser
 
+- Hachi remembers with keyword search only.
+  The model for search by meaning needs macOS 14 and would add about 112 MB.
+- `hachi upgrade` doesn't update the app.
+  Replace it with a newer one.
 - The page is drawn at about 60 frames per second, also on a faster display.
 - The app is tested on macOS only.

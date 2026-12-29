@@ -8,7 +8,7 @@ They cover the Tauri app in `desktop`.
 ```bash
 cargo fmt                                                  # format
 cargo clippy --all-targets -- -D warnings                  # lint; must be clean
-cargo test                                                 # unit tests and tests with real processes
+cargo test                                                 # unit tests and tests with real processes, no windows
 npx -y @tauri-apps/cli@2.13.1 build --debug --bundles app  # a development app
 ```
 
@@ -29,3 +29,5 @@ Build the web UI first with `npm run build --prefix frontend`.
 - Keep `unsafe` in `src/webview`, with a `SAFETY` comment on each block.
 - Tests never use port 8787, your home folder, or your keychain.
 - Never let a test open the browser or a macOS permission prompt.
+- Ask before you run anything that opens the app's window, such as the tests with `--features window-tests` or `benchmarks/desktop`, and never in a loop.
+  The windows appear on the screen of the person who works there.
