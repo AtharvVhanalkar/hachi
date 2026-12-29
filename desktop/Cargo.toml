@@ -1,0 +1,41 @@
+[package]
+name = "hachi-desktop"
+version = "0.4.1"
+description = "Hachi in a desktop window"
+authors = ["Open Gigantic"]
+license = "Apache-2.0"
+repository = "https://github.com/OpenGigantic/hachi"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# The gateway listens on this computer only, so the client needs no TLS.
+ureq = { version = "3.6", default-features = false, features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
