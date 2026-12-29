@@ -40,6 +40,9 @@ ENTITLEMENTS = DESKTOP / "RuntimeEntitlements.plist"
 PYTHON_VERSION = "3.12.14"
 LIBRARY = f"lib/python{PYTHON_VERSION.rpartition('.')[0]}"
 AD_HOC = "-"
+# The app is read-only, so you can't add an extra later. `desktop/README.md` says why these.
+EXTRAS = ("files",)
+EXTRA_MODULES = ("docx", "openpyxl", "pypdf")
 
 # What neither Hachi nor its dependencies import. `desktop/README.md` says how that was checked.
 UNNEEDED = (
@@ -113,9 +116,11 @@ def install_python(folder: Path) -> Path:
 
 
 def install_hachi(root: Path, wheel: Path, folder: Path) -> None:
-    """Install the wheel with the dependency versions of ``uv.lock``, without extras."""
+    """Install the wheel and :data:`EXTRAS` with the versions of ``uv.lock``."""
     requirements = folder / "requirements.txt"
-    run(["uv", "export", "--locked", "--no-emit-project", "--output-file", requirements])
+    extras = [argument for extra in EXTRAS for argument in ("--extra", extra)]
+    export = ["uv", "export", "--locked", "--no-emit-project", *extras]
+    run([*export, "--output-file", requirements])
     config = json.loads((DESKTOP / "tauri.conf.json").read_text())
     oldest_macos = config["bundle"]["macOS"]["minimumSystemVersion"]
     environment = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": oldest_macos}
@@ -231,7 +236,8 @@ def verify_runtime(root: Path) -> None:
     Raises:
         BundleError: If Hachi doesn't start, or doesn't serve its web UI.
     """
-    hachi = [str(root / "bin/python3"), "-I", "-m", "hachi"]
+    python = [str(root / "bin/python3"), "-I", "-X", "utf8"]
+    hachi = [*python, "-m", "hachi"]
     with read_only(root), tempfile.TemporaryDirectory() as home:
         environment = {
             "HOME": home,
@@ -240,6 +246,7 @@ def verify_runtime(root: Path) -> None:
             "PATH": "/usr/bin:/bin",
         }
         print(run([*hachi, "--version"], environment).strip())
+        run([*python, "-c", f"import {', '.join(EXTRA_MODULES)}"], environment)
         _verify_gateway(hachi, environment, Path(home))
 
 
