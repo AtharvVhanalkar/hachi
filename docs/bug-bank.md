@@ -11681,6 +11681,17 @@ The agent pays far more attention to a comment beside the function than to a doc
   Look at a page on the screen after you change how it is loaded.
 - Locked by: `the_window_says_that_hachi_starts` in `desktop/tests/native/hands.rs` and `going_back_from_the_first_page_stays_in_the_web_ui` in `desktop/tests/native/navigation.rs`.
 
+### BB-1482: After an update, a page got index.html in place of a script
+
+- Symptom: A script or stylesheet that an update had removed was answered with 200 and the HTML of `index.html`.
+  Chromium could also go on opening the old version after an update, from a kept `index.html`.
+- Root cause: `_SPAStaticFiles` in `src/hachi/gateway/fastapi_app.py` answered every missing file outside the API with `index.html`.
+  `/` and the paths that fall back to `index.html` had no `Cache-Control` header, so a browser could keep the page for a time of its own choice.
+- Fix: A missing file under `assets/` is a 404, after which `PageError` loads the page again.
+  `index.html` is sent with `Cache-Control: no-cache`, also from `get_root` in `src/hachi/gateway/routes/system.py`.
+- Avoid: Fall back to `index.html` only for addresses of pages, and let a browser ask each time for the document that names the scripts.
+- Locked by: `tests/test_serve_frontend_routing.py`, and `test_an_update_reaches_open_and_new_pages` in `tests/e2e/web_ui/test_shell.py`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
