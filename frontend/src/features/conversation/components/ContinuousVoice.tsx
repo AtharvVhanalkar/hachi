@@ -331,6 +331,7 @@ export default function ContinuousVoice({
     };
     recorder.start(200);
 
+    phaseRef.current = 'listening'; // The first frame can come before React renders the phase.
     setPhase('listening');
     setErrorText(null);
     setStatusText('Listening…');

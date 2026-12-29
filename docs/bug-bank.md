@@ -11767,6 +11767,46 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Fix: The pattern matches only the whole name of a branch, also behind `origin/`, `heads/`, or `refs/heads/`.
 - Avoid: Compare whole branch names: `\b` in a pattern also matches inside a name with hyphens or slashes.
 - Locked by: `tests/unit/hooks/test_push_guard.py`.
+### BB-1485: Hands-free voice could stop hearing you, most of all in the desktop app
+
+- Symptom: "Continuous" in the voice menu stayed at "Listening…" and never sent what you said.
+  In Playwright's WebKit it happened in every run, and Chromium was fast enough.
+- Root cause: The loop in `ContinuousVoice.tsx` that waits for silence ends when the phase isn't "listening", and reads the phase from a ref that an effect sets.
+  WebKit drew the first frame before React had run the effect, so the loop ended at once.
+- Fix: `startGatewayListening` sets the ref itself, before it asks for the first frame.
+- Avoid: Don't let a callback read a ref that only a later render brings up to date.
+- Locked by: `frontend/src/features/conversation/components/ContinuousVoice.silence.test.tsx`, and `test_a_hands_free_conversation_hears_answers_and_ends` in `tests/e2e/web_ui/test_voice.py`.
+
+### BB-1486: A recording from the browser reached the speech server as a .wav file
+
+- Symptom: The speech server got a WebM recording under the name `….wav` and the type `audio/x-wav`.
+  A server that goes by the name can refuse it.
+- Root cause: Both engines record `audio/webm;codecs=opus`.
+  `_media_type_to_ext` in `src/hachi/core/providers/speech.py` knew only `audio/webm`, and took any other type for WAV.
+- Fix: It compares the type without its parameters.
+- Avoid: Cut off the parameters of a media type before you compare it.
+- Locked by: `test_a_recording_keeps_the_name_of_its_format` in `tests/integration/test_speech_provider.py`, and `test_what_you_say_while_you_hold_the_button_is_sent` in `tests/e2e/web_ui/test_voice.py`.
+
+### BB-1487: The card of a working Ollama said that the connection failed
+
+- Symptom: For an Ollama whose address ends in `/v1`, "Test connection" in the dialog said "Connected" and chats worked.
+  "Test" on the card of the same provider said "HTTP 404".
+- Root cause: `probe_provider` in `src/hachi/gateway/provider_admin.py` cut off the `/v1` before it asked for `/api/tags`, and `test_connection` didn't.
+- Fix: Both get the address from `normalized_probe_base_url`.
+- Avoid: Let every check of a server find its address through the same function.
+- Locked by: `test_the_connection_test_knows_each_address_of_ollama` in `tests/integration/test_provider_address.py`, and `test_a_local_ollama_is_tested_in_the_dialog_and_on_the_card` in `tests/e2e/web_ui/test_providers.py`.
+
+### BB-1488: No MCP server over sse could connect
+
+- Symptom: Adding a server with the transport `sse` took 5 seconds or more, and then it had no tools.
+  The log said "SSE reader error".
+- Root cause: `open_pinned_sse_stream` in `src/hachi/core/mcp/_remote_guard.py` returned the context manager of `httpx`, which has no `iter_lines`, instead of the response.
+  The stand-in in the unit test returned itself, so it hid this.
+  For an address that ends in `/sse`, as the form suggests, it also took the 404 at `/sse/sse` for the stream.
+- Fix: It returns the response too, and goes on to the next address after any status but 200.
+  Because Hachi now follows the address that the stream names for requests, `SseLineParser` ignores one on another server, which would get the headers with the key.
+- Avoid: Test a client of a protocol at least once against a server that listens on a port, not only against a fake of the HTTP library.
+- Locked by: `test_a_server_that_answers_on_a_stream_of_events_works` and `test_a_stream_cannot_send_the_key_to_another_server` in `tests/integration/test_mcp_servers_from_the_web_ui.py`, and `test_a_tool_of_a_remote_server_runs_in_a_conversation` in `tests/e2e/web_ui/test_remote_mcp.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

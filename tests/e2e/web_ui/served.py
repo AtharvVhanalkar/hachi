@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +22,9 @@ from tests.integration.model_server import DECOY_KEYS, ModelServer, configure
 
 REPO = Path(__file__).parents[3]
 TOKEN = "token-of-the-test"
+# A server that the gateway may call, because the address is public. It belongs to nobody any
+# more (RFC 7526), and each call to it ends at the stand-in that the gateway has as its proxy.
+PUBLIC_SERVER = "http://192.88.99.1/v1"
 _START_SECONDS = 60
 _WORD_SECONDS = 0.1
 _MOST_WORDS = 600
@@ -127,10 +130,16 @@ app()
 
 
 @contextmanager
-def serve(home: Path, port: int | None = None, build: Path | None = None) -> Iterator[ServedWebUi]:
+def serve(
+    home: Path,
+    port: int | None = None,
+    build: Path | None = None,
+    variables: Mapping[str, str] | None = None,
+) -> Iterator[ServedWebUi]:
     """Run `hachi serve` with *home* as its home until the block ends.
 
-    It serves the web UI in *build*, or else the one that `npm run build` made.
+    It serves the web UI in *build*, or else the one that `npm run build` made. The
+    environment variables in *variables* come on top of those that every test needs.
     """
     model = ModelServer()
     threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -149,6 +158,8 @@ def serve(home: Path, port: int | None = None, build: Path | None = None) -> Ite
         for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
             patch.setenv(name, model.url)
         patch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        for name, value in (variables or {}).items():
+            patch.setenv(name, value)
         configure(model)
         hachi = ["-c", _HACHI, str(build or REPO / "frontend/dist")]
         command = [sys.executable, *hachi, "serve", "--port", str(port)]
