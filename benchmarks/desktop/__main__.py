@@ -4,6 +4,7 @@ Usage:
     uv run python -m benchmarks.desktop                                 # everything
     uv run python -m benchmarks.desktop --parts app --most-turns 30     # about 3 minutes a trial
     uv run python -m benchmarks.desktop --output results.json
+    uv run python -m benchmarks.desktop --check                         # fail when over budget
 
 This runs on macOS only. It opens windows, which have to stay in view while it measures them, and
 your terminal needs the Accessibility permission to close and hide them. The app and the gateway
@@ -21,6 +22,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
+from benchmarks.desktop.budgets import BUDGETS, collect_figures, find_excesses
 from benchmarks.desktop.build import build_app
 from benchmarks.desktop.environment import read_environment
 from benchmarks.desktop.page import PageError
@@ -61,7 +63,11 @@ def main() -> int:
     )
     print(format_results(results))
     if options.output:
-        save_results(results, options.output)
+        save_results(results, BUDGETS, options.output)
+    if options.check:
+        excesses = find_excesses(collect_figures(results.app, results.soak), BUDGETS)
+        print("\n".join(excesses) or "Every figure is within its budget.")
+        return 1 if excesses else 0
     return 0
 
 
@@ -83,6 +89,7 @@ def _parse_arguments() -> argparse.Namespace:
     parser.add_argument("--rest-minutes", type=float, default=10, help="the soak's time at rest")
     parser.add_argument("--app", type=Path, help="measure this program instead of a new build")
     parser.add_argument("--output", type=Path, help="save the results as JSON")
+    parser.add_argument("--check", action="store_true", help="fail when a figure is over budget")
     return parser.parse_args()
 
 

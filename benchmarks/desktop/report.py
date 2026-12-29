@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from benchmarks.desktop.budgets import Budget
 from benchmarks.desktop.environment import Environment
 from benchmarks.desktop.figures import Spread
 from benchmarks.desktop.processes import Role
@@ -61,16 +62,17 @@ class Results:
     soak: Mapping[Role, Growth] | None
 
 
-def save_results(results: Results, path: Path) -> None:
-    """Write the results and how they were measured."""
+def save_results(results: Results, budgets: Sequence[Budget], path: Path) -> None:
+    """Write the results, how they were measured, and the budgets that apply to them."""
     document = {
         "schema_version": SCHEMA_VERSION,
-        **asdict(results.environment),
+        "environment": asdict(results.environment),
         "reproduce": f"uv run python -m benchmarks.desktop --output {path}",
         "method": METHOD,
         "app": asdict(results.app) if results.app else None,
         "chrome": asdict(results.chrome) if results.chrome else None,
         "soak": {role: asdict(growth) for role, growth in (results.soak or {}).items()},
+        "budgets": [asdict(budget) for budget in budgets],
     }
     path.write_text(json.dumps(_round(document), indent=2) + "\n", encoding="utf-8")
 
