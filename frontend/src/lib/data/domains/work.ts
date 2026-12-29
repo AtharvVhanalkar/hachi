@@ -300,6 +300,7 @@ function adaptDurableRun(raw: GatewayRunStateView): Run | null {
     owner: raw.wait_kind ?? 'runtime',
     when,
     problem: raw.detail || undefined,
+    sessionId: raw.session_id,
   };
 }
 

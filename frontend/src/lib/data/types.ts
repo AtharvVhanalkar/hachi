@@ -81,6 +81,8 @@ export interface Run {
   when?: string;
   steps?: RunStep[];
   problem?: string; // why the last attempt didn't finish it
+  /** The conversation that a durable run goes on in, by its gateway id or its saved id. */
+  sessionId?: string;
 }
 
 export interface RoutineRun {

@@ -499,7 +499,7 @@ function refreshAfterTurn(turnId: string | null): void {
 // 7a. The run screen, which shows the last task from this page
 // ============================================================
 
-/** The key of the message whose run the run screen shows. */
+/** The key of the message whose run the run screen shows, or null for a turn without one. */
 let _runKey: string | null = null;
 
 function isOfRun(
@@ -513,10 +513,12 @@ function isOfRun(
   );
 }
 
-function beginRun(text: string, requestId: string): void {
+function beginRun(text: string, requestId: string | null): void {
   _runKey = requestId;
   _textLineActive = false;
   const store = useStore.getState();
+  _costCumAtTurnStart = _lastKnownCumCost;
+  _spentAtTurnStart = store.spent;
   if (store.dataMode !== 'live') return;
   // Also clears runLines/runPack so the previous turn's entries don't persist.
   store.hydrate({
@@ -538,6 +540,12 @@ function beginRun(text: string, requestId: string): void {
   });
 }
 
+/** Show a task that goes on without a message on the run screen, and open its conversation. */
+export function watchTaskLive(sessionId: string, title: string): void {
+  if (!_conversation.followIfKnownAs(sessionId)) void switchSessionLive(sessionId);
+  beginRun(title, null);
+}
+
 /** Clear the finished run after a moment, unless another one has started. */
 function clearRunSoon(): void {
   const key = _runKey;
@@ -547,7 +555,7 @@ function clearRunSoon(): void {
 }
 
 /** End the run of a message whose request is answered, if no event has done so. */
-function endRun(requestId: string, notice?: string | null): void {
+export function endRun(requestId: string | null, notice?: string | null): void {
   if (requestId === _runKey) driveRunSlice('session.chat.completed', { notice });
 }
 
@@ -579,15 +587,13 @@ export async function startTaskLive(
   // M10: lazily request notification permission on first task (fire-and-forget)
   void ensureNotificationPermission();
   _hasChosen = true;
-  const { messages, spent } = useStore.getState();
+  const { messages } = useStore.getState();
   // A message that is sent again keeps its key, so the gateway doesn't run the turn twice.
   const requestId =
     messages.find((m) => m.id === hachiMsgId)?.replyTurn?.requestId ??
     buildTurnKey(_PAGE_NONCE, hachiMsgId);
   showMessages(transcript.awaitTurn(messages, hachiMsgId, requestId, attachmentIds));
   beginRun(text, requestId);
-  _costCumAtTurnStart = _lastKnownCumCost;
-  _spentAtTurnStart = spent;
   await deliver({ text, replyId: hachiMsgId, requestId, attachmentIds, turn }, true);
 }
 
