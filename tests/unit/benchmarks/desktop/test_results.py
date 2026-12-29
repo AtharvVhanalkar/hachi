@@ -56,9 +56,9 @@ def test_a_figure_over_its_budget_is_named_and_others_are_not() -> None:
 
 
 def test_a_second_page_process_is_over_the_budget() -> None:
-    page = RoleCost(mean_mb=58.0, peak_mb=60.0, processes=1, cpu_percent=0.3, wakeups_per_s=15)
+    page = RoleCost(mean_mb=56.0, peak_mb=58.0, processes=1, cpu_percent=0.3, wakeups_per_s=15)
     both = replace(page, mean_mb=78.0, processes=3)
-    gateway = RoleCost(110.0, 110.0, 1, cpu_percent=0.1, wakeups_per_s=20)
+    gateway = RoleCost(96.0, 96.0, 1, cpu_percent=0.1, wakeups_per_s=20)
 
     def check(content: RoleCost) -> list[str]:
         roles = {Role.CONTENT: content, Role.GATEWAY: gateway}
@@ -68,7 +68,7 @@ def test_a_second_page_process_is_over_the_budget() -> None:
 
     assert check(page) == []
     assert check(both) == [
-        "idle: content MB: 78.00 is over the budget of 65",
+        "idle: content MB: 78.00 is over the budget of 63",
         "idle: content processes: 3.00 is over the budget of 1",
     ]
 

@@ -48,20 +48,42 @@ uv run python -m benchmarks.desktop --output benchmarks/DESKTOP_BASELINE.json
 
 `benchmarks/desktop/budgets.py` holds the most that a figure may be, as the median of the trials.
 A limit is the highest of at least three trials plus 10%.
-Only the idle stage has limits so far.
+The stages after 100 and 300 turns, and the soak, have no limits yet.
 
-## Results so far
+## Results
 
-There is no complete run yet, and so no saved baseline.
-These are the figures at idle from 2026-12-29, on an Apple M5 Pro with macOS 27.4 that was busy with other work.
+These figures are from three trials on 2026-12-30, on an Apple M5 Pro with macOS 27.4 at commit `84fc6f9c`.
 They are medians with the range of the trials, in MB.
 
-| At idle | 3 trials, start page with an address of its own | 4 trials, start page written into the first page |
+| Stage | App with all of WebKit | Gateway |
 |:--|--:|--:|
-| Page | 78.8 (77.4 to 79.1) | 58.2 (57.3 to 58.5) |
-| App with all of WebKit | 167.8 (167.1 to 174.9) | 144.8 (142.7 to 159.3) |
+| Idle | 117 (115 to 118) | 96 (96 to 97) |
+| Every page visited | 154 (139 to 162) | 98 (97 to 98) |
+| 30 turns | 204 (179 to 223) | 109 (109 to 110) |
+| Idle after the turns | 203 (181 to 204) | 109 (109 to 110) |
+| Window closed | 37 (36 to 38) | 109 (108 to 109) |
+| Window opened again | 147 (147 to 153) | 108 (108 to 109) |
+| Window hidden | 145 (144 to 151) | 108 (108 to 109) |
 
-The app has used the second way since then.
-The second column is from before BB-1481 was fixed: the start page didn't load yet, so the app may need more than this now.
-One start after the fix still had a single page process, which is where the saving comes from.
-The budgets for idle come from the same trials.
+At idle, the app used 0.24% to 0.28% of one processor core.
+It took 3.8 seconds (2.7 to 7.3) until the web UI could be used, and 1.0 second (0.2 to 1.2) to open the closed window again.
+
+- The Mac was busy with other work, with a load of 15 to 39 on 15 cores.
+  That changes the times much more than the memory.
+- The trials ran one at a time, with the program outside its bundle, because macOS refused to start new bundles that night.
+- Chats of 100 and 300 turns, the soak, and Chrome were not measured.
+  So nothing is known yet about growth over many hours.
+
+### What made it smaller
+
+The app before these changes was measured on 2026-12-29, with three trials at idle and one after 30 turns.
+
+| | Before | Now |
+|:--|--:|--:|
+| App, idle | 168 | 117 |
+| App, 30 turns | 254 | 204 |
+| Gateway, 30 turns | 147 | 109 |
+
+- The web UI loads in the process of the start page, so WebKit keeps one page process instead of three.
+- The mascot rests when nothing happens, so its drawing takes less memory.
+- The gateway shares its certificates between connections, and closes those of a session that ended.

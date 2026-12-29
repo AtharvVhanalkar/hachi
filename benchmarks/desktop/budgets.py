@@ -19,16 +19,20 @@ class Budget:
 
 
 # A limit is the highest of at least three trials plus 10%, rounded up, because the load of the
-# computer moves a median less than that. A figure with fewer trials has no budget. Four trials at
-# idle gave 143-159 MB for the shell, 57-59 MB for the page, 110-112 MB for the gateway, and
-# 2.0-3.8% of a CPU core. The page's budget is the one that notices a second page process: the
-# shell also holds WebKit's drawing memory, which changes by more than such a process costs.
+# computer moves a median less than that. A figure with fewer trials has no budget. The three
+# trials are in docs/reference/desktop-benchmark.md. The page's budget at idle is the one that
+# notices a second page process: the shell also holds WebKit's drawing memory, which changes by
+# more than such a process costs.
 BUDGETS = (
-    Budget("idle: shell MB", 176),
-    Budget("idle: content MB", 65),
+    Budget("idle: shell MB", 130),
+    Budget("idle: content MB", 63),
     Budget("idle: content processes", 1),
-    Budget("idle: gateway MB", 124),
-    Budget("idle: shell CPU %", 4.3),
+    Budget("idle: gateway MB", 107),
+    Budget("idle: shell CPU %", 0.4),
+    Budget("30 turns: shell MB", 246),
+    Budget("30 turns: content MB", 137),
+    Budget("30 turns: gateway MB", 121),
+    Budget("window closed: shell MB", 42),
 )
 
 
