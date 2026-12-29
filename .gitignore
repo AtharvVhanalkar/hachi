@@ -58,6 +58,7 @@ htmlcov/
 *.gif
 *.html
 !frontend/index.html
+!desktop/pages/*.html
 
 # ==========================================
 # Environment & Secrets
@@ -91,6 +92,8 @@ settings.toml
 
 node_modules/
 frontend/.vite/
+desktop/target/
+desktop/gen/
 *.tsbuildinfo
 # Local QA metrics artifacts
 .qa/
