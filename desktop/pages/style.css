@@ -43,7 +43,8 @@ main {
   width: 100%;
 }
 
-img {
+img,
+svg {
   height: 72px;
   width: 72px;
 }

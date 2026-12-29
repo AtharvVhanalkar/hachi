@@ -17,6 +17,12 @@ const MIN_SIZE: (f64, f64) = (480.0, 560.0);
 /// The canvas color of each theme, so the window doesn't flash before its page is drawn.
 const CANVAS_LIGHT: Color = Color(0xfb, 0xf7, 0xef, 0xff);
 const CANVAS_DARK: Color = Color(0x16, 0x15, 0x1a, 0xff);
+const STARTING_PAGE: &str = include_str!("../../pages/starting.html");
+const STYLE: &str = include_str!("../../pages/style.css");
+const MARK: &str = include_str!("../../pages/mark.svg");
+/// Where the start page is written. The web UI then loads in the process that WebKit started for
+/// it, while a page with an address of its own would keep that process and need a second one.
+const BLANK: &str = "about:blank";
 /// The scheme of the "Try again" link on the problem page.
 const OWN_SCHEME: &str = "hachi-desktop";
 
@@ -120,14 +126,14 @@ impl MainWindow {
     }
 
     fn open(&self, app: &AppHandle) -> tauri::Result<()> {
-        let builder =
-            WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("starting.html".into()))
-                .title("Hachi")
-                .inner_size(SIZE.0, SIZE.1)
-                .min_inner_size(MIN_SIZE.0, MIN_SIZE.1)
-                .initialization_script(&self.scripts)
-                // The page takes dropped files itself, as in a browser.
-                .disable_drag_drop_handler();
+        let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(self.address()?))
+            .title("Hachi")
+            .inner_size(SIZE.0, SIZE.1)
+            .min_inner_size(MIN_SIZE.0, MIN_SIZE.1)
+            .initialization_script(starting_script())
+            .initialization_script(&self.scripts)
+            // The page takes dropped files itself, as in a browser.
+            .disable_drag_drop_handler();
         let handler = app.clone();
         let popups = self.popups.clone();
         let builder =
@@ -146,11 +152,7 @@ impl MainWindow {
         } else {
             CANVAS_LIGHT
         };
-        window.set_background_color(Some(canvas))?;
-        if !matches!(self.content(), Content::Starting) {
-            window.navigate(self.address()?)?;
-        }
-        Ok(())
+        window.set_background_color(Some(canvas))
     }
 
     fn content(&self) -> Content {
@@ -168,7 +170,7 @@ impl MainWindow {
         }
         // The app's own pages, and the frames of a page such as a preview.
         let is_local = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
-        if is_local || url.as_str() == "about:blank" {
+        if is_local || url.as_str() == BLANK {
             return true;
         }
         match choose_destination(url, &self.gateway) {
@@ -190,9 +192,7 @@ impl MainWindow {
         };
         let own = Url::parse(own).map_err(tauri::Error::InvalidUrl)?;
         Ok(match self.content() {
-            Content::Starting => own
-                .join("starting.html")
-                .map_err(tauri::Error::InvalidUrl)?,
+            Content::Starting => Url::parse(BLANK).map_err(tauri::Error::InvalidUrl)?,
             Content::Problem { reason, output } => {
                 let mut page = own.join("problem.html").map_err(tauri::Error::InvalidUrl)?;
                 page.set_fragment(Some(&encode(&[("reason", &reason), ("output", &output)])?));
@@ -201,6 +201,17 @@ impl MainWindow {
             Content::WebUi(address) => address,
         })
     }
+}
+
+/// Return the script that fills the blank page while Hachi starts.
+fn starting_script() -> String {
+    let page = STARTING_PAGE.replace("<!-- mark.svg -->", MARK);
+    let page = serde_json::Value::from(format!("<title>Hachi</title><style>{STYLE}</style>{page}"));
+    format!(
+        "if (location.href === '{BLANK}') addEventListener('DOMContentLoaded', () => {{ \
+         document.documentElement.lang = 'en'; \
+         document.documentElement.innerHTML = {page}; }});"
+    )
 }
 
 /// Encode names and values as `URLSearchParams` reads them.
