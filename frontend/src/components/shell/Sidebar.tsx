@@ -138,6 +138,7 @@ function SidebarContents({
               border: '0.5px solid var(--hachi-line)',
               borderRadius: '5px',
               padding: '1px 5px',
+              whiteSpace: 'nowrap',
             }}
           >
             {isMac() ? '⌘K' : 'Ctrl K'}
