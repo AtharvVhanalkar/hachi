@@ -3,9 +3,27 @@
 The desktop app is Hachi in a window of its own.
 It has the same pages and features as the web UI of `hachi serve`, and starts Hachi for you.
 
-It runs on macOS 13 and later, on Apple silicon.
-There is no download yet, so you [build it from a checkout](../../desktop/README.md#build-the-app-for-other-people).
 The app carries its own Python, so nothing else has to be installed.
+
+## Install it
+
+Download the file for your system from the [releases page](https://github.com/OpenGigantic/hachi/releases).
+
+| System | File |
+|:--|:--|
+| macOS 13 or later, Apple silicon | `Hachi_<version>_aarch64.dmg` |
+| Windows 10 or later, 64-bit | `Hachi_<version>_x64-setup.exe` |
+| Ubuntu 22.04, Debian 12, or later, 64-bit | `Hachi_<version>_amd64.deb` |
+| Other Linux systems, 64-bit | `Hachi_<version>_amd64.AppImage` |
+
+The files aren't signed yet, so your system warns you before the first start:
+
+- On macOS, move Hachi to **Applications** and open it once.
+  Then open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
+- On Windows, choose **More info**, then **Run anyway**.
+- On Linux, make the AppImage executable with `chmod +x`.
+
+You can also [build the app yourself](../../desktop/README.md#build-the-app-for-other-people).
 
 ## The first start
 
@@ -18,9 +36,12 @@ If Hachi already runs on this computer, such as with `hachi serve` or as a backg
 
 ## Window, menu, and quitting
 
-- Closing the window keeps Hachi running, so your routines go on.
+- On macOS, closing the window keeps Hachi running, so your routines go on.
   Click the icon in the Dock to open the window again.
+- On Windows and Linux, closing the window quits the app.
 - Quitting with Command+Q stops Hachi, unless it was already running before you opened the app.
+
+On Windows and Linux, use Ctrl in place of Command.
 
 | Keys | What they do |
 |:--|:--|
@@ -74,5 +95,17 @@ The window says why, and **Show details** has the last lines that Hachi printed.
   When you open the app again, it uses that Hachi.
 - `hachi upgrade` doesn't update the app.
   Replace it with a newer one.
-- The page is drawn at about 60 frames per second, also on a faster display.
-- The app is tested on macOS only.
+- On macOS, the page is drawn at about 60 frames per second, also on a faster display.
+
+## Known limits
+
+- The app is new on Windows and Linux.
+  Each version is installed and started there before a release, but most features were only tested on macOS.
+- On Windows and Linux, the app shows no notifications, so look into the window for requests that wait for you.
+- On Windows and Linux, routines run only while the window is open.
+  To run them all the time, install Hachi for the command line and use `hachi daemon install`.
+- On Windows, quitting ends Hachi at once, so an answer that is being written is lost.
+- There is no app for Macs with Intel processors, and none for Windows or Linux on ARM.
+- Jarvis is coming soon, and its button only shows a preview.
+- Hachi can't remove a skill from the library yet.
+- Memory was measured on macOS only, in the [desktop benchmark](../reference/desktop-benchmark.md).

@@ -54,10 +54,32 @@ fn read_command_line(pid: u32) -> Option<String> {
 #[cfg(windows)]
 fn read_command_line(pid: u32) -> Option<String> {
     let query = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &query])
-        .output();
-    Some(String::from_utf8_lossy(&output.ok()?.stdout).into_owned())
+    run_powershell(&query).ok()
+}
+
+/// Run a PowerShell script without a console window, and return what it printed.
+#[cfg(windows)]
+pub(super) fn run_powershell(script: &str) -> io::Result<String> {
+    let output = hide_console(Command::new("powershell"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Keep Windows from opening a console window for a program that the app runs.
+#[cfg_attr(
+    not(windows),
+    expect(unused_mut, reason = "only Windows changes the command")
+)]
+pub(super) fn hide_console(mut command: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// Wait until a process that isn't a child of the app has ended.
@@ -105,7 +127,7 @@ fn is_running(pid: u32) -> bool {
 /// Windows has no signal that asks a program without a console window to end.
 #[cfg(windows)]
 fn signal(pid: u32, _by_force: bool) {
-    let _ = Command::new("taskkill")
+    let _ = hide_console(Command::new("taskkill"))
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .output();
 }

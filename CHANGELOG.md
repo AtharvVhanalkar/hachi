@@ -6,16 +6,24 @@ Until 1.0, a minor version can include breaking changes.
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-30
+
 ### Added
 
-- A desktop app for macOS on Apple silicon shows the web UI in a window of its own, and starts, watches, and stops Hachi for you.
+- A desktop app for macOS, Windows, and Linux shows the web UI in a window of its own, and starts, watches, and stops Hachi for you.
   It carries its own Python, so nothing else has to be installed.
-  There is no download yet: `desktop/README.md` says how to build it.
+  The files are on the release page, and `docs/guides/desktop-app.md` says how to install them and what the app can't do yet.
+  They aren't signed, so Windows and macOS warn you before the first start.
 - `hachi serve --no-require-key` starts without a provider key, and the web UI opens its setup to ask for one.
 - `hachi gateway --web-ui` serves the web UI too, as `hachi serve` does.
   Without the option, `hachi gateway` serves only the API, as before.
 - The background service serves the web UI at `http://127.0.0.1:8787`, and the desktop app can use it.
   Run `hachi daemon install` once more to update a service that you installed before.
+
+### Changed
+
+- The button **Summon Jarvis** shows a preview, because Jarvis is coming soon.
+- The library no longer offers to remove a skill, because the skill came back after a reload.
 
 ### Fixed
 
@@ -23,7 +31,11 @@ Until 1.0, a minor version can include breaking changes.
   Before, the old gateway ran on until the next login.
 - The memory page shows your facts, and takes new ones, before the first conversation after a start.
 - A page that you open while Hachi starts again loads by itself once Hachi is back, instead of showing an error for good.
-- The setup for Jarvis has its spacing back, keeps its buttons in one place, and names every permission that is missing.
+- For a routine, **Run now** says whether it really runs, and why if it doesn't.
+- For a failed routine, **Retry** runs it again, and **Watch live** shows the task that you chose.
+- The last step of setup puts its routine in your message box, ready to send.
+  Before, the switch did nothing.
+- MCP servers over `sse` connect.
 - Long answers and long conversations take less work to draw, and the mascot rests when nothing happens.
 - The gateway no longer holds on to more memory with each turn for its secure connections.
 - The web chat shows an answer as the model writes it.
