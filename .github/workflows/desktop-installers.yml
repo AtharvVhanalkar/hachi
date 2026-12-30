@@ -78,6 +78,17 @@ jobs:
           xvfb-run --server-args="-screen 0 1400x900x24" \
             sh -c 'openbox & uv run desktop/scripts/check_installed_app.py /usr/bin/hachi-desktop linux.png'
 
+      - name: Start the AppImage
+        if: runner.os == 'Linux'
+        env:
+          # The machine has no FUSE, which mounts an AppImage.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          chmod +x desktop/target/release/bundle/appimage/*.AppImage
+          xvfb-run --server-args="-screen 0 1400x900x24" \
+            sh -c 'openbox & uv run desktop/scripts/check_installed_app.py \
+              desktop/target/release/bundle/appimage/*.AppImage appimage.png'
+
       - name: Keep the installers and the picture
         if: always()
         uses: actions/upload-artifact@v4

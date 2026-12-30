@@ -11856,6 +11856,14 @@ The agent pays far more attention to a comment beside the function than to a doc
 - Avoid: Offer an action only where the gateway can do it.
 - Locked by: `frontend/src/features/skills/components/SkillCard.test.tsx`.
 
+### BB-1502: On Windows, the desktop app didn't find a token in `.env`
+
+- Symptom: With `HACHI_GATEWAY_API_TOKEN` in Hachi's `.env` file, the desktop app asked for the token on Windows.
+- Root cause: `find_token` in `desktop/src/app.rs` looked in `AppData\Roaming`, and Hachi keeps its settings in `AppData\Local`.
+- Fix: On Windows, `find_token` looks in the local folder.
+- Avoid: Take a folder that two programs share from the one that writes to it, and check it on each system.
+- Locked by: `desktop/scripts/check_installed_app.py`, which `.github/workflows/desktop-installers.yml` runs on each system.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

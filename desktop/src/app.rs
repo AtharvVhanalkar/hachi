@@ -178,7 +178,13 @@ fn show_web_ui(app: &AppHandle) {
 fn find_token(app: &AppHandle) -> String {
     let port = app.state::<Arc<Supervisor>>().port();
     let paths = app.path();
-    let (Ok(home), Ok(settings)) = (paths.home_dir(), paths.config_dir()) else {
+    // On Windows, Hachi keeps its settings in the folder that stays on this computer.
+    let settings = if cfg!(windows) {
+        paths.local_data_dir()
+    } else {
+        paths.config_dir()
+    };
+    let (Ok(home), Ok(settings)) = (paths.home_dir(), settings) else {
         return String::new();
     };
     let find = |environment: &Environment| {
