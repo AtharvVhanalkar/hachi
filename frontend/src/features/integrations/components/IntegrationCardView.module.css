@@ -87,7 +87,7 @@
   min-height: calc(var(--space-7) - var(--space-1));
 }
 
-/* The resting colors live here, not inline, so the hover rule can change them (BB-340). */
+/* The resting colors live here, not inline, so the hover rule can change them. */
 .primary {
   flex: 1;
   height: 34px;

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, params
+import anyio
+from fastapi import APIRouter, HTTPException, Query, Request, params
 
 from hachi.gateway.control_plane import GatewayControlPlane
 from hachi.gateway.mcp_registration import (
@@ -19,17 +20,20 @@ from hachi.gateway.schemas.runtime import (
     ScheduleToggleRequest,
     SecretStoreRequest,
 )
+from hachi.gateway.session_view import filter_for
 
 
 def build_runtime_router(
-    control_plane: GatewayControlPlane, protected_dependencies: Sequence[params.Depends]
+    control_plane: GatewayControlPlane,
+    _require_auth: Callable[[Request], str | None],
+    protected_dependencies: Sequence[params.Depends],
 ) -> APIRouter:
     """Build the runtime router, with its handlers bound to what create_gateway_app passes in."""
     runtime_ops = APIRouter(tags=["runtime"], dependencies=protected_dependencies)
     _add_event_routes(runtime_ops, control_plane)
     _add_mcp_routes(runtime_ops, control_plane)
     _add_secret_routes(runtime_ops, control_plane)
-    _add_report_routes(runtime_ops, control_plane)
+    _add_report_routes(runtime_ops, control_plane, _require_auth)
     _add_schedule_routes(runtime_ops, control_plane)
     return runtime_ops
 
@@ -42,7 +46,9 @@ def _add_event_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane
         session_id: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> Any:
-        return control_plane.runtime_events(session_id=session_id, limit=limit)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.runtime_events(session_id=session_id, limit=limit)
+        )
 
 
 def _add_mcp_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) -> None:
@@ -50,7 +56,7 @@ def _add_mcp_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) 
 
     @runtime_ops.get("/runtime/mcp/inventory")
     async def get_mcp_inventory() -> Any:
-        return control_plane.mcp_inventory()
+        return await anyio.to_thread.run_sync(control_plane.mcp_inventory)
 
     # CONTRACT-MCP: POST /runtime/mcp/register
     @runtime_ops.post("/runtime/mcp/register")
@@ -65,26 +71,35 @@ def _add_mcp_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) 
         """
         name = payload.name.strip()
         transport = payload.transport.strip().lower()
-        error = (
-            name_or_transport_error(name, transport)
-            or (
-                stdio_error(payload.command.strip(), payload.args.strip())
-                if transport == "stdio"
-                else remote_url_error(payload.url.strip(), transport)
+
+        def _validate() -> str | None:
+            """Run request validation, including DNS resolution, off the event loop."""
+            return (
+                name_or_transport_error(name, transport)
+                or (
+                    stdio_error(payload.command.strip(), payload.args.strip())
+                    if transport == "stdio"
+                    else remote_url_error(payload.url.strip(), transport)
+                )
+                or secret_values_error(
+                    list(payload.env_vars.items()) + list(payload.headers.items())
+                )
             )
-            or secret_values_error(list(payload.env_vars.items()) + list(payload.headers.items()))
-        )
+
+        error = await anyio.to_thread.run_sync(_validate)
         if error is not None:
             raise HTTPException(status_code=422, detail=error)
 
-        return control_plane.register_mcp_server(
-            name=name,
-            transport=transport,
-            command=payload.command.strip(),
-            args=payload.args.strip(),
-            env_vars=dict(payload.env_vars),
-            url=payload.url.strip(),
-            headers=dict(payload.headers),
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.register_mcp_server(
+                name=name,
+                transport=transport,
+                command=payload.command.strip(),
+                args=payload.args.strip(),
+                env_vars=dict(payload.env_vars),
+                url=payload.url.strip(),
+                headers=dict(payload.headers),
+            )
         )
 
     # CONTRACT-MCP: POST /runtime/mcp/{name}/enable
@@ -94,7 +109,9 @@ def _add_mcp_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) 
 
         Returns ``{"ok": true}`` on success, HTTP 404 if the server is unknown.
         """
-        return control_plane.set_mcp_enabled(name=name, enabled=True)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.set_mcp_enabled(name=name, enabled=True)
+        )
 
     # CONTRACT-MCP: POST /runtime/mcp/{name}/disable
     @runtime_ops.post("/runtime/mcp/{name}/disable")
@@ -103,7 +120,9 @@ def _add_mcp_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) 
 
         Returns ``{"ok": true}`` on success, HTTP 404 if the server is unknown.
         """
-        return control_plane.set_mcp_enabled(name=name, enabled=False)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.set_mcp_enabled(name=name, enabled=False)
+        )
 
     # CONTRACT-MCP: DELETE /runtime/mcp/{name}
     @runtime_ops.delete("/runtime/mcp/{name}")
@@ -112,7 +131,7 @@ def _add_mcp_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) 
 
         Returns ``{"ok": true}`` on success, HTTP 404 if the server is unknown.
         """
-        return control_plane.delete_mcp_server(name=name)
+        return await anyio.to_thread.run_sync(lambda: control_plane.delete_mcp_server(name=name))
 
 
 def _add_secret_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) -> None:
@@ -121,42 +140,69 @@ def _add_secret_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlan
     @runtime_ops.post("/runtime/secrets")
     async def post_secret(payload: SecretStoreRequest) -> Any:
         """Store a user-managed credential as ``cred:<name>`` in the secret store."""
-        return control_plane.store_secret(payload.name, payload.value)
+        return await anyio.to_thread.run_sync(
+            control_plane.store_secret, payload.name, payload.value
+        )
 
     @runtime_ops.get("/runtime/secrets")
     async def get_secrets() -> Any:
         """List user-managed credential names (``cred:`` prefix stripped, values never returned)."""
-        return control_plane.list_secret_names()
+        return await anyio.to_thread.run_sync(control_plane.list_secret_names)
 
     @runtime_ops.delete("/runtime/secrets/{name}")
     async def delete_secret(name: str) -> Any:
         """Delete ``cred:<name>`` (idempotent; system keys are silently ignored)."""
-        return control_plane.delete_secret(name)
+        return await anyio.to_thread.run_sync(control_plane.delete_secret, name)
 
 
-def _add_report_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) -> None:
-    """Add the routes for active and failed jobs, the permission audit, and sub-agent reports."""
+def _add_report_routes(
+    runtime_ops: APIRouter,
+    control_plane: GatewayControlPlane,
+    _require_auth: Callable[[Request], str | None],
+) -> None:
+    """Add the routes for active and failed jobs, the permission audit, and sub-agent reports.
+
+    Each covers the open sessions that the caller may see.
+    """
 
     @runtime_ops.get("/jobs/active")
-    async def get_active_jobs() -> Any:
-        return control_plane.active_jobs()
+    async def get_active_jobs(request: Request) -> Any:
+        caller_hash = _require_auth(request)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.active_jobs(filter_for(control_plane, caller_hash))
+        )
 
     @runtime_ops.get("/jobs/failed")
-    async def get_failed_jobs(limit: int = Query(default=20, ge=1, le=200)) -> Any:
-        return control_plane.failed_jobs(limit)
+    async def get_failed_jobs(
+        request: Request, limit: int = Query(default=20, ge=1, le=200)
+    ) -> Any:
+        caller_hash = _require_auth(request)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.failed_jobs(limit, filter_for(control_plane, caller_hash))
+        )
 
     @runtime_ops.get("/permissions/audit")
     async def get_permission_audit(
+        request: Request,
         limit: int = Query(default=50, ge=1, le=500),
     ) -> Any:
-        return control_plane.permission_audit(limit)
+        caller_hash = _require_auth(request)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.permission_audit(limit, filter_for(control_plane, caller_hash))
+        )
 
     @runtime_ops.get("/subagents/reports")
     async def get_subagent_reports(
+        request: Request,
         query: str = Query(default="recent delegation"),
         top_k: int = Query(default=10, ge=1, le=100),
     ) -> Any:
-        return control_plane.subagent_reports(query=query, top_k=top_k)
+        caller_hash = _require_auth(request)
+        return await anyio.to_thread.run_sync(
+            lambda: control_plane.subagent_reports(
+                query, top_k, filter_for(control_plane, caller_hash)
+            )
+        )
 
 
 def _add_schedule_routes(runtime_ops: APIRouter, control_plane: GatewayControlPlane) -> None:
@@ -164,15 +210,18 @@ def _add_schedule_routes(runtime_ops: APIRouter, control_plane: GatewayControlPl
 
     @runtime_ops.get("/schedules")
     async def get_schedules() -> Any:
-        return {"schedules": control_plane.list_schedules()}
+        schedules = await anyio.to_thread.run_sync(control_plane.list_schedules)
+        return {"schedules": schedules}
 
     @runtime_ops.delete("/schedules/{schedule_id}")
     async def delete_schedule(schedule_id: str) -> Any:
-        return control_plane.cancel_schedule(schedule_id)
+        return await anyio.to_thread.run_sync(control_plane.cancel_schedule, schedule_id)
 
     @runtime_ops.put("/schedules/{schedule_id}/enabled")
     async def put_schedule_enabled(schedule_id: str, payload: ScheduleToggleRequest) -> Any:
-        return control_plane.toggle_schedule(schedule_id, payload.enabled)
+        return await anyio.to_thread.run_sync(
+            control_plane.toggle_schedule, schedule_id, payload.enabled
+        )
 
     @runtime_ops.post("/schedules/{schedule_id}/run-now")
     async def post_schedule_run_now(schedule_id: str) -> Any:
@@ -183,4 +232,4 @@ def _add_schedule_routes(runtime_ops: APIRouter, control_plane: GatewayControlPl
         ``{"ok": false, ...}`` if the schedule id is unknown or scheduling is
         unavailable (no active session).
         """
-        return control_plane.run_schedule_now(schedule_id)
+        return await anyio.to_thread.run_sync(control_plane.run_schedule_now, schedule_id)

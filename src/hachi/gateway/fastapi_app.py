@@ -17,6 +17,7 @@ from fastapi import (
     Request,
     status,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -41,9 +42,13 @@ from hachi.gateway.control_plane import (
 from hachi.gateway.errors import (
     error_response,
     http_exception_handler,
+    register_conversation_error_handlers,
+    register_local_error_handlers,
     register_provider_error_handlers,
 )
 from hachi.gateway.middleware.api_prefix import API_PREFIXED_SCOPE_KEY, ApiPrefixMiddleware
+from hachi.gateway.middleware.json_text import JsonTextMiddleware
+from hachi.gateway.middleware.page_navigation import PageNavigationMiddleware
 from hachi.gateway.routes.approvals import build_approvals_router
 from hachi.gateway.routes.authoring import build_authoring_router
 from hachi.gateway.routes.channels import build_channels_router
@@ -54,6 +59,7 @@ from hachi.gateway.routes.integrations import (
     build_integrations_router,
 )
 from hachi.gateway.routes.interactions import build_interactions_router
+from hachi.gateway.routes.jarvis import build_jarvis_router
 from hachi.gateway.routes.memory import build_memory_router
 from hachi.gateway.routes.og import build_og_router
 from hachi.gateway.routes.openai import build_openai_router
@@ -163,8 +169,8 @@ class MemoryFactDeleteResponse(BaseModel):
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # B6: raise the AnyIO default threadpool limit (40) to accommodate concurrent
-    # blocking REST reads (session list, message history, event history) plus
-    # in-flight per-turn send_message threads without queuing.
+    # blocking REST reads (session list, message history, event history) without
+    # queuing. Turns posted to a session run on threads of their own.
     anyio.to_thread.current_default_thread_limiter().total_tokens = resolve_thread_limiter()
     yield
 
@@ -250,6 +256,8 @@ def create_gateway_app(
 
     app = FastAPI(title="Hachi Gateway", version="1.0.0", lifespan=_lifespan)
 
+    app.add_middleware(JsonTextMiddleware)
+
     _raw_origins = read_env("HACHI_CORS_ORIGINS") or ""
     _cors_origins: list[str] = (
         [o.strip() for o in _raw_origins.split(",") if o.strip()]
@@ -330,6 +338,7 @@ def create_gateway_app(
         return hashlib.sha256(raw_token.encode()).hexdigest()
 
     app.exception_handler(StarletteHTTPException)(http_exception_handler)
+    register_local_error_handlers(app)
 
     # Issue 1: SessionExpiredError must be registered BEFORE GatewayProtocolError
     # (it is a subclass).  HTTP 410 Gone tells the frontend the session existed but
@@ -346,7 +355,7 @@ def create_gateway_app(
     @app.exception_handler(GatewayProtocolError)
     async def _protocol_error_handler(_request: Request, exc: GatewayProtocolError) -> JSONResponse:
         return error_response(
-            status_code=400,
+            status_code=exc.http_status,
             code=getattr(exc, "code", "protocol_error"),
             message=str(exc),
         )
@@ -358,6 +367,7 @@ def create_gateway_app(
         return error_response(status_code=503, code="service_unavailable", message=str(exc))
 
     register_provider_error_handlers(app)
+    register_conversation_error_handlers(app)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(
@@ -367,7 +377,9 @@ def create_gateway_app(
             status_code=422,
             code="validation_error",
             message="Request validation failed",
-            details={"errors": exc.errors()},
+            # A validator that raises ValueError leaves the exception in each error's
+            # ctx; encode it the way FastAPI's own handler does (BB-353).
+            details={"errors": jsonable_encoder(exc.errors())},
         )
 
     @app.exception_handler(Exception)
@@ -402,7 +414,7 @@ def create_gateway_app(
     system = build_system_router(
         control_plane, frontend_dist, _require_auth, protected_dependencies
     )
-    runtime_ops = build_runtime_router(control_plane, protected_dependencies)
+    runtime_ops = build_runtime_router(control_plane, _require_auth, protected_dependencies)
     config = build_config_router(control_plane, protected_dependencies)
     setup = build_setup_router(control_plane, protected_dependencies)
 
@@ -455,17 +467,23 @@ def create_gateway_app(
         control_plane, _require_auth, protected_dependencies, channel_limiter, channel_allowlist
     )
 
-    approvals_router = build_approvals_router(protected_dependencies)
+    approvals_router = build_approvals_router(
+        control_plane, _require_auth, protected_dependencies, _check_session_ownership
+    )
 
     # ==========================================
     # Web UI routes (#1–#6)
     # ==========================================
 
     skills_router = build_skills_router(control_plane, protected_dependencies)
-    memory_router = build_memory_router(control_plane, protected_dependencies)
+    memory_router = build_memory_router(
+        control_plane, _require_auth, protected_dependencies, _check_session_ownership
+    )
     og_router = build_og_router(control_plane, protected_dependencies)
     authoring_router = build_authoring_router(control_plane, protected_dependencies)
-    spend_router = build_spend_router(control_plane, protected_dependencies)
+    spend_router = build_spend_router(
+        control_plane, _require_auth, protected_dependencies, _check_session_ownership
+    )
 
     # ==========================================
     # OAuth 2.0 integration routes
@@ -482,7 +500,7 @@ def create_gateway_app(
         control_plane, _require_auth, protected_dependencies, _check_session_ownership
     )
 
-    files_router = build_files_router(protected_dependencies)
+    files_router = build_files_router(_require_auth, protected_dependencies)
 
     def _get_file_storage() -> Any:
         from hachi.core.config import get_hachi_paths
@@ -491,6 +509,7 @@ def create_gateway_app(
         return LocalStorageProvider(get_hachi_paths().blobs_dir)
 
     voice_router = build_voice_router(protected_dependencies)
+    jarvis_router = build_jarvis_router(protected_dependencies)
 
     # ==========================================
     # Eval loop: interaction read and rating
@@ -518,6 +537,7 @@ def create_gateway_app(
     app.include_router(runs_router)
     app.include_router(files_router)
     app.include_router(voice_router)
+    app.include_router(jarvis_router)
     app.include_router(interactions_router)
 
     if _auth_enabled:
@@ -564,7 +584,10 @@ def create_gateway_app(
         _dist = Path(frontend_dist)
         if _dist.is_dir():
             app.mount("/", _SPAStaticFiles(directory=str(_dist), html=True), name="frontend")
+            # Four pages share a URL with an API route, which would win on a refresh.
+            app.add_middleware(PageNavigationMiddleware)
             # The UI always calls "/api", so the gateway strips it when it serves the UI.
+            # Added last, so it runs first and page loads can be told from "/api" calls.
             app.add_middleware(ApiPrefixMiddleware)
             _log.info("Frontend mounted from %s", _dist)
         else:

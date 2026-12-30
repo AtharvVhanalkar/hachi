@@ -3,36 +3,86 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 
+from hachi.cli.wizard import CUSTOM_ENDPOINT_KIND, PROVIDER_CATALOG, ProviderSpec
 from hachi.core.config import (
+    DEFAULT_MODEL,
+    PROVIDER_KEY_URLS,
+    InvalidCostCapError,
     OnboardingService,
+    ResolvedConfig,
+    SettingsFileError,
     default_api_key_env_for,
+    default_model_for,
+    find_ready_provider,
     get_hachi_paths,
     load_effective_config,
+    load_saved_settings,
     persist_provider_api_key_with_fallback,
+    resolve_enforced_caps,
+    write_first_permissions,
 )
 
 console = Console()
+
+_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+
+
+def _load_usable_settings(output: Console | None = None) -> ResolvedConfig:
+    """Read the settings file, or stop the start and say what is wrong with it.
+
+    Starting on the defaults instead would send prompts to another provider and drop
+    the spending limits the file sets.
+
+    Args:
+        output: Where to say what is wrong. Defaults to stdout.
+
+    Raises:
+        typer.Exit: If the file can't be parsed or holds an invalid value, or if an
+            environment variable holds a spending cap that Hachi can't enforce.
+    """
+    try:
+        settings = load_saved_settings(get_hachi_paths())
+        resolve_enforced_caps(settings.limits.model_dump())
+        return settings
+    except InvalidCostCapError as exc:
+        (output or console).print(
+            f"[bold red]Hachi can't enforce your spending cap.[/bold red]\n{escape(exc.detail)}.\n"
+            "Change the variable or unset it, then start Hachi again.",
+            soft_wrap=True,
+        )
+        raise typer.Exit(1) from exc
+    except SettingsFileError as exc:
+        (output or console).print(
+            f"[bold red]Hachi can't use your settings file.[/bold red]\n{escape(exc.detail)}\n"
+            "Fix the file, then check it with hachi config-validate. Or move it away to set up "
+            "Hachi again. Hachi didn't change it.",
+            soft_wrap=True,
+        )
+        raise typer.Exit(1) from exc
 
 
 def _run_first_launch_setup() -> None:
     """Run the guided setup when a person starts Hachi before it is set up.
 
-    A provider key in the environment, or a terminal nobody is at, skips this:
+    A provider that can answer now, or a terminal nobody is at, skips this:
     ``_apply_quick_setup_if_needed`` covers both without asking.
 
     Raises:
-        typer.Exit: If the user cancels, or an answer can't be used.
+        typer.Exit: If the user cancels, or an answer or the settings file can't be used.
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
+    _load_usable_settings()
     service = OnboardingService()
-    if not service.needs_setup() or service.best_provider_from_env():
+    if not service.needs_setup() or find_ready_provider(service):
         return
 
     from hachi.cli.wizard import run_setup_before_start
@@ -50,28 +100,31 @@ def _run_first_launch_setup() -> None:
 def _apply_quick_setup_if_needed() -> None:
     """Silently apply a sensible default config on first run.
 
-    Uses :meth:`~hachi.core.config.OnboardingService.best_provider_from_env`
-    to pick the highest-priority provider whose credentials are present. Falls
-    back to anthropic (the key may be missing; ``_pre_flight_check`` surfaces that).
+    Uses :func:`~hachi.core.config.find_ready_provider` to pick the first provider
+    that has a key, or a running Ollama. Falls back to anthropic (the key may be
+    missing; ``_pre_flight_check`` surfaces that).
+    A provider the user chose, every other saved setting, and an existing permissions
+    file stay as they are.
+
+    Raises:
+        typer.Exit: If the settings file can't be used.
     """
+    permission_tier = _load_usable_settings().permissions.tier
     service = OnboardingService()
     if not service.needs_setup():
+        write_first_permissions(get_hachi_paths(), permission_tier)
         return
 
-    provider = service.best_provider_from_env() or {
+    provider = find_ready_provider(service) or {
         "kind": "anthropic",
-        "model": "claude-haiku-4-5",
+        "model": DEFAULT_MODEL,
         "api_key_env": "ANTHROPIC_API_KEY",
     }
 
-    plan = service.build_tier_plan(
-        "lightning",
-        {
-            "provider": provider,
-            "permission_tier": "guided",
-        },
-    )
-    service.apply_setup(plan)
+    answers: dict[str, object] = {"provider": provider}
+    if not get_hachi_paths().permissions_file.exists():
+        answers["permission_tier"] = permission_tier
+    service.apply_setup(service.build_tier_plan("lightning", answers))
 
 
 def _save_key(kind: str, env_name: str, key: str) -> None:
@@ -89,84 +142,125 @@ def _save_key(kind: str, env_name: str, key: str) -> None:
     )
 
 
+def _alternative_providers(detected: dict[str, Any], current_kind: str) -> list[ProviderSpec]:
+    """List the providers the recovery menu can switch to.
+
+    These are the providers that ``hachi quickstart`` offers, minus the one that is
+    already configured. Ollama comes first and only when its CLI is installed, then
+    the providers with a free tier, then the rest in catalog order. A custom endpoint
+    is left to ``hachi quickstart``, which asks for the URL and model it needs.
+    """
+    offered = [
+        spec
+        for spec in PROVIDER_CATALOG
+        if spec.kind not in {current_kind, CUSTOM_ENDPOINT_KIND}
+        and (spec.kind != "ollama" or detected.get("ollama_cli"))
+    ]
+    return sorted(offered, key=lambda spec: (spec.kind != "ollama", not spec.free_hint))
+
+
+def _ask_key(env_name: str) -> str | None:
+    """Ask for the key named *env_name* without echoing it.
+
+    Returns *None* when input ends or the key is empty.
+    """
+    try:
+        value = Prompt.ask(f"Paste your {env_name}", password=True)
+    except (EOFError, KeyboardInterrupt):
+        return None
+    key = (value or "").strip()
+    if not key:
+        console.print("[red]No key entered. Setup stopped.[/red]")
+        return None
+    return key
+
+
+def _switch_provider(service: OnboardingService, spec: ProviderSpec) -> bool:
+    """Make *spec* the configured provider, asking for its key when it needs one.
+
+    The provider comes from the user's pick, not from the keys in the environment,
+    so a key for another provider can't override the choice (BB-344).
+    ``apply_setup`` keeps every provider field a plan doesn't mention, so the plan
+    resets the endpoint, headers, and key references itself. Otherwise the previous
+    provider's would carry over and the new key could go to the old endpoint.
+
+    Returns *False* when the user gives no key.
+    """
+    provider: dict[str, object] = {
+        "kind": spec.kind,
+        "model": default_model_for(spec.kind),
+        "base_url": "",
+        "headers": {},
+        "api_key_env": "",
+        "api_key_ref": "",
+    }
+    if spec.kind == "ollama":
+        provider["base_url"] = _OLLAMA_BASE_URL
+    else:
+        env_name = default_api_key_env_for(spec.kind)
+        portal = PROVIDER_KEY_URLS.get(spec.kind)
+        if portal:
+            console.print(f"Get a key: [link]{portal}[/link]")
+        key = _ask_key(env_name)
+        if key is None:
+            return False
+        _save_key(spec.kind, env_name, key)
+        provider["api_key_env"] = env_name
+
+    service.apply_setup(service.build_tier_plan("lightning", {"provider": provider}))
+    console.print(f"[green]✓[/green] Switched to [bold]{spec.kind}[/bold].")
+    return True
+
+
 def _interactive_first_run_setup(env_name: str, provider_kind: str) -> bool:
     """Interactively collect an API key when running in a terminal.
 
     Called by ``_pre_flight_check`` when a key is missing and stdin is a TTY.
-    Offers three paths in priority order:
+    Offers these paths in order:
 
     1. Type the key now. It is saved to the OS secret store, or to the ``0600``
        ``config_dir/.env`` file when the store is unavailable, and set for this
        session (BB-177).
-    2. Switch to a free alternative (Gemini free tier or local Ollama).
+    2. Switch to another provider from the ``hachi quickstart`` catalog, local
+       Ollama and the free tiers first. A custom endpoint needs ``hachi quickstart``.
     3. Skip: return *False* and let ``_pre_flight_check`` abort the boot.
 
-    Returns *True* if a key was accepted or a free provider was configured.
+    Returns *True* if a key was accepted or another provider was configured.
     """
     service = OnboardingService()
-    detected = service.detect_environment()
-
-    # Build a menu of free alternatives available right now.
-    free_opts: list[tuple[str, str]] = []
-    if detected.get("ollama_cli"):
-        free_opts.append(("ollama", "Ollama (free, runs locally, already detected)"))
-    # Gemini free tier is always an option (user may have a key or can get one).
-    free_opts.append(("gemini", "Gemini free tier (get a key at https://aistudio.google.com/)"))
+    alternatives = _alternative_providers(service.detect_environment(), provider_kind)
+    skip_number = len(alternatives) + 2
 
     console.print(
         "\n[bold yellow]You can still start now. Choose an option:[/bold yellow]\n"
         f"  [cyan]1[/cyan] Enter my [bold]{provider_kind}[/bold] API key now"
     )
-    for i, (_, label) in enumerate(free_opts, start=2):
-        console.print(f"  [cyan]{i}[/cyan] Switch to: {label}")
-    console.print(f"  [cyan]{len(free_opts) + 2}[/cyan] Skip (I'll set the key manually)")
+    for number, spec in enumerate(alternatives, start=2):
+        console.print(
+            f"  [cyan]{number}[/cyan] Switch to: {spec.label} [dim]({spec.tagline})[/dim]"
+        )
+    console.print(f"  [cyan]{skip_number}[/cyan] Skip (I'll set the key manually)")
+    console.print(
+        "[dim]For a custom endpoint or a specific model, run[/dim] "
+        "[bold]hachi quickstart[/bold][dim].[/dim]"
+    )
 
-    valid_choices = [str(i) for i in range(1, len(free_opts) + 3)]
+    choices = [str(number) for number in range(1, skip_number + 1)]
     try:
-        pick = Prompt.ask("Your choice", choices=valid_choices, default="1")
+        pick = Prompt.ask("Your choice", choices=choices, default="1")
     except (EOFError, KeyboardInterrupt):
         return False
 
     if pick == "1":
-        # User wants to enter the key directly.
-        try:
-            key_value = Prompt.ask(f"Paste your {env_name}", password=True)
-        except (EOFError, KeyboardInterrupt):
+        key = _ask_key(env_name)
+        if key is None:
             return False
-        key_value = (key_value or "").strip()
-        if not key_value:
-            console.print("[red]No key entered. Setup stopped.[/red]")
-            return False
-        _save_key(provider_kind, env_name, key_value)
+        _save_key(provider_kind, env_name, key)
         return True
 
-    # Switch to a free alternative.
-    opt_index = int(pick) - 2  # 0-based into free_opts
-    if 0 <= opt_index < len(free_opts):
-        alt_kind = free_opts[opt_index][0]
-        if alt_kind == "gemini":
-            try:
-                key_value = Prompt.ask("Paste your GEMINI_API_KEY", password=True)
-            except (EOFError, KeyboardInterrupt):
-                return False
-            key_value = (key_value or "").strip()
-            if not key_value:
-                console.print("[red]No key entered. Setup stopped.[/red]")
-                return False
-            _save_key("gemini", "GEMINI_API_KEY", key_value)
-        # Re-configure the provider to use the chosen alternative.
-        provider_cfg = service.best_provider_from_env() or {
-            "kind": alt_kind,
-            "model": "gemini-2.0-flash" if alt_kind == "gemini" else "llama3",
-        }
-        plan = service.build_tier_plan(
-            "lightning", {"provider": provider_cfg, "permission_tier": "guided"}
-        )
-        service.apply_setup(plan)
-        console.print(f"[green]✓[/green] Switched to [bold]{provider_cfg['kind']}[/bold].")
-        return True
-
-    # Skip chosen.
+    index = int(pick) - 2
+    if index < len(alternatives):
+        return _switch_provider(service, alternatives[index])
     return False
 
 
@@ -181,11 +275,17 @@ def _pre_flight_check() -> bool:
     When stdin is a TTY, offers an interactive recovery path so first-time
     users can paste their key without dropping to a shell.
     """
+    from hachi.core.config import provider_requires_api_key
+
     cfg = load_effective_config()
     service = OnboardingService()
     api_key_env = getattr(cfg.provider, "api_key_env", None)
+    base_url = getattr(cfg.provider, "base_url", None)
+    if not provider_requires_api_key(cfg.provider.kind, base_url=base_url, api_key_env=api_key_env):
+        return True
     ok, msg = service.validate_provider(kind=cfg.provider.kind, api_key_env=api_key_env)
-    if ok:
+    # validate_provider doesn't know a keyless endpoint or a key named by api_key_ref.
+    if ok or not service.needs_provider_key():
         return True
 
     env_name = api_key_env or default_api_key_env_for(cfg.provider.kind) or "YOUR_API_KEY_ENV"
@@ -223,7 +323,7 @@ def _pre_flight_check() -> bool:
             f"[bold]Fix (one command):[/bold]\n"
             f"{fix_cmd}\n\n"
             f"{link_line}"
-            f"Then run [bold]hachi run[/bold] again.\n"
+            f"Then start Hachi again.\n"
             f"Or run [bold]hachi quickstart[/bold] to choose a different provider.",
             title="[bold red]Not ready[/bold red]",
             border_style="red",

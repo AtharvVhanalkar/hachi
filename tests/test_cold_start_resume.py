@@ -66,7 +66,7 @@ class _ScriptedAgent:
 
     # --- AgentSession interface surface needed by _InProcessGatewayRuntime ---
 
-    def chat(self, prompt: str) -> str:
+    def chat(self, prompt: str, *, turn: object = None) -> str:  # noqa: ARG002
         with self._chat_lock:
             self.chat_calls.append(prompt)
             return f"scripted-reply:{prompt}"
@@ -190,6 +190,7 @@ class TestColdStartResume:
             on_event: Any = None,
             on_permission_request: Any = None,
             resume_session_id: str | None = None,
+            session_id: str | None = None,
         ) -> _ScriptedAgent:
             agent = _ScriptedAgent(session_store, resume_session_id)
             booted_agents.append(agent)

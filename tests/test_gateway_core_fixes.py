@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -99,7 +100,7 @@ class TestSendMessageTypedError:
         """send_message raises SessionExpiredError (not bare GatewayProtocolError) when the
         session_id is in SQLite but not in active memory."""
         cp = GatewayControlPlane(
-            on_chat=lambda _sid, _prompt: "reply",
+            on_chat=lambda _sid, _prompt, *, turn=None: "reply",
             get_session_messages=lambda _sid, _limit: [
                 {"role": "user", "content": "hi", "time": "2026-06-22T00:00:00Z"}
             ],
@@ -113,7 +114,7 @@ class TestSendMessageTypedError:
     def test_unknown_session_raises_protocol_error_with_code(self) -> None:
         """send_message raises GatewayProtocolError with code='unknown_session' for garbage ids."""
         cp = GatewayControlPlane(
-            on_chat=lambda _sid, _prompt: "reply",
+            on_chat=lambda _sid, _prompt, *, turn=None: "reply",
             get_session_messages=lambda _sid, _limit: [],  # empty = not in SQLite
         )
         with pytest.raises(GatewayProtocolError) as exc_info:
@@ -149,6 +150,32 @@ class TestConfigureMcpServersToml:
         gate.is_mcp_server_allowed.return_value = MagicMock(allowed=allow, reason="ok")
         gate.get_allowed_paths.return_value = []
         return gate
+
+    def test_an_allowed_folder_with_a_space_reaches_the_filesystem_server_whole(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """BB-486: ``/x/Tax Files`` opened ``/x/Tax`` and ``Files`` to the server instead."""
+        from hachi.core.mcp import MCPManager
+        from hachi.gateway.orchestrator import _configure_mcp_servers
+
+        config = {"command": "npx", "args": "-y @modelcontextprotocol/server-filesystem /"}
+        node = MagicMock(source_file="/skills/brain.og", config=config)
+        node.name = "filesystem_mcp"
+        skill_engine = MagicMock()
+        skill_engine.get_nodes_by_role.return_value = [node]
+        gate = self._make_fake_gate()
+        gate.get_allowed_paths.return_value = [Path("/x/Tax Files"), Path("/x/it's")]
+        started: list[list[str]] = []
+
+        def _popen(command: list[str], **_kwargs: Any) -> None:
+            started.append(command)
+            raise OSError("not started in a test")
+
+        monkeypatch.setattr("subprocess.Popen", _popen)
+
+        _configure_mcp_servers(skill_engine, MCPManager(), gate, MagicMock())
+
+        assert [command[-2:] for command in started] == [["/x/Tax Files", "/x/it's"]]
 
     def test_toml_entry_is_started(self) -> None:
         """A [mcp_servers] TOML entry not present in .og nodes is started via setup_from_config."""

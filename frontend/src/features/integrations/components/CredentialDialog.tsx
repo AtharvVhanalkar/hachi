@@ -11,7 +11,7 @@ import { DialogHeader } from './DialogHeader';
 import dialog from './dialog.module.css';
 
 /** Where existing credentials live, or null when there are none. */
-type CredentialSource = 'vault' | 'env' | null;
+type CredentialSource = 'vault' | 'env' | 'gh' | null;
 
 export type CredentialDialogProps = {
   connectorId: string;

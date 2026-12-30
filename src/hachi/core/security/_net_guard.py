@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 _ALLOWED_SCHEMES = {"http", "https"}
 
@@ -109,13 +109,21 @@ class ValidationResult:
         yield self.reason
 
 
-def validate_outbound_url(url: str, *, allow_private: bool = False) -> ValidationResult:
+def validate_outbound_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+    allow_loopback: bool = False,
+) -> ValidationResult:
     """Validate an outbound URL and return a :class:`ValidationResult`.
 
     Rejects non-http(s) schemes (blocks ``file://``, ``gopher://`` etc.) and,
     unless ``allow_private`` is set, any host that resolves to a non-public
-    address. Every resolved address must be public (defends against a hostname
-    that resolves to a mix of public + private IPs).
+    address. When ``allow_loopback`` is ``True``, loopback addresses
+    (``127.0.0.0/8``, ``::1``, ``localhost``) are permitted while private LAN,
+    CGNAT, link-local / cloud metadata, and reserved addresses remain blocked.
+    Every resolved address must satisfy the policy (defends against mixed
+    public + private DNS answers).
 
     The ``resolved_ips`` field of the returned result carries the IPs that were
     validated. Callers that proceed to open a TCP connection SHOULD connect to one
@@ -145,7 +153,7 @@ def validate_outbound_url(url: str, *, allow_private: bool = False) -> Validatio
         return ValidationResult(ok=True, reason="ok")
 
     lowered = host.lower()
-    if lowered in {"localhost", "localhost.localdomain"}:
+    if not allow_loopback and lowered in {"localhost", "localhost.localdomain"}:
         return ValidationResult(ok=False, reason="localhost is not allowed")
 
     try:
@@ -161,11 +169,116 @@ def validate_outbound_url(url: str, *, allow_private: bool = False) -> Validatio
     if not addresses:
         return ValidationResult(ok=False, reason="host did not resolve to any address")
 
-    for addr in addresses:
-        if not _ip_is_public(addr):
-            return ValidationResult(
-                ok=False,
-                reason=f"host resolves to a non-public address ({addr})",
-            )
+    disallowed = _first_disallowed_ip(addresses, allow_loopback=allow_loopback)
+    if disallowed is not None:
+        return ValidationResult(
+            ok=False,
+            reason=f"host resolves to a non-public address ({disallowed})",
+        )
 
     return ValidationResult(ok=True, reason="ok", resolved_ips=frozenset(addresses))
+
+
+def _first_disallowed_ip(addresses: set[str], *, allow_loopback: bool) -> str | None:
+    """Return the first address in *addresses* rejected by outbound policy, or ``None``."""
+    for addr in addresses:
+        if _ip_is_public(addr):
+            continue
+        if allow_loopback and _ip_is_loopback(addr):
+            continue
+        return addr
+    return None
+
+
+def _ip_is_loopback(raw_ip: str) -> bool:
+    """Return True when *raw_ip* is a loopback address."""
+    try:
+        return ipaddress.ip_address(raw_ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _sort_resolved_ips(resolved_ips: frozenset[str]) -> list[str]:
+    """Order validated IPs deterministically with IPv4 before IPv6."""
+
+    def _key(raw_ip: str) -> tuple[int, str]:
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+            return (addr.version, str(addr))
+        except ValueError:
+            return (99, raw_ip)
+
+    return sorted(resolved_ips, key=_key)
+
+
+def pin_url_candidates(
+    url: str,
+    net_result: ValidationResult | None,
+    headers: Mapping[str, str] | None = None,
+) -> list[tuple[str, dict[str, str], dict[str, str]]]:
+    """Return deterministic ``(url, headers, extensions)`` targets pinned to validated IPs.
+
+    IPv4 addresses are ordered before IPv6 so dual-stack hosts like ``localhost``
+    do not fluctuate with hash randomization. Sets ``Host`` (including any
+    non-default port) for virtual hosting and ``sni_hostname`` for TLS checks
+    against the original hostname (BB-190, BB-343).
+    """
+    base_headers = dict(headers) if headers else {}
+    if net_result is None or not net_result.resolved_ips:
+        return [(url, base_headers, {})]
+
+    parsed = urlparse(url)
+    hostname = parsed.hostname or ""
+    port = parsed.port
+    default_port = 443 if parsed.scheme.lower() == "https" else 80
+    host_header = f"[{hostname}]" if ":" in hostname else hostname
+    if host_header and port is not None and port != default_port:
+        host_header = f"{host_header}:{port}"
+    has_host = "host" in {k.lower() for k in base_headers}
+    extensions = {"sni_hostname": hostname} if hostname else {}
+
+    candidates: list[tuple[str, dict[str, str], dict[str, str]]] = []
+    for pinned_ip in _sort_resolved_ips(net_result.resolved_ips):
+        ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        netloc = f"{ip_host}:{port}" if port is not None else ip_host
+        out_headers = dict(base_headers)
+        if not has_host and host_header:
+            out_headers["Host"] = host_header
+        candidates.append((parsed._replace(netloc=netloc).geturl(), out_headers, dict(extensions)))
+    return candidates
+
+
+def pin_url_to_resolved_ip(
+    url: str,
+    net_result: ValidationResult | None,
+    headers: Mapping[str, str] | None = None,
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Return the first deterministic ``(url, headers, extensions)`` pinned target."""
+    return pin_url_candidates(url, net_result, headers)[0]
+
+
+def fetch_pinned_bytes(
+    url: str,
+    net_result: ValidationResult | None,
+    *,
+    timeout: float = 30.0,
+) -> bytes:
+    """Download *url* over a pinned-IP HTTP GET with redirects disabled (BB-367)."""
+    import httpx
+
+    candidates = pin_url_candidates(url, net_result)
+    last_exc: httpx.ConnectError | httpx.ConnectTimeout | None = None
+    with httpx.Client(follow_redirects=False, timeout=timeout) as client:
+        for connect_url, headers, extensions in candidates:
+            try:
+                if headers or extensions:
+                    response = client.get(connect_url, headers=headers, extensions=extensions)
+                else:
+                    response = client.get(connect_url)
+                response.raise_for_status()
+                return response.content
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise httpx.ConnectError(f"no validated IP candidates for {url}")

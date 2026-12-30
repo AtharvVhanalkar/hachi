@@ -35,8 +35,7 @@ export function Integrations() {
           {isFallingBack && (
             <div className={styles.fallback} role="status">
               <Icon name="alert" size={15} />
-              Using Playwright fallback because Tavily is not reachable. Configure Tavily below to
-              restore full web search.
+              Web search isn't set up. Connect Tavily below so that Hachi can search the web.
             </div>
           )}
           <AccountList />

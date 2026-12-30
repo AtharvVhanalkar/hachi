@@ -7,6 +7,8 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
+import { type ShellStatus, initialShellStatus } from '../../components/shell/store';
+import { type JarvisSlice, initialJarvisSlice } from '../../features/jarvis/store';
 import { USE_MOCKS, registerReconnectCallback } from '../data/client';
 import {
   allowLeashLive,
@@ -52,7 +54,7 @@ import {
   initialBudget,
   initialTaskSpent,
 } from '../data/fixtures';
-import { apiSend } from '../data/client';
+import type { DailySpend, SpendCap } from '../data/spendCap';
 import type {
   Approval,
   HistoryItem,
@@ -93,6 +95,7 @@ import type {
   SafetyLevel,
   PendingAttachment,
   AgentInteraction,
+  GrantedAccess,
 } from '../data/types';
 
 // Alias used in consent overlay state
@@ -110,15 +113,15 @@ interface RunQueueItem {
 // ============================================================
 // State shape
 // ============================================================
-interface State extends ConversationHistory {
+interface State extends ConversationHistory, ShellStatus, JarvisSlice {
   // persisted
   operator: boolean;
   theme: 'light' | 'dark' | 'auto';
   // data source: "live" calls the gateway; "mock" keeps seeded fixtures.
   dataMode: 'mock' | 'live';
   // budget
-  spent: number;
-  budget: number;
+  spent: number | undefined; // today's total; undefined until the gateway reports it
+  budget: SpendCap;
   taskSpent: number;
   // domain arrays
   approvals: Approval[];
@@ -154,11 +157,17 @@ interface State extends ConversationHistory {
   sessions: Session[];
   skillUsage: SkillUsage[];
   safety: SafetyLevel;
+  /** Why the level in force isn't the saved one, or can't be known. */
+  safetyNotice: string | null;
   askRules: AskRule[];
   allowedFolders: string[];
   allowedCommands: string[];
+  /** Whether those two lists are all that is allowed, once the gateway has reported it. */
+  grantedAccess?: GrantedAccess;
   opTools: OpTool[];
   provider: Provider;
+  /** Why the gateway can't read the settings file, while that is so. */
+  settingsProblem?: string | null;
   /** True once loadConfig has received a real response (success or error-with-defaults). */
   configLoaded: boolean;
   /** Per-domain settled flags: true once the first load completes (success or error). */
@@ -169,6 +178,8 @@ interface State extends ConversationHistory {
     memory: boolean;
     integrations: boolean;
     og: boolean;
+    /** Unlike the others, set only by a load that succeeds (BB-358). */
+    sessions: boolean;
   };
   reconnecting: boolean;
   // toast
@@ -186,8 +197,10 @@ interface State extends ConversationHistory {
     channel: boolean;
     /** 'onboard' = full wizard; 'edit-provider' = provider/key step only */
     mode: 'onboard' | 'edit-provider';
-    /** True when the backend reports an API key is already configured in the environment */
+    /** True when the provider that setup would use already has the key it needs */
     keyAlreadySet: boolean;
+    /** The provider that is already set up; null while setup still has to pick one */
+    savedProvider?: { kind: string; model: string; needsKey: boolean } | null;
     /** Onboarding wizard tier; gates which setup steps + integrations appear. Distinct from `safety`. */
     tier: 'lightning' | 'recommended' | 'enhanced' | 'power';
     /** True once the wizard has been completed end-to-end; openSetup resets to step 0 when true. */
@@ -197,9 +210,13 @@ interface State extends ConversationHistory {
   kennelConsent: KennelConsentItem | null;
   // kennel browse mode (true = list mode, no specific item selected)
   kennelBrowseOpen: boolean;
+  // the activity panel over a phone screen
+  activitySheetOpen: boolean;
   // spend caps (editable)
-  taskCap: number;
-  dailyCap: number;
+  taskCap: SpendCap;
+  dailyCap: SpendCap;
+  /** The caps in force and where they come from, once the gateway has reported them. */
+  dailySpend?: DailySpend;
   // chat
   slashOpen: boolean;
   streaming: boolean;
@@ -207,8 +224,7 @@ interface State extends ConversationHistory {
   messages: ChatMessage[];
   composer: string;
   pendingAttachments: PendingAttachment[];
-  // home
-  homeInput: string;
+  // work
   selectedWork: unknown | null;
   workFilter: string;
   // live run
@@ -252,6 +268,7 @@ interface Actions {
   closePalette: () => void;
   setPaletteQuery: (q: string) => void;
   // setup
+  setJarvisOpen: (open: boolean) => void;
   openSetup: () => void;
   openSetupEditProvider: () => void;
   closeSetup: () => void;
@@ -286,7 +303,6 @@ interface Actions {
   startEditFact: (id: string) => void;
   cancelEdit: () => void;
   saveFact: (groupId: string, factId: string) => void;
-  delFact: (groupId: string, factId: string) => void;
   setEditText: (v: string) => void;
   approveProposed: () => void;
   rejectProposed: () => void;
@@ -320,6 +336,7 @@ interface Actions {
   /** Retry the last failed turn IN PLACE: re-sends the last prompt and reuses the
    *  failed assistant bubble instead of appending a duplicate "you" message. */
   retryLastMessage: () => void;
+  retryMessage: (messageId: number) => void;
   sendMessage: (text: string) => void;
   stopStreaming: () => void;
   setComposer: (v: string) => void;
@@ -327,7 +344,6 @@ interface Actions {
   updatePendingAttachment: (localId: string, patch: Partial<PendingAttachment>) => void;
   removePendingAttachment: (fileId: string) => void;
   clearPendingAttachments: () => void;
-  setHomeInput: (v: string) => void;
   icAllow: () => void;
   icAlwaysAllow: () => void;
   icDeny: () => void;
@@ -344,11 +360,12 @@ interface Actions {
   stopRun: () => void;
   // kennel browse
   openKennelBrowse: () => void;
+  setActivitySheetOpen: (open: boolean) => void;
   // settings helpers
   addFolderWithPath: (path: string) => void;
   addCommandWithText: (cmd: string) => void;
-  setTaskCap: (v: number) => void;
-  setDailyCap: (v: number) => void;
+  setTaskCap: (v: SpendCap) => void;
+  setDailyCap: (v: SpendCap) => void;
   // session switching
   switchSession: (sessionId: string) => void;
   newSession: () => void;
@@ -360,7 +377,7 @@ interface Actions {
 // Internal id counter (module-level, not in state)
 // ============================================================
 let _id = 100;
-function nextId() {
+export function nextId() {
   return ++_id;
 }
 
@@ -399,8 +416,8 @@ function clearRunIv() {
 // ============================================================
 const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   dataMode: USE_MOCKS ? 'mock' : 'live',
-  spent: USE_MOCKS ? initialSpent : 0,
-  budget: USE_MOCKS ? initialBudget : 5.0,
+  spent: USE_MOCKS ? initialSpent : undefined,
+  budget: USE_MOCKS ? initialBudget : undefined,
   taskSpent: USE_MOCKS ? initialTaskSpent : 0,
   approvals: USE_MOCKS ? initApprovals() : [],
   history: USE_MOCKS ? history : [],
@@ -419,7 +436,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   ogNodes: USE_MOCKS ? ogNodes : [],
   authTargets: USE_MOCKS ? authTargets : [],
   authSource: USE_MOCKS ? authSource : [],
-  authSel: 'deep_research.og',
+  authSel: USE_MOCKS ? 'deep_research.og' : '',
   authMode: 'diff',
   authAppliedTarget: null,
   ogSel: 'brain',
@@ -435,11 +452,12 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   sessions: USE_MOCKS ? sessions : [],
   skillUsage: USE_MOCKS ? skillUsage : [],
   safety: 'standard',
+  safetyNotice: null,
   askRules: USE_MOCKS ? askRules : [],
   allowedFolders: USE_MOCKS ? allowedFolders : [],
   allowedCommands: USE_MOCKS ? allowedCommands : [],
   opTools: USE_MOCKS ? opTools : [],
-  provider: { name: 'anthropic', model: 'claude-sonnet-4-5', key: '' },
+  provider: { name: 'anthropic', model: 'claude-haiku-5-5', key: '' },
   configLoaded: false,
   loaded: {
     approvals: false,
@@ -448,6 +466,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
     memory: false,
     integrations: false,
     og: false,
+    sessions: USE_MOCKS,
   },
   reconnecting: false,
   toasts: [],
@@ -467,16 +486,18 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
   },
   kennelConsent: null,
   kennelBrowseOpen: false,
-  taskCap: 1.0,
-  dailyCap: USE_MOCKS ? initialBudget : 5.0,
+  activitySheetOpen: false,
+  taskCap: USE_MOCKS ? 1.0 : undefined,
+  dailyCap: USE_MOCKS ? initialBudget : undefined,
   slashOpen: false,
   streaming: false,
   inContext: null,
   messages: [],
   ...initialHistory,
+  ...initialShellStatus,
+  ...initialJarvisSlice,
   composer: '',
   pendingAttachments: [],
-  homeInput: '',
   selectedWork: null,
   workFilter: 'active',
   runView: null,
@@ -625,7 +646,8 @@ export const useStore = create<State & Actions>()(
         return {
           runs: s.runs.filter((r) => r.id !== rv.id),
           finished: [finItem, ...s.finished],
-          spent: Math.round((s.spent + Math.max(0, s.runSpent - (rv.spent || 0))) * 100) / 100,
+          spent:
+            Math.round(((s.spent ?? 0) + Math.max(0, s.runSpent - (rv.spent || 0))) * 100) / 100,
         };
       };
 
@@ -744,6 +766,7 @@ export const useStore = create<State & Actions>()(
         setPaletteQuery: (q) => set((s) => ({ palette: { ...s.palette, query: q } })),
 
         // setup
+        setJarvisOpen: (open) => set({ jarvisOpen: open }),
         openSetup: () =>
           set((s) => ({
             setup: {
@@ -752,6 +775,7 @@ export const useStore = create<State & Actions>()(
               // Preserve partial progress so the user resumes where they left off.
               // Reset to step 0 only when starting fresh or after completing the wizard.
               step: s.setup.step > 0 && !s.setup.completed ? s.setup.step : 0,
+              safety: s.setup.step > 0 && !s.setup.completed ? s.setup.safety : s.safety,
               mode: 'onboard' as const,
             },
           })),
@@ -799,7 +823,7 @@ export const useStore = create<State & Actions>()(
                     ]
                   : s.routines;
               return {
-                setup: { ...s.setup, open: false, completed: true },
+                setup: { ...s.setup, open: false, completed: true, key: '' },
                 safety: su.safety,
                 routines: newRoutines,
               };
@@ -817,7 +841,13 @@ export const useStore = create<State & Actions>()(
         },
         alwaysApproval: (id) => {
           resolveApproval(id, 'always allowed', 'var(--hachi-success)');
-          toast("Saved. Hachi won't ask again for this", 'success');
+          const isLive = get().dataMode === 'live';
+          toast(
+            isLive
+              ? "Allowed. Hachi won't ask again for this in this session"
+              : "Saved. Hachi won't ask again for this",
+            'success',
+          );
         },
         declineApproval: (id) => {
           resolveApproval(id, 'declined', 'var(--hachi-danger)');
@@ -876,7 +906,7 @@ export const useStore = create<State & Actions>()(
                     status: 'working' as const,
                     progress: 0.12,
                     spent: 0.0,
-                    budget: 1.0,
+                    budget: s.taskCap,
                     meta: 'Retrying',
                     owner: f.owner,
                     when: 'retrying now',
@@ -957,14 +987,6 @@ export const useStore = create<State & Actions>()(
           }));
           toast('Saved. Hachi remembers it', 'success');
         },
-        delFact: (groupId, factId) => {
-          set((s) => ({
-            memGroups: s.memGroups.map((g) =>
-              g.id === groupId ? { ...g, facts: g.facts.filter((f) => f.id !== factId) } : g,
-            ),
-          }));
-          toast('Forgotten. Hachi removed that fact', 'success');
-        },
         approveProposed: () => {
           set({ proposed: null });
           toast('Updated. Hachi remembers the new version', 'success');
@@ -1013,6 +1035,7 @@ export const useStore = create<State & Actions>()(
         },
         cancelKennel: () => set({ kennelConsent: null, kennelBrowseOpen: false }),
         openKennelBrowse: () => set({ kennelBrowseOpen: true, kennelConsent: null }),
+        setActivitySheetOpen: (open) => set({ activitySheetOpen: open }),
         removeSkill: (id) => {
           set((s) => ({ skills: s.skills.filter((k) => k.id !== id) }));
           toast("Removed. One fewer thing on Hachi's plate", 'success');
@@ -1105,7 +1128,6 @@ export const useStore = create<State & Actions>()(
 
         // chat
         setComposer: (v) => set({ composer: v, slashOpen: v.trim().startsWith('/') }),
-        setHomeInput: (v) => set({ homeInput: v }),
         addPendingAttachment: (a) =>
           set((s) => ({ pendingAttachments: [...s.pendingAttachments, a] })),
         updatePendingAttachment: (localId, patch) =>
@@ -1136,7 +1158,6 @@ export const useStore = create<State & Actions>()(
             slashOpen: false,
             streaming: true,
             inContext: null,
-            homeInput: '',
             pendingAttachments: [],
             messages: capMessages([
               ...s.messages,
@@ -1246,48 +1267,29 @@ export const useStore = create<State & Actions>()(
         },
 
         retryLastMessage: () => {
-          // Find the last user prompt and the trailing (failed) assistant bubble.
-          const msgs = get().messages;
-          let youText: string | null = null;
-          let hachiId: number | null = null;
-          for (let i = msgs.length - 1; i >= 0; i -= 1) {
-            if (hachiId === null && msgs[i].role === 'hachi') hachiId = msgs[i].id;
-            if (msgs[i].role === 'you') {
-              youText = msgs[i].text;
-              break;
-            }
+          const last = [...get().messages].reverse().find((m) => m.role === 'hachi');
+          if (last) get().retryMessage(last.id);
+        },
+
+        // Send the question of a failed reply again. The same reply shows the new answer.
+        retryMessage: (messageId) => {
+          const { messages, dataMode } = get();
+          const index = messages.findIndex((m) => m.id === messageId);
+          const question = messages[index - 1];
+          if (question?.role !== 'you') return;
+          if (dataMode === 'live') {
+            set({ inContext: null });
+            const { text, rewindTo } = question;
+            const attachmentIds = messages[index].replyTurn?.attachmentIds;
+            void startTaskLive(text, messageId, attachmentIds, { rewindTo });
+            return;
           }
-          if (!youText || hachiId === null) return;
-          const retryHachiId = hachiId;
-          // Reset the failed assistant bubble IN PLACE. Appending a new you/hachi pair
-          // was the source of the duplicated user message on retry.
-          set((s) => ({
-            streaming: true,
-            inContext: null,
-            messages: s.messages.map((m) =>
-              m.id === retryHachiId ? { ...m, text: '', cards: [] } : m,
+          // Mock mode has no live gateway to resend against, so only clear the error.
+          set({
+            messages: messages.map((m) =>
+              m.id === messageId ? { ...m, text: '', error: false, cards: [] } : m,
             ),
-          }));
-          if (get().dataMode === 'live') {
-            startTaskLive(youText, retryHachiId).catch(() => {
-              set((s) => ({
-                streaming: false,
-                messages: s.messages.map((m) =>
-                  m.id === retryHachiId
-                    ? {
-                        ...m,
-                        text: m.text || 'Something went wrong. Please try again.',
-                        error: true,
-                      }
-                    : m,
-                ),
-              }));
-              toast('Send failed. Please try again', 'blocked');
-            });
-          } else {
-            // Mock mode has no live gateway to resend against, so only clear the error.
-            set({ streaming: false });
-          }
+          });
         },
 
         sendMessage: (text) => get().startTask(text),
@@ -1338,7 +1340,7 @@ export const useStore = create<State & Actions>()(
               set((s) => ({
                 streaming: false,
                 taskSpent: Math.round((s.taskSpent + 0.02) * 100) / 100,
-                spent: Math.round((s.spent + 0.02) * 100) / 100,
+                spent: Math.round(((s.spent ?? 0) + 0.02) * 100) / 100,
               }));
               toast('Sent. Hachi is resting', 'success');
             });
@@ -1346,27 +1348,10 @@ export const useStore = create<State & Actions>()(
         },
 
         icAlwaysAllow: () => {
-          // Always-allow: persist to gateway via POST /sessions/{id}/permissions/always-allow
-          // then fall through to the same optimistic path as icAllow.
-          const _ic = get().inContext;
-          if (!_ic) return;
+          if (!get().inContext) return;
 
           if (get().dataMode === 'live') {
-            // Persist always-allow rule to the gateway; report a failure to the user.
-            void (async () => {
-              try {
-                await apiSend('POST', `/sessions/current/permissions/always-allow`, {
-                  request: _ic.request,
-                  action: _ic.action,
-                });
-                // On success, let the live stream continue as "allow once" would
-                void allowLeashLive();
-                toast("Always allowed. Hachi won't ask again for this", 'success');
-              } catch {
-                // Endpoint returned an error: tell the user, don't silently proceed
-                toast('Could not save always-allow rule. Please try again', 'blocked');
-              }
-            })();
+            void allowLeashLive(true);
             return;
           }
 
@@ -1379,7 +1364,6 @@ export const useStore = create<State & Actions>()(
           // Live mode: abort stream (user declined permission)
           if (get().dataMode === 'live') {
             void denyLeashLive();
-            toast('Stayed put. Hachi is resting', 'success');
             return;
           }
 
@@ -1433,7 +1417,7 @@ export const useStore = create<State & Actions>()(
                 set((s) => ({
                   streaming: false,
                   taskSpent: Math.round((s.taskSpent + 0.03) * 100) / 100,
-                  spent: Math.round((s.spent + 0.03) * 100) / 100,
+                  spent: Math.round(((s.spent ?? 0) + 0.03) * 100) / 100,
                 })),
             );
           }, 1600);
@@ -1610,7 +1594,6 @@ export const useStore = create<State & Actions>()(
               runLines: [...s.runLines, { text: '✓ allowed, continuing', tone: 'success' }],
             }));
             void allowLeashLive();
-            toast('On it. Hachi is working', 'working');
             return;
           }
 
@@ -1626,44 +1609,16 @@ export const useStore = create<State & Actions>()(
         },
 
         runAlwaysAllow: () => {
-          const rl = get().runLeash;
           if (get().dataMode === 'live') {
-            if (rl) {
-              // Persist the always-allow rule; report a failure to the user
-              void (async () => {
-                try {
-                  await apiSend('POST', `/sessions/current/permissions/always-allow`, {
-                    request: rl.request,
-                    action: rl.action,
-                  });
-                  set((s) => ({
-                    runLeash: null,
-                    runStreaming: true,
-                    runLines: [
-                      ...s.runLines,
-                      { text: '✓ always allowed, continuing', tone: 'success' },
-                    ],
-                  }));
-                  void allowLeashLive();
-                  toast("Saved. Hachi won't ask again for this", 'success');
-                } catch {
-                  // Endpoint returned an error: tell the user
-                  toast('Could not save always-allow rule. Please try again', 'blocked');
-                }
-              })();
-            } else {
-              // No leash context: allow without saving a rule
-              set((s) => ({
-                runLeash: null,
-                runStreaming: true,
-                runLines: [
-                  ...s.runLines,
-                  { text: '✓ always allowed, continuing', tone: 'success' },
-                ],
-              }));
-              void allowLeashLive();
-              toast("Saved. Hachi won't ask again for this", 'success');
-            }
+            set((s) => ({
+              runLeash: null,
+              runStreaming: true,
+              runLines: [
+                ...s.runLines,
+                { text: '✓ allowed for this session, continuing', tone: 'success' },
+              ],
+            }));
+            void allowLeashLive(true);
             return;
           }
 
@@ -1694,7 +1649,6 @@ export const useStore = create<State & Actions>()(
               })),
             });
             void denyLeashLive();
-            toast('Stayed put. Hachi is resting', 'success');
             return;
           }
 

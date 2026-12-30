@@ -4,7 +4,38 @@
 import { describe, it, expect } from 'vitest';
 
 import { EMPTY_VALUE } from '../../lib/ui/format';
-import { adaptMcpServer } from './adapters';
+import { adaptIntegrationStatus, adaptMcpServer } from './adapters';
+
+describe('adaptIntegrationStatus: GitHub gh CLI', () => {
+  it('keeps the gh source and gh_cli flags', () => {
+    const adapted = adaptIntegrationStatus({
+      id: 'github',
+      auth_type: 'oauth2',
+      configured: true,
+      connected: true,
+      source: 'gh',
+      gh_cli: { installed: true, authenticated: true },
+    });
+
+    expect(adapted.status).toBe('connected');
+    expect(adapted.source).toBe('gh');
+    expect(adapted.gh_cli).toEqual({ installed: true, authenticated: true });
+  });
+
+  it('keeps the gh_cli flags when gh is installed but logged out', () => {
+    const adapted = adaptIntegrationStatus({
+      id: 'github',
+      auth_type: 'oauth2',
+      configured: false,
+      connected: false,
+      source: null,
+      gh_cli: { installed: false, authenticated: false },
+    });
+
+    expect(adapted.status).toBe('none');
+    expect(adapted.gh_cli).toEqual({ installed: false, authenticated: false });
+  });
+});
 
 // ---- BB-16: real-function regression lock for status mapping ----
 // adaptMcpServer is now exported, so test it directly instead of a replica.

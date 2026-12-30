@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 from fastapi.testclient import TestClient
 
 from hachi.gateway.control_plane import GatewayControlPlane, GatewayEvent
@@ -61,7 +63,7 @@ def test_sessions_and_messages_endpoints_accept_valid_payload() -> None:
 
 
 def test_chat_endpoint_returns_response_when_runtime_attached() -> None:
-    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt: f"echo:{prompt}")
+    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt, *, turn=None: f"echo:{prompt}")
     app = create_gateway_app(cp)
 
     with TestClient(app) as client:
@@ -319,7 +321,9 @@ def test_session_creation_respects_max_active_sessions() -> None:
 
 
 def test_chat_rejects_oversized_prompt() -> None:
-    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt: prompt, max_prompt_chars=8)
+    cp = GatewayControlPlane(
+        on_chat=lambda _session_id, prompt, *, turn=None: prompt, max_prompt_chars=8
+    )
     app = create_gateway_app(cp)
 
     with TestClient(app) as client:
@@ -409,7 +413,7 @@ def test_invalid_session_payloads_fail_closed() -> None:
 
 
 def test_invalid_message_and_event_payloads_fail_closed() -> None:
-    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt: prompt)
+    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt, *, turn=None: prompt)
     app = create_gateway_app(cp)
 
     with TestClient(app) as client:
@@ -445,7 +449,7 @@ def test_invalid_message_and_event_payloads_fail_closed() -> None:
 
 
 def test_out_of_order_and_duplicate_operations_are_rejected() -> None:
-    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt: f"echo:{prompt}")
+    cp = GatewayControlPlane(on_chat=lambda _session_id, prompt, *, turn=None: f"echo:{prompt}")
     app = create_gateway_app(cp)
 
     with TestClient(app) as client:
@@ -484,7 +488,9 @@ def test_out_of_order_and_duplicate_operations_are_rejected() -> None:
 
 
 def test_session_churn_respects_limits_and_recovers_capacity() -> None:
-    cp = GatewayControlPlane(max_active_sessions=2, max_prompt_chars=8, on_chat=lambda _id, p: p)
+    cp = GatewayControlPlane(
+        max_active_sessions=2, max_prompt_chars=8, on_chat=lambda _id, p, *, turn=None: p
+    )
     app = create_gateway_app(cp)
 
     with TestClient(app) as client:
@@ -539,3 +545,17 @@ def test_session_churn_respects_limits_and_recovers_capacity() -> None:
             },
         )
         assert replacement.status_code == 200
+
+
+def test_a_conversation_that_could_not_be_deleted_is_not_called_unknown() -> None:
+    """BB-404: the person must learn that the text is still there."""
+
+    def _delete(_session_id: str) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    client = TestClient(create_gateway_app(GatewayControlPlane(delete_session=_delete)))
+
+    response = client.delete("/sessions/saved-1")
+
+    assert response.status_code == 503
+    assert "wasn't deleted: database is locked" in response.text

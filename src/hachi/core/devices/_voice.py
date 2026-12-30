@@ -333,9 +333,9 @@ class SpeechToText:
 
     @classmethod
     def from_env(cls, transcriber: Transcriber | None = None) -> SpeechToText:
-        """Build from environment: HACHI_STT_* overrides, else OpenAI defaults."""
+        """Build from the HACHI_STT_* variables, with OpenAI's address as the default."""
         return cls(
-            api_key=read_env("HACHI_STT_API_KEY") or read_env("OPENAI_API_KEY"),
+            api_key=read_env("HACHI_STT_API_KEY"),
             base_url=read_env("HACHI_STT_BASE_URL") or read_env("OPENAI_BASE_URL"),
             model=read_env("HACHI_STT_MODEL"),
             transcriber=transcriber,
@@ -343,15 +343,23 @@ class SpeechToText:
             in {"1", "true", "yes"},
         )
 
+    @property
+    def model(self) -> str:
+        """The model that the server uses."""
+        return self._model
+
+    @property
+    def base_url(self) -> str:
+        """The server's address."""
+        return self._base_url
+
     def is_configured(self) -> bool:
         return bool(self._api_key)
 
     def transcribe(self, audio_path: str | Path) -> str:
         """Transcribe a local audio file to text. Raises VoiceError on any failure."""
         if not self._api_key:
-            raise VoiceError(
-                "speech-to-text is not configured (set OPENAI_API_KEY or HACHI_STT_API_KEY)"
-            )
+            raise VoiceError("speech-to-text is not configured (set stt_api_key_env under [voice])")
         path = Path(audio_path)
         if not path.exists() or not path.is_file():
             raise VoiceError(f"audio file not found: {path}")
@@ -362,9 +370,9 @@ class SpeechToText:
             )
 
         url = f"{self._base_url}/audio/transcriptions"
-        ok, reason = validate_outbound_url(url, allow_private=self._allow_private)
-        if not ok:
-            raise VoiceError(f"blocked transcription endpoint: {reason}")
+        validation = validate_outbound_url(url, allow_private=self._allow_private)
+        if not validation.ok:
+            raise VoiceError(f"blocked transcription endpoint: {validation.reason}")
 
         try:
             raw = path.read_bytes()
@@ -377,7 +385,12 @@ class SpeechToText:
             )
 
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        status, body = self._transcriber(url, raw, path.name, {"model": self._model}, headers)
+        from hachi.core.devices._voice_http import TranscriptionCall, run_transcriber
+
+        call = TranscriptionCall(url, raw, path.name, {"model": self._model}, headers)
+        status, body = run_transcriber(
+            self._transcriber, _default_transcriber, _get_shared_http_client, validation, call
+        )
         if status != 200:
             raise VoiceError(f"transcription API returned HTTP {status}: {body[:200]}")
         try:
@@ -426,9 +439,9 @@ class TextToSpeech:
 
     @classmethod
     def from_env(cls, synthesizer: Synthesizer | None = None) -> TextToSpeech:
-        """Build from environment: HACHI_TTS_* overrides, else OpenAI defaults."""
+        """Build from the HACHI_TTS_* variables, with OpenAI's address as the default."""
         return cls(
-            api_key=read_env("HACHI_TTS_API_KEY") or read_env("OPENAI_API_KEY"),
+            api_key=read_env("HACHI_TTS_API_KEY"),
             base_url=read_env("HACHI_TTS_BASE_URL") or read_env("OPENAI_BASE_URL"),
             model=read_env("HACHI_TTS_MODEL"),
             voice=read_env("HACHI_TTS_VOICE"),
@@ -437,15 +450,23 @@ class TextToSpeech:
             in {"1", "true", "yes"},
         )
 
+    @property
+    def model(self) -> str:
+        """The model that the server uses."""
+        return self._model
+
+    @property
+    def base_url(self) -> str:
+        """The server's address."""
+        return self._base_url
+
     def is_configured(self) -> bool:
         return bool(self._api_key)
 
     def synthesize(self, text: str, out_path: str | Path, voice: str | None = None) -> Path:
         """Synthesize ``text`` to an audio file at ``out_path``. Raises VoiceError on failure."""
         if not self._api_key:
-            raise VoiceError(
-                "text-to-speech is not configured (set OPENAI_API_KEY or HACHI_TTS_API_KEY)"
-            )
+            raise VoiceError("text-to-speech is not configured (set tts_api_key_env under [voice])")
         if not text.strip():
             raise VoiceError("nothing to speak: text is empty")
 
@@ -460,9 +481,9 @@ class TextToSpeech:
             )
 
         url = f"{self._base_url}/audio/speech"
-        ok, reason = validate_outbound_url(url, allow_private=self._allow_private)
-        if not ok:
-            raise VoiceError(f"blocked speech endpoint: {reason}")
+        validation = validate_outbound_url(url, allow_private=self._allow_private)
+        if not validation.ok:
+            raise VoiceError(f"blocked speech endpoint: {validation.reason}")
 
         payload: dict[str, object] = {
             "model": self._model,
@@ -471,7 +492,12 @@ class TextToSpeech:
             "response_format": fmt,
         }
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        status, audio = self._synthesizer(url, payload, headers)
+        from hachi.core.devices._voice_http import SynthesisCall, run_synthesizer
+
+        call = SynthesisCall(url, payload, headers)
+        status, audio = run_synthesizer(
+            self._synthesizer, _default_synthesizer, _get_shared_http_client, validation, call
+        )
         if status != 200:
             detail = audio[:200].decode("utf-8", "replace") if audio else ""
             raise VoiceError(f"speech API returned HTTP {status}: {detail}")

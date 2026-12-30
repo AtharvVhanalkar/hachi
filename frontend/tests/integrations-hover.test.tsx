@@ -5,8 +5,8 @@ import { Integrations } from '../src/features/integrations/Integrations';
 import { integrations } from '../src/lib/data/fixtures';
 import { allRules, shadowed } from './state-rules';
 
-// Regression guard for BB-340 (the BB-201 pattern): the integration card's main button
-// set `background` inline, so its `:hover` rule never applied.
+// Regression guard for the BB-201 pattern: the integration card's main button must not
+// set `background` inline, so its `:hover` rule can apply.
 
 vi.mock('../src/lib/data/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/data/client')>();
@@ -18,7 +18,7 @@ const modules = import.meta.glob<{ default: Record<string, string> }>(
   { eager: true },
 );
 
-describe('Integrations: inline styles must not shadow hover rules (BB-340)', () => {
+describe('Integrations: inline styles must not shadow hover rules', () => {
   afterEach(cleanup);
 
   it('every hover rule on the screen can apply', () => {

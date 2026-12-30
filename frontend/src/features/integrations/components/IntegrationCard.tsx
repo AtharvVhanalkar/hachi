@@ -2,7 +2,8 @@ import { useState } from 'react';
 import type { Integration } from '../../../lib/data/types';
 import { useStore } from '../../../lib/store/store';
 import type { IntegrationExtended } from '../adapters';
-import { connectIntegration, disconnectIntegration } from '../data';
+import { connectIntegration, disconnectIntegration, loadIntegrations } from '../data';
+import { githubCardState } from '../githubCard';
 import { useIntegrationsStore } from '../store';
 import { CredentialDialog } from './CredentialDialog';
 import { IntegrationCardView } from './IntegrationCardView';
@@ -22,6 +23,7 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
   const credentialFields = extended.credential_fields ?? [];
 
   async function handleConnect() {
+    if (githubCardState(integration).reloadOnly) return loadIntegrations();
     const result = await connectIntegration(id, authType, credentialFields);
     // An API key connector with declared fields asks for them first.
     if (result === 'needs_credentials') setShowCredDialog(true);

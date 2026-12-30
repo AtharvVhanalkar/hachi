@@ -8,7 +8,7 @@ export type CredentialFieldProps = {
   field: CredentialFieldSpec;
   value: string;
   error: string | undefined;
-  source: 'vault' | 'env' | null;
+  source: 'vault' | 'env' | 'gh' | null;
   disabled: boolean;
   onChange: (value: string) => void;
 };

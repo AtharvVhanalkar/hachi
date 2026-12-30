@@ -8,6 +8,7 @@ export type CardNoticesProps = {
   hasConnectFailed: boolean;
   hasDisconnectFailed: boolean;
   isOAuth: boolean;
+  isGithub: boolean;
 };
 
 /** The hints and errors between an account card's header and its buttons. */
@@ -18,10 +19,11 @@ export function CardNotices({
   hasConnectFailed,
   hasDisconnectFailed,
   isOAuth,
+  isGithub,
 }: CardNoticesProps) {
   return (
     <>
-      {isUnconfigured && (
+      {isUnconfigured && !isGithub && (
         <div
           className={styles.note}
           title="An admin must configure the OAuth client ID and secret for this connector before users can connect."

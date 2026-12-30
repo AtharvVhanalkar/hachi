@@ -7,35 +7,66 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from hachi.core.security import redact_outbound, validate_outbound_url
+from hachi.core.security import pin_url_candidates, redact_outbound, validate_outbound_url
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from hachi.core.security import ValidationResult
     from hachi.jobs.scheduler._schedule import Schedule
 
 logger = logging.getLogger(__name__)
+
+_MODES = ("chat", "webhook", "log")
+
+
+def _post_pinned_webhook(
+    url: str, validation: ValidationResult, payload: Mapping[str, object]
+) -> httpx.Response:
+    """POST *payload* to validated IPs in deterministic order."""
+    last_exc: httpx.ConnectError | httpx.ConnectTimeout | None = None
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        for pinned_url, pinned_headers, pinned_extensions in pin_url_candidates(url, validation):
+            try:
+                return client.post(
+                    pinned_url,
+                    json=payload,
+                    headers=pinned_headers,
+                    extensions=pinned_extensions,
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise httpx.ConnectError(f"no validated IP candidates for {url}")
+
+
+def check_delivery(deliver_to: str, webhook_url: str | None) -> None:
+    """Refuse a delivery that would drop the result of each run.
+
+    Args:
+        deliver_to: The mode, as :func:`deliver_result` knows it.
+        webhook_url: The address for the mode ``webhook``.
+
+    Raises:
+        ValueError: If the mode doesn't exist, or if a webhook has no usable address.
+    """
+    mode = deliver_to.lower()
+    if mode not in _MODES:
+        raise ValueError(f"a result goes to {', '.join(_MODES)}, and not to {deliver_to!r}")
+    if mode == "webhook" and not (webhook_url or "").lower().startswith(("http://", "https://")):
+        raise ValueError("a webhook needs an address that starts with http:// or https://")
 
 
 def deliver_result(schedule: Schedule, result: str) -> None:
     """Deliver the result of a fired schedule per its ``deliver_to`` / ``webhook_url``.
 
-    This function encapsulates the complete delivery logic so both the CLI path
-    (``hachi schedule run-due``) and the resident runner in
-    ``gateway/orchestrator.py`` produce identical delivery behavior.
-
-    **Signature for the orchestrator owner to wire up:**
-
-    .. code-block:: python
-
-        from hachi.jobs.scheduler import deliver_result, Schedule
-
-        def _fire_schedule(s: Schedule) -> None:
-            result_text = session.chat(s.task)
-            deliver_result(s, result_text)   # <-- add this line
+    ``gateway/schedule_runs.py`` calls it with the reply of each run.
 
     Delivery modes
     ~~~~~~~~~~~~~~
-    - ``deliver_to == "chat"``: no-op here; the result is already in the chat
-      history via ``session.chat()``.
+    - ``deliver_to == "chat"``: no-op here; the result is already in the
+      conversation of the run.
     - ``deliver_to == "webhook"``: POST a JSON body to ``schedule.webhook_url``
       with ``{"schedule_id": ..., "name": ..., "result": <redacted>}``.  Secrets
       in the result are redacted via :func:`hachi.core.security.redact_outbound`
@@ -55,7 +86,7 @@ def deliver_result(schedule: Schedule, result: str) -> None:
     mode = (schedule.deliver_to or "chat").lower()
 
     if mode == "chat":
-        # Result already delivered through session.chat(); nothing to do.
+        # The run's agent saved the reply in its conversation; nothing to do.
         return
 
     if mode == "webhook":
@@ -95,7 +126,7 @@ def deliver_result(schedule: Schedule, result: str) -> None:
             "result": safe_result,
         }
         try:
-            resp = httpx.post(url, json=payload, timeout=10.0)
+            resp = _post_pinned_webhook(url, validation, payload)
             resp.raise_for_status()
             logger.info(
                 "deliver_result: webhook POST to %s succeeded (status %d) for schedule %s",
