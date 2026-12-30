@@ -5,10 +5,11 @@
 // ============================================================
 
 import { create } from 'zustand';
-import { persist, createJSONStorage } from 'zustand/middleware';
+import { persist } from 'zustand/middleware';
 import { type ConversationHistory, initialHistory } from '../../features/conversation/store';
 import { type ShellStatus, initialShellStatus } from '../../components/shell/store';
 import { type JarvisSlice, initialJarvisSlice } from '../../features/jarvis/store';
+import { watchDurableRun } from '../../features/run/data';
 import { USE_MOCKS, registerReconnectCallback } from '../data/client';
 import {
   allowLeashLive,
@@ -55,6 +56,7 @@ import {
   initialTaskSpent,
 } from '../data/fixtures';
 import type { DailySpend, SpendCap } from '../data/spendCap';
+import { createPersistStorage } from './persistStorage';
 import type {
   Approval,
   HistoryItem,
@@ -199,6 +201,8 @@ interface State extends ConversationHistory, ShellStatus, JarvisSlice {
     mode: 'onboard' | 'edit-provider';
     /** True when the provider that setup would use already has the key it needs */
     keyAlreadySet: boolean;
+    /** True when Hachi has no provider that can answer, so setup has to be done first */
+    isNeeded: boolean;
     /** The provider that is already set up; null while setup still has to pick one */
     savedProvider?: { kind: string; model: string; needsKey: boolean } | null;
     /** Onboarding wizard tier; gates which setup steps + integrations appear. Distinct from `safety`. */
@@ -481,6 +485,7 @@ const domainDefaults = (): Omit<State, 'operator' | 'theme'> => ({
     channel: false,
     mode: 'onboard' as const,
     keyAlreadySet: false,
+    isNeeded: false,
     tier: 'lightning',
     completed: false,
   },
@@ -1185,6 +1190,11 @@ export const useStore = create<State & Actions>()(
             ]),
           }));
 
+          // Only the composer shows the previews, and the browser keeps each file until its URL goes.
+          for (const { localUrl } of attachmentSnapshot) {
+            if (localUrl) URL.revokeObjectURL(localUrl);
+          }
+
           // Live mode: delegate to chat.ts via dynamic import to avoid a
           // static circular dependency (store → chat → store).
           if (get().dataMode === 'live') {
@@ -1467,8 +1477,7 @@ export const useStore = create<State & Actions>()(
 
           // Live mode: don't seed mock data or start the mock interval.
           if (get().dataMode === 'live') {
-            const rv = get().runView;
-            if (!rv) {
+            if (!watchDurableRun(runId) && !get().runView) {
               toast('Nothing live right now. Start a task in the conversation', 'success');
             }
             // If runView exists it was already seeded by startTaskLive; leave it.
@@ -1746,7 +1755,7 @@ export const useStore = create<State & Actions>()(
     },
     {
       name: 'hachi-store',
-      storage: createJSONStorage(() => localStorage),
+      storage: createPersistStorage(),
       partialize: (state) => ({
         operator: state.operator,
         theme: state.theme,
